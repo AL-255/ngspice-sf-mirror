@@ -17,6 +17,44 @@
 
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
+static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict Lir,
+                                   const double * restrict Lxr, double ujk, Int llen)
+{
+    Int p = 0 ;
+#if defined(__AVX512F__)
+    if (llen >= 16)
+    {
+        __m512d v_ujk = _mm512_set1_pd (ujk) ;
+        for ( ; p + 7 < llen ; p += 8)
+        {
+            __m256i idx = _mm256_loadu_si256 ((const __m256i *) (Lir + p)) ;
+            __m512d lx = _mm512_loadu_pd (Lxr + p) ;
+            __m512d x_val = _mm512_i32gather_pd (idx, Xr, 8) ;
+            x_val = _mm512_fnmadd_pd (lx, v_ujk, x_val) ;
+            _mm512_i32scatter_pd (Xr, idx, x_val, 8) ;
+        }
+    }
+#endif
+    for ( ; p + 3 < llen ; p += 4)
+    {
+        Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+        double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;
+        x0 -= Lxr [p]     * ujk ;
+        x1 -= Lxr [p + 1] * ujk ;
+        x2 -= Lxr [p + 2] * ujk ;
+        x3 -= Lxr [p + 3] * ujk ;
+        Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
+    }
+    for ( ; p < llen ; p++)
+    {
+        Xr [Lir [p]] -= Lxr [p] * ujk ;
+    }
+}
+
 /* ========================================================================== */
 /* === Three-Tier Bit-Exact Multi-Core KLU_refactor Engine ================== */
 /* ========================================================================== */
@@ -609,19 +647,7 @@ static inline void klu_par_refactor_col
         if (ujk != 0.0)
         {
             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-            const Int * restrict Lir = Li ;
-            const double * restrict Lxr = Lx ;
-            for (p = 0 ; p + 3 < llen ; p += 4)
-            {
-                Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
-                double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;
-                x0 -= Lxr [p]     * ujk ;
-                x1 -= Lxr [p + 1] * ujk ;
-                x2 -= Lxr [p + 2] * ujk ;
-                x3 -= Lxr [p + 3] * ujk ;
-                Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
-            }
-            for ( ; p < llen ; p++) Xr [Lir [p]] -= Lxr [p] * ujk ;
+            klu_scatter_sub (Xr, Li, Lx, ujk, llen) ;
         }
     }
     for (up = fast_end ; up < ulen ; up++)
@@ -644,19 +670,7 @@ static inline void klu_par_refactor_col
         if (ujk != 0.0)
         {
             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-            const Int * restrict Lir = Li ;
-            const double * restrict Lxr = Lx ;
-            for (p = 0 ; p + 3 < llen ; p += 4)
-            {
-                Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
-                double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;
-                x0 -= Lxr [p]     * ujk ;
-                x1 -= Lxr [p + 1] * ujk ;
-                x2 -= Lxr [p + 2] * ujk ;
-                x3 -= Lxr [p + 3] * ujk ;
-                Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
-            }
-            for ( ; p < llen ; p++) Xr [Lir [p]] -= Lxr [p] * ujk ;
+            klu_scatter_sub (Xr, Li, Lx, ujk, llen) ;
         }
     }
 
@@ -1519,32 +1533,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                         {
                             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
-                            double * restrict Xr = X ;
-                            const Int * restrict Lir = Li ;
-                            const double * restrict Lxr = Lx ;
-                            for (p = 0 ; p + 3 < llen ; p += 4)
-                            {
-                                Int i0 = Lir [p] ;
-                                Int i1 = Lir [p + 1] ;
-                                Int i2 = Lir [p + 2] ;
-                                Int i3 = Lir [p + 3] ;
-                                double x0 = Xr [i0] ;
-                                double x1 = Xr [i1] ;
-                                double x2 = Xr [i2] ;
-                                double x3 = Xr [i3] ;
-                                x0 -= Lxr [p]     * ujk ;
-                                x1 -= Lxr [p + 1] * ujk ;
-                                x2 -= Lxr [p + 2] * ujk ;
-                                x3 -= Lxr [p + 3] * ujk ;
-                                Xr [i0] = x0 ;
-                                Xr [i1] = x1 ;
-                                Xr [i2] = x2 ;
-                                Xr [i3] = x3 ;
-                            }
-                            for ( ; p < llen ; p++)
-                            {
-                                Xr [Lir [p]] -= Lxr [p] * ujk ;
-                            }
+                            klu_scatter_sub (X, Li, Lx, ujk, llen) ;
 #else
                             for (p = 0 ; p < llen ; p++)
                             {
@@ -1912,32 +1901,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                         {
                             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
-                            double * restrict Xr = X ;
-                            const Int * restrict Lir = Li ;
-                            const double * restrict Lxr = Lx ;
-                            for (p = 0 ; p + 3 < llen ; p += 4)
-                            {
-                                Int i0 = Lir [p] ;
-                                Int i1 = Lir [p + 1] ;
-                                Int i2 = Lir [p + 2] ;
-                                Int i3 = Lir [p + 3] ;
-                                double x0 = Xr [i0] ;
-                                double x1 = Xr [i1] ;
-                                double x2 = Xr [i2] ;
-                                double x3 = Xr [i3] ;
-                                x0 -= Lxr [p]     * ujk ;
-                                x1 -= Lxr [p + 1] * ujk ;
-                                x2 -= Lxr [p + 2] * ujk ;
-                                x3 -= Lxr [p + 3] * ujk ;
-                                Xr [i0] = x0 ;
-                                Xr [i1] = x1 ;
-                                Xr [i2] = x2 ;
-                                Xr [i3] = x3 ;
-                            }
-                            for ( ; p < llen ; p++)
-                            {
-                                Xr [Lir [p]] -= Lxr [p] * ujk ;
-                            }
+                            klu_scatter_sub (X, Li, Lx, ujk, llen) ;
 #else
                             for (p = 0 ; p < llen ; p++)
                             {
@@ -2092,6 +2056,13 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                 ASSERT (KLU_valid_LU (nk, FALSE, Uip, Ulen, LU)) ;
             }
         }
+    }
+#endif
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    if (Common->status == KLU_OK)
+    {
+        klu_solve_sched_update (Numeric) ;
     }
 #endif
 

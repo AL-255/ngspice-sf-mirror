@@ -128,6 +128,9 @@ static void factor2
         Pinv [k] = EMPTY ;
     }
 #endif
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+    #pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
     for (k = 0 ; k < n ; k++)
     {
         ASSERT (P [k] >= 0 && P [k] < n) ;
@@ -701,6 +704,9 @@ KLU_numeric *KLU_factor         /* returns NULL if error, or a valid
         /* successful non-singular factorization */
         Common->numerical_rank = n ;
         Common->singular_col = n ;
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+        klu_solve_sched_build (Numeric, Symbolic, Common) ;
+#endif
     }
     return (Numeric) ;
 }

@@ -7,6 +7,9 @@
  * using a given ordering (use klu_analyze_given for that case). */
 
 #include "klu_internal.h"
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#include <omp.h>
+#endif
 
 /* ========================================================================== */
 /* === analyze_worker ======================================================= */
@@ -58,6 +61,9 @@ static Int analyze_worker       /* returns KLU_OK or < 0 if error */
         Pinv [k] = EMPTY ;
     }
 #endif
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+    #pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
     for (k = 0 ; k < n ; k++)
     {
         ASSERT (Pbtf [k] >= 0 && Pbtf [k] < n) ;
@@ -87,6 +93,25 @@ static Int analyze_worker       /* returns KLU_OK or < 0 if error */
         k2 = R [block+1] ;
         nk = k2 - k1 ;
         PRINTF (("BLOCK %d, k1 %d k2-1 %d nk %d\n", block, k1, k2-1, nk)) ;
+
+        if (nk == 1)
+        {
+            /* Fast path for singletons: 0 overhead */
+            oldcol = Qbtf [k1] ;
+            pend = Ap [oldcol+1] ;
+            for (p = Ap [oldcol] ; p < pend ; p++)
+            {
+                if (Pinv [Ai [p]] < k1)
+                {
+                    nzoff++ ;
+                }
+            }
+            Q [k1] = oldcol ;
+            P [k1] = Pbtf [k1] ;
+            Lnz [block] = 1 ;
+            lnz += 1 ;
+            continue ;
+        }
 
         /* ------------------------------------------------------------------ */
         /* construct the kth block, C */
