@@ -612,12 +612,9 @@ DCtran(CKTcircuit *ckt,
     int ta_steps_at_ord = 0;
     /* Large-circuit MODEUIC step-0/step-1 startup stabilization (strictly gated on N >= 100k) */
     int uic_large_stabilize = 0;
-    int uic_bypass_held = 0;
-    int uic_saved_bypass = 0;
     double *uic_init_state1 = NULL;
 #define UIC_INIT_CLEANUP() \
     do { \
-        if (uic_bypass_held) { ckt->CKTbypass = uic_saved_bypass; uic_bypass_held = 0; } \
         FREE(uic_init_state1); \
     } while (0)
 #else
@@ -905,9 +902,6 @@ DCtran(CKTcircuit *ckt,
                 SMPmatSize(ckt->CKTmatrix) >= uic_min_n)
             {
                 uic_large_stabilize = 1;
-                uic_saved_bypass = ckt->CKTbypass;
-                ckt->CKTbypass = 0;
-                uic_bypass_held = 1;
                 if (ckt->CKTstate1 && ckt->CKTnumStates > 0) {
                     uic_init_state1 = TMALLOC(double, ckt->CKTnumStates);
                     memcpy(uic_init_state1, ckt->CKTstate1,
