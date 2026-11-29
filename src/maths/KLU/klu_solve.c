@@ -90,19 +90,12 @@ Int KLU_solve
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
 
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
-    double *Bz_orig = (double *) Bz ;
-    double *Bz_par_dbg = NULL ;
     if (nrhs == 1)
     {
         KLUSolveSched *sched = klu_solve_sched_get (Numeric) ;
         if (sched != NULL)
         {
-            Bz_par_dbg = (double *) malloc (n * sizeof (double)) ;
-            if (Bz_par_dbg != NULL)
-            {
-                memcpy (Bz_par_dbg, Bz, n * sizeof (double)) ;
-                klu_solve_parallel_exec (Symbolic, Numeric, Bz_par_dbg, d, Common, sched) ;
-            }
+            return klu_solve_parallel_exec (Symbolic, Numeric, (double *) Bz, d, Common, sched) ;
         }
     }
 #endif
@@ -480,31 +473,7 @@ Int KLU_solve
         Bz  += d*4 ;
     }
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
-    if (Bz_par_dbg != NULL)
-    {
-        static int s_compare_iter = 0 ;
-        s_compare_iter++ ;
-        double max_err = 0.0 ;
-        Int max_k = 0 ;
-        for (Int k = 0 ; k < n ; k++)
-        {
-            double err = fabs (Bz_orig [k] - Bz_par_dbg [k]) ;
-            if (err > max_err) { max_err = err ; max_k = k ; }
-        }
-        if (max_err > 1e-11 || s_compare_iter <= 10)
-        {
-            FILE *fp = fopen ("/tmp/klu_compare.log", "a") ;
-            if (fp != NULL)
-            {
-                fprintf (fp, "[KLU_COMPARE] iter %d: max_err = %e at k=%d (par=%e ser=%e)\n",
-                         s_compare_iter, max_err, max_k, Bz_par_dbg [max_k], Bz_orig [max_k]) ;
-                fclose (fp) ;
-            }
-        }
-        free (Bz_par_dbg) ;
-    }
-#endif
+
 
     return (TRUE) ;
 }

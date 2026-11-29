@@ -1039,6 +1039,11 @@ static Int klu_refactor_parallel_exec
     else
         Numeric->ref_inv_udiag_valid = 0 ;
 
+    if (Common->status == KLU_OK)
+    {
+        klu_solve_sched_update (Numeric) ;
+    }
+
     return (TRUE) ;
 }
 
@@ -1305,8 +1310,13 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                 int eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
                 if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
                 else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
-                return klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
+                Int ok = klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
                     Common, ps, eff_t, use_partial, partial_disabled) ;
+                if (ok && Common->status == KLU_OK)
+                {
+                    klu_solve_sched_update (Numeric) ;
+                }
+                return ok ;
             }
         }
     }

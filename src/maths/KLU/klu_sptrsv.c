@@ -957,15 +957,25 @@ Int klu_solve_parallel_exec
                     }
                     else
                     {
-#pragma omp single
+                        if (g_idx >= 0)
                         {
-                            KLU_lsolve (nk, Lip + k1, Llen + k1, LUbx [block], 1, X + k1) ;
-                            if (inv_udiag != NULL)
-                                KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block],
-                                                inv_udiag + k1, X + k1) ;
-                            else
-                                KLU_usolve (nk, Uip + k1, Ulen + k1, LUbx [block],
-                                            Udiag + k1, 1, X + k1) ;
+                            klu_block_sptrsv_solve (&sched->giant_blocks [g_idx],
+                                                    X + k1,
+                                                    inv_udiag != NULL ? inv_udiag + k1 : NULL,
+                                                    Udiag + k1) ;
+                        }
+                        else
+                        {
+#pragma omp single
+                            {
+                                KLU_lsolve (nk, Lip + k1, Llen + k1, LUbx [block], 1, X + k1) ;
+                                if (inv_udiag != NULL)
+                                    KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block],
+                                                    inv_udiag + k1, X + k1) ;
+                                else
+                                    KLU_usolve (nk, Uip + k1, Ulen + k1, LUbx [block],
+                                                Udiag + k1, 1, X + k1) ;
+                            }
                         }
                     }
                 }
