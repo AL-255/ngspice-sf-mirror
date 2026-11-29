@@ -1276,7 +1276,9 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
 #endif
 
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
-    if (!par_disabled && n >= 2048 && scale >= 0 && have_ref_map && !omp_in_parallel ())
+    if (!par_disabled && n >= 2048 && scale >= 0 && have_ref_map &&
+        (long long) Numeric->lnz + (long long) Numeric->unz >= 100000LL &&
+        !omp_in_parallel ())
     {
         int max_t = omp_get_max_threads () ;
         if (max_t > 1)
