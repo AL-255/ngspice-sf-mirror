@@ -340,8 +340,8 @@ BSIM4v6FastParseLine(BSIM4v6instance *here, char **line, double scale)
             }
         } else if (plen == 5) {
             if (!strncasecmp(param_start, "mulu0", 5)) {
-                here->BSIM4v6u0temp = val;
-                here->BSIM4v6u0tempGiven = TRUE;
+                here->BSIM4v6mulu0 = val;
+                here->BSIM4v6mulu0Given = TRUE;
             } else if (!strncasecmp(param_start, "ngcon", 5)) {
                 here->BSIM4v6ngcon = val;
                 here->BSIM4v6ngconGiven = TRUE;
