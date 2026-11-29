@@ -1715,4 +1715,179 @@ com_precompile(wordlist *wl)
     (void)nglib_precompile(wl->wl_next->wl_word, wl->wl_word);
 }
 
+extern bool ft_batchmode;
+
+/*
+ * Fast zero-switch constant folding + dead local .param elimination on live decks
+ * (e.g. when sw_stat_mismatch=0 and/or sw_stat_global=0 in batch runs without
+ * alterparam/mc_source). Shrinks 22-line PDK device .subckt wrappers to 1 device card.
+ */
+static void
+inp_optimize_zero_switch_subckts(struct card *working)
+{
+    if (!working || ft_ngdebug)
+        return;
+    if (!ft_batchmode && cp_getvar("interactive", CP_BOOL, NULL, 0))
+        return;
+
+    /* First scan: abort if any .control block uses alterparam/mc_source or any .if exists,
+     * and collect top-level (sub_depth == 0) .param assignments in deck order. */
+    NglibParamAssign *gparams = NULL;
+    int ngparams = 0, cap_gparams = 0;
+    int in_control = 0;
+    int sub_depth = 0;
+    bool has_subckt = FALSE;
+
+    for (struct card *c = working; c; c = c->nextcard) {
+        const char *s = c->line;
+        if (!s || *s == '*' || *s == '\0')
+            continue;
+        if (*s == '.') {
+            if (ciprefix(".control", s)) {
+                in_control++;
+                continue;
+            }
+            if (ciprefix(".endc", s)) {
+                if (in_control > 0)
+                    in_control--;
+                continue;
+            }
+        }
+        if (in_control > 0) {
+            if (strstr(s, "alterparam") != NULL || strstr(s, "mc_source") != NULL) {
+                for (int i = 0; i < ngparams; i++) {
+                    tfree(gparams[i].name);
+                    tfree(gparams[i].rhs);
+                }
+                FREE(gparams);
+                return;
+            }
+            continue;
+        }
+        if (*s == '.') {
+            if (ciprefix(".if", s) && (s[3] == '\0' || isspace((unsigned char)s[3]) || s[3] == '(')) {
+                for (int i = 0; i < ngparams; i++) {
+                    tfree(gparams[i].name);
+                    tfree(gparams[i].rhs);
+                }
+                FREE(gparams);
+                return;
+            }
+            if (ciprefix(".subckt", s)) {
+                sub_depth++;
+                has_subckt = TRUE;
+                continue;
+            }
+            if (ciprefix(".ends", s)) {
+                if (sub_depth > 0)
+                    sub_depth--;
+                continue;
+            }
+            if (sub_depth == 0 && ciprefix(".param", s)) {
+                nglib_parse_param_line(s, &gparams, &ngparams, &cap_gparams);
+            }
+        }
+    }
+
+    if (!has_subckt || ngparams == 0) {
+        for (int i = 0; i < ngparams; i++) {
+            tfree(gparams[i].name);
+            tfree(gparams[i].rhs);
+        }
+        FREE(gparams);
+        return;
+    }
+
+    char **zeros = NULL;
+    int nzeros = 0, cap_zeros = 0;
+    for (int i = 0; i < ngparams; i++) {
+        int is_last = 1;
+        for (int j = i + 1; j < ngparams; j++) {
+            if (strcmp(gparams[i].name, gparams[j].name) == 0) {
+                is_last = 0;
+                break;
+            }
+        }
+        if (is_last && nglib_is_literal_zero(gparams[i].rhs)) {
+            if (nzeros == cap_zeros) {
+                cap_zeros = cap_zeros ? cap_zeros * 2 : 16;
+                zeros = TREALLOC(char *, zeros, cap_zeros);
+            }
+            zeros[nzeros++] = copy(gparams[i].name);
+        }
+    }
+    for (int i = 0; i < ngparams; i++) {
+        tfree(gparams[i].name);
+        tfree(gparams[i].rhs);
+    }
+    FREE(gparams);
+
+    if (nzeros == 0)
+        return;
+
+    /* Optimize only top-level .subckt ... .ends blocks whose body references at least one zero param */
+    in_control = 0;
+    for (struct card *c = working; c; ) {
+        const char *s = c->line;
+        if (!s || *s != '.') {
+            c = c->nextcard;
+            continue;
+        }
+        if (ciprefix(".control", s)) {
+            in_control++;
+            c = c->nextcard;
+            continue;
+        }
+        if (ciprefix(".endc", s)) {
+            if (in_control > 0)
+                in_control--;
+            c = c->nextcard;
+            continue;
+        }
+        if (in_control == 0 && ciprefix(".subckt", s)) {
+            struct card *blk_head = c;
+            struct card *blk_tail = c;
+            int d = 1;
+            bool mentions_zero = FALSE;
+            while (blk_tail->nextcard && d > 0) {
+                blk_tail = blk_tail->nextcard;
+                const char *bs = blk_tail->line;
+                if (!bs || *bs == '*')
+                    continue;
+                if (*bs == '.') {
+                    if (ciprefix(".subckt", bs)) {
+                        d++;
+                        continue;
+                    }
+                    if (ciprefix(".ends", bs)) {
+                        d--;
+                        if (d == 0)
+                            break;
+                        continue;
+                    }
+                }
+                if (!mentions_zero) {
+                    for (int zi = 0; zi < nzeros; zi++) {
+                        if (strstr(bs, zeros[zi]) != NULL) {
+                            mentions_zero = TRUE;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (mentions_zero && d == 0) {
+                int folded = 0, dead = 0;
+                nglib_optimize_subckt_block(blk_head, blk_tail, zeros, nzeros, &folded, &dead);
+            }
+            c = blk_tail->nextcard;
+        } else {
+            c = c->nextcard;
+        }
+    }
+
+    for (int zi = 0; zi < nzeros; zi++)
+        tfree(zeros[zi]);
+    FREE(zeros);
+}
+
 #endif /* NGSPICE_NGLIB_CACHE_H */

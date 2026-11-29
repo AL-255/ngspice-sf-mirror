@@ -327,6 +327,21 @@ nupa_init(void)
     dicoS->linecount = dynmaxline;
 }
 
+void
+nupa_set_need_inst_symbols(bool need)
+{
+    if (dicoS)
+        dicoS->need_inst_symbols = need;
+}
+
+char
+nupa_get_category(int linenum)
+{
+    if (!dicoS || !dicoS->dyncategory || linenum < 0 || linenum > dicoS->linecount)
+        return '?';
+    return dicoS->dyncategory[linenum];
+}
+
 
 /* free dicoS (called from com_remcirc()) */
 void
@@ -336,6 +351,8 @@ nupa_del_dicoS(void)
 
     if(!dicoS)
         return;
+
+    dico_free_pools(dicoS);
 
     for (i = dicoS->linecount; i >= 0; i--)
         txfree(dicoS->dynrefptr[i]);
@@ -355,6 +372,7 @@ nupa_done(void)
 {
     int nerrors = dicoS->errcount;
     int dictsize = donedico(dicoS);
+    dico_free_pools(dicoS);
 
     /* We cannot remove dicoS here because numparam is used by
        the .measure statements, which are invoked only after the
@@ -714,7 +732,7 @@ nupa_copy(struct card *deck)
 
 
 int
-nupa_eval(struct card *card)
+nupa_eval_and_check_drop(struct card *card, bool *out_can_drop)
 /* s points to a partially transformed line.
    compute variables if linenum points to a & or .param line.
    if ( the original is an X line,  compute actual params.;
@@ -729,12 +747,13 @@ nupa_eval(struct card *card)
     int idef;                   /* subckt definition line */
     char c;
     bool err = 1;
+    bool can_drop = FALSE;
 
     dicoS->srcline = linenum;
     dicoS->oldline = orig_linenum;
     dicoS->cardline = s;
 
-    c = dicoS->dyncategory[linenum];
+    c = (linenum >= 0 && linenum <= dicoS->linecount) ? dicoS->dyncategory[linenum] : '?';
 
 #ifdef TRACE_NUMPARAMS
     fprintf(stderr, "** SJB - in nupa_eval()\n");
@@ -744,6 +763,8 @@ nupa_eval(struct card *card)
 
     if (c == 'P') {                     /* evaluate parameters */
         nupa_assignment(dicoS, dicoS->dynrefptr[linenum], 'N');
+        if (dicoS->stack_depth > 0)
+            can_drop = TRUE;
     } else if (c == 'B') {              /* substitute braces line */
         /* nupa_substitute() may reallocate line buffer. */
 
@@ -751,17 +772,30 @@ nupa_eval(struct card *card)
         s = card->line;
     } else if (c == 'X') {
         /* compute args of subcircuit, if required */
-        char *inst_name = copy_substring(s, skip_non_ws(s));
-        *inst_name = 'x';
+        char *inst_name = NULL;
+        if (dicoS->need_inst_symbols) {
+            inst_name = copy_substring(s, skip_non_ws(s));
+            *inst_name = 'x';
+        }
 
         idef = findsubckt(dicoS, s);
         if (idef > 0)
-            nupa_subcktcall(dicoS, dicoS->dynrefptr[idef], dicoS->dynrefptr[linenum], inst_name);
-        else
+            nupa_subcktcall(dicoS, idef, dicoS->dynrefptr[idef], dicoS->dynrefptr[linenum], inst_name);
+        else {
+            if (inst_name)
+                tfree(inst_name);
             fprintf(stderr, "Error, illegal subckt call.\n  %s\n", s);
+        }
+        can_drop = TRUE;
     } else if (c == 'U') {              /*  release local symbols = parameters */
         nupa_subcktexit(dicoS);
+        can_drop = TRUE;
+    } else if (*s == '*') {
+        can_drop = TRUE;
     }
+
+    if (out_can_drop)
+        *out_can_drop = can_drop;
 
     evalcountS++;
 
@@ -775,6 +809,12 @@ nupa_eval(struct card *card)
         return 0;
     else
         return 1;
+}
+
+int
+nupa_eval(struct card *card)
+{
+    return nupa_eval_and_check_drop(card, NULL);
 }
 
 

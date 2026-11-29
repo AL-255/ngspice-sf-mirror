@@ -53,7 +53,7 @@ static void cktislinear(CKTcircuit *ckt, struct card *deck);
 void create_circbyline(char *line, bool reset, bool lastline);
 static bool doedit(char *filename);
 static void dotifeval(struct card *deck);
-static void eval_agauss(struct card *deck, char *fcn);
+static void eval_agauss_all(struct card *deck);
 static wordlist *inp_savecurrents(struct card *deck, struct card *options,
         wordlist *wl, wordlist *controls);
 static void recifeval(struct card *pdeck);
@@ -943,10 +943,7 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             /* replace agauss(x,y,z) in each b-line by suitable value, one for all */
             bool statlocal = cp_getvar("statlocal", CP_BOOL, NULL, 0);
             if (!statlocal) {
-                static char* statfcn[] = { "agauss", "gauss", "aunif", "unif", "limit" };
-                int ii;
-                for (ii = 0; ii < 5; ii++)
-                    eval_agauss(deck, statfcn[ii]);
+                eval_agauss_all(deck);
             }
 
             /* Scan the deck again, now also adding .save commands to wl_first */
@@ -1073,10 +1070,7 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             /* FIXME: This is for the local param setting (not yet implemented in
             inp_fix_agauss_in_param() for model parameters according to HSPICE manual)*/
             if (statlocal) {
-                static char *statfcn[] = {"agauss", "gauss", "aunif", "unif", "limit"};
-                int ii;
-                for (ii = 0; ii < 5; ii++)
-                    eval_agauss(deck, statfcn[ii]);
+                eval_agauss_all(deck);
             }
             /* If user wants all currents saved (.options savecurrents), add .save 
             to wl_first with all terminal currents available on selected devices */
@@ -2200,7 +2194,7 @@ static void dotifeval(struct card *deck)
 
         s = t = dd->line;
 
-        if (*s == '*')
+        if (*s != '.' || !ciprefix(".if", s))
             continue;
 
         dottoken = gettok(&t);
@@ -2565,103 +2559,108 @@ limit(double nominal_val, double abs_variation)
  * agauss  in .param lines has been treated already
  */
 static void
-eval_agauss(struct card *deck, char *fcn)
+eval_agauss_card(struct card *card, const char *fcn)
 {
-    struct card *card;
     double x, y, z, val;
-    int skip_control = 0;
+    char *ap, *curr_line = card->line;
 
-    card = deck->nextcard; /* skip title line */
-    for (; card; card = card->nextcard) {
+    while ((ap = search_identifier(curr_line, fcn, curr_line)) != NULL) {
+        char *lparen, *begstr, *contstr = NULL, *new_line, *midstr;
+        char *tmp1str, *tmp2str, *delstr;
+        int nerror = 0;
 
-        char *ap, *curr_line = card->line;
-
-        /* exclude any command inside .control ... .endc */
-        if (ciprefix(".control", curr_line)) {
-            skip_control++;
-            continue;
+        begstr = copy_substring(curr_line, ap);
+        lparen = strchr(ap, '(');
+        tmp1str = midstr = gettok_char(&lparen, ')', FALSE, TRUE);
+        if (!tmp1str) {
+            fprintf(cp_err, "ERROR: Incomplete function %s in line %s\n", fcn, curr_line);
+            tfree(begstr);
+            return;
         }
-        else if (ciprefix(".endc", curr_line)) {
-            skip_control--;
-            continue;
+        contstr = copy(lparen + 1);
+        tmp1str++; /* skip '(' */
+        /* find the parameters, ignore ( ) , */
+        delstr = tmp2str = gettok_np(&tmp1str);
+        if (!tmp2str) {
+            fprintf(cp_err, "ERROR: Incomplete function %s in line %s\n", fcn, curr_line);
+            tfree(begstr);
+            tfree(contstr);
+            return;
         }
-        else if (skip_control > 0) {
-            continue;
+        x = INPevaluate(&tmp2str, &nerror, 1);
+        tfree(delstr);
+        delstr = tmp2str = gettok_np(&tmp1str);
+        if (!tmp2str) {
+            fprintf(cp_err, "ERROR: Incomplete function %s in line %s\n", fcn, curr_line);
+            tfree(begstr);
+            tfree(contstr);
+            return;
         }
-
-        if (*curr_line != 'b')
-            continue;
-
-        while ((ap = search_identifier(curr_line, fcn, curr_line)) != NULL) {
-            char *lparen, *begstr, *contstr = NULL, *new_line, *midstr;
-            char *tmp1str, *tmp2str, *delstr;
-            int nerror = 0;
-
-            begstr = copy_substring(curr_line, ap);
-            lparen = strchr(ap, '(');
-            tmp1str = midstr = gettok_char(&lparen, ')', FALSE, TRUE);
-            if (!tmp1str) {
-                fprintf(cp_err, "ERROR: Incomplete function %s in line %s\n", fcn, curr_line);
-                tfree(begstr);
-                return;
-            }
-            contstr = copy(lparen + 1);
-            tmp1str++; /* skip '(' */
-            /* find the parameters, ignore ( ) , */
+        y = INPevaluate(&tmp2str, &nerror, 1);
+        tfree(delstr);
+        if (cieq(fcn, "agauss")) {
             delstr = tmp2str = gettok_np(&tmp1str);
-            if (!tmp2str) {
-                fprintf(cp_err, "ERROR: Incomplete function %s in line %s\n", fcn, curr_line);
-                tfree(begstr);
-                tfree(contstr);
-                return;
-            }
-            x = INPevaluate(&tmp2str, &nerror, 1);
+            z = INPevaluate(&tmp2str, &nerror, 1);
             tfree(delstr);
+            val = agauss(x, y, z);
+        }
+        else if (cieq(fcn, "gauss")) {
             delstr = tmp2str = gettok_np(&tmp1str);
-            if (!tmp2str) {
-                fprintf(cp_err, "ERROR: Incomplete function %s in line %s\n", fcn, curr_line);
-                tfree(begstr);
-                tfree(contstr);
-                return;
-            }
-            y = INPevaluate(&tmp2str, &nerror, 1);
+            z = INPevaluate(&tmp2str, &nerror, 1);
             tfree(delstr);
-            if (cieq(fcn, "agauss")) {
-                delstr = tmp2str = gettok_np(&tmp1str);
-                z = INPevaluate(&tmp2str, &nerror, 1);
-                tfree(delstr);
-                val = agauss(x, y, z);
-            }
-            else if (cieq(fcn, "gauss")) {
-                delstr = tmp2str = gettok_np(&tmp1str);
-                z = INPevaluate(&tmp2str, &nerror, 1);
-                tfree(delstr);
-                val = gauss(x, y, z);
-            }
-            else if (cieq(fcn, "aunif")) {
-                val = aunif(x, y);
-            }
-            else if (cieq(fcn, "unif")) {
-                val = unif(x, y);
-            }
-            else if (cieq(fcn, "limit")) {
-                val = limit(x, y);
-            }
-            else {
-                fprintf(cp_err, "ERROR: Unknown function %s, cannot evaluate\n", fcn);
-                tfree(begstr);
-                tfree(contstr);
-                tfree(midstr);
-                return;
-            }
-
-            new_line = tprintf("%s%g%s", begstr, val, contstr);
-            tfree(card->line);
-            curr_line = card->line = new_line;
+            val = gauss(x, y, z);
+        }
+        else if (cieq(fcn, "aunif")) {
+            val = aunif(x, y);
+        }
+        else if (cieq(fcn, "unif")) {
+            val = unif(x, y);
+        }
+        else if (cieq(fcn, "limit")) {
+            val = limit(x, y);
+        }
+        else {
+            fprintf(cp_err, "ERROR: Unknown function %s, cannot evaluate\n", fcn);
             tfree(begstr);
             tfree(contstr);
             tfree(midstr);
+            return;
         }
+
+        new_line = tprintf("%s%g%s", begstr, val, contstr);
+        tfree(card->line);
+        curr_line = card->line = new_line;
+        tfree(begstr);
+        tfree(contstr);
+        tfree(midstr);
+    }
+}
+
+static void
+eval_agauss_all(struct card *deck)
+{
+    static const char * const statfcn[5] = { "agauss", "gauss", "aunif", "unif", "limit" };
+    struct card *card;
+    int skip_control = 0;
+
+    for (card = deck->nextcard; card; card = card->nextcard) {
+        char *curr_line = card->line;
+        char c0 = *curr_line;
+
+        if (c0 != 'b') {
+            if (c0 == '.') {
+                if (ciprefix(".control", curr_line))
+                    skip_control++;
+                else if (ciprefix(".endc", curr_line))
+                    skip_control--;
+            }
+            continue;
+        }
+        if (skip_control > 0)
+            continue;
+
+        for (int ii = 0; ii < 5; ii++)
+            eval_agauss_card(card, statfcn[ii]);
     }
 }
 

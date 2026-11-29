@@ -224,10 +224,10 @@ void nghash_resize(NGHASHPTR hashtable, int num)
 #if NGSPICE_OPT_GENERAL
 void nghash_reserve(NGHASHPTR hashtable, int min_entries)
 {
-    if (!hashtable || min_entries < hashtable->need_resize)
+    if (!hashtable || min_entries <= 0)
         return;
-    int req_buckets = (min_entries / hashtable->max_density) + 1;
-    if (req_buckets > hashtable->size)
+    int req_buckets = (int)(((long long)min_entries * 4) / 3) + 1;
+    if (min_entries >= hashtable->need_resize || req_buckets > hashtable->size)
         nghash_resize(hashtable, req_buckets);
 }
 #endif
@@ -243,7 +243,7 @@ NGHASHPTR nghash_init(int num_entries)
 {
 #if NGSPICE_OPT_GENERAL
     return( nghash_init_with_parms( NGHASH_DEF_CMP(NGHASH_FUNC_STR), NGHASH_DEF_HASH(NGHASH_FUNC_STR),
-                                    num_entries, 2,
+                                    num_entries, 1,
                                     NGHASH_DEF_GROW_FACTOR, NGHASH_UNIQUE_TWO) ) ;
 #else
     return( nghash_init_with_parms( NGHASH_DEF_CMP(NGHASH_FUNC_STR), NGHASH_DEF_HASH(NGHASH_FUNC_STR),
@@ -291,9 +291,21 @@ void nghash_empty(NGHASHPTR hashtable, void (*delete_data) (void *),
 
     table = hashtable->hash_table ;
     if( table ) {
+#if NGSPICE_OPT_GENERAL
+        bool clear_sparse = (!hashtable->call_from_free &&
+                             hashtable->num_entries * 8 < hashtable->size &&
+                             ((intptr_t)hashtable->hash_func == NGHASH_FUNC_STR ||
+                              (intptr_t)hashtable->hash_func == NGHASH_FUNC_PTR ||
+                              (intptr_t)hashtable->hash_func == NGHASH_FUNC_NUM));
+#endif
         for( hptr = hashtable->thread ; hptr ; ) {
             zapptr = hptr ;
             hptr = hptr->thread_next ;
+#if NGSPICE_OPT_GENERAL
+            if (clear_sparse) {
+                table[nghash_bucket_idx(hashtable, zapptr->hash)] = NULL;
+            }
+#endif
 
             /* execute user define delete function if requested */
             if( delete_data ) {
@@ -301,13 +313,20 @@ void nghash_empty(NGHASHPTR hashtable, void (*delete_data) (void *),
             }
             if( hashtable->hash_func == NGHASH_DEF_HASH(NGHASH_FUNC_STR) ) {
                 /* we allocated this ourselves we can delete it */
-                NGFREE( zapptr->key ) ;
+                if (zapptr->key != (void *)(zapptr + 1))
+                    NGFREE( zapptr->key ) ;
             } else if( delete_key ) {
                 delete_key (zapptr->key);
             }
             NGFREE( zapptr ) ;
         }
+#if NGSPICE_OPT_GENERAL
+        if (!hashtable->call_from_free && !clear_sparse) {
+            memset(table, 0, (size_t) hashtable->size*sizeof(NGTABLEPTR)) ;
+        }
+#else
         memset(table, 0, (size_t) hashtable->size*sizeof(NGTABLEPTR)) ;
+#endif
     }
     /* free decks associated with tree if they exist */
     hashtable->thread = NULL ; /* initialize list */
@@ -570,7 +589,8 @@ void * nghash_delete(NGHASHPTR hashtable, void * user_key)
                 *prevPtr = curPtr->next ;
                 if( hashtable->hash_func == NGHASH_DEF_HASH(NGHASH_FUNC_STR) ) {
                     /* we allocated this ourselves we can delete it */
-                    NGFREE( curPtr->key ) ;
+                    if (curPtr->key != (void *)(curPtr + 1))
+                        NGFREE( curPtr->key ) ;
                 }
                 user_data_p = curPtr->data ;
                 NGFREE(curPtr);
@@ -652,7 +672,8 @@ void * nghash_delete_special(NGHASHPTR hashtable, void* user_key)
                 *prevPtr = curPtr->next;
                 if (hashtable->hash_func == NGHASH_DEF_HASH(NGHASH_FUNC_STR)) {
                     /* we allocated this ourselves we can delete it */
-                    NGFREE(curPtr->key);
+                    if (curPtr->key != (void *)(curPtr + 1))
+                        NGFREE(curPtr->key);
                 }
                 user_data_p = curPtr->data;
                 NGFREE(curPtr);
@@ -695,9 +716,9 @@ void * nghash_insert(NGHASHPTR hashtable, void * user_key, void * data)
             }
         }
         hashtable->num_entries++;
-        curTable = (NGTABLEPTR)nghash_alloc_uninit(sizeof(NGTABLEBOX));
+        curTable = (NGTABLEPTR)nghash_alloc_uninit(sizeof(NGTABLEBOX) + key_len + 1);
         {
-            char *kdup = (char *)nghash_alloc_uninit(key_len + 1);
+            char *kdup = (char *)(curTable + 1);
             memcpy(kdup, user_key, key_len + 1);
             curTable->key = kdup;
         }
@@ -752,16 +773,17 @@ void * nghash_insert(NGHASHPTR hashtable, void * user_key, void * data)
             }
         }
         hashtable->num_entries++;
-        curTable = (NGTABLEPTR)nghash_alloc_uninit(sizeof(NGTABLEBOX));
-        curTable->data = data;
-        curTable->hash = raw_h;
         if (hashtable->hash_func == NGHASH_DEF_HASH(NGHASH_FUNC_STR)) {
-            char *kdup = (char *)nghash_alloc_uninit(key_len + 1);
+            curTable = (NGTABLEPTR)nghash_alloc_uninit(sizeof(NGTABLEBOX) + key_len + 1);
+            char *kdup = (char *)(curTable + 1);
             memcpy(kdup, user_key, key_len + 1);
             curTable->key = kdup;
         } else {
+            curTable = (NGTABLEPTR)nghash_alloc_uninit(sizeof(NGTABLEBOX));
             curTable->key = user_key;
         }
+        curTable->data = data;
+        curTable->hash = raw_h;
         curTable->next = temptr;
         table[hsum] = curTable;
         if (hashtable->last_entry) {

@@ -247,6 +247,7 @@ static char* libprint(struct card* t, const char *dir);
 
 static void inp_repair_dc_ps(struct card* oldcard);
 static void inp_get_w_l_x(struct card* oldcard);
+static void inp_optimize_zero_switch_subckts(struct card *working);
 
 static char* eval_m(char* line, char* tline);
 static char* eval_tc(char* line, char* tline);
@@ -1343,6 +1344,9 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             delete_names(subckt_w_params);
             return cc;
         }
+
+        if (!has_if)
+            inp_optimize_zero_switch_subckts(working);
 
         struct nscope *root = inp_add_levels(working);
 

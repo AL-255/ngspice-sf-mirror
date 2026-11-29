@@ -40,7 +40,16 @@ typedef struct entry_s {
     double vl;                  /* float value if defined */
     int  ivl;                   /* int value or string buffer index */
     char *sbbase;               /* string buffer base address if any */
+    struct entry_s *free_next;  /* freelist link when pooled */
+    char sym_inline[40];        /* inline buffer for short symbol names */
 } entry_t;
+
+typedef struct nupa_subckt_sig {
+    char   *subname;
+    size_t  subname_len;
+    int     n_params;
+    char  **param_names;
+} nupa_subckt_sig_t;
 
 
 typedef struct {                /* the input scanner data structure */
@@ -51,6 +60,10 @@ typedef struct {                /* the input scanner data structure */
     int stack_depth;            /* current depth of the symbol stack */
     NGHASHPTR *symbols;         /* stack of scopes for symbol lookup */
                                 /*  [0] denotes global scope */
+    NGHASHPTR *scope_pool;      /* reusable scope tables per stack depth */
+    entry_t   *free_entries;    /* pooled entry_t nodes */
+    nupa_subckt_sig_t **subckt_sigs; /* cached formal params indexed by idef */
+    bool need_inst_symbols;     /* whether to populate inst_symbols on pop */
     NGHASHPTR inst_symbols;     /* instance qualified symbols - after a pop */
     char **inst_name;           /* name of subcircuit */
     char **dynrefptr;
@@ -63,12 +76,13 @@ typedef struct {                /* the input scanner data structure */
 
 void initdico(dico_t *);
 int donedico(dico_t *);
+void dico_free_pools(dico_t *);
 void dico_free_entry(entry_t *);
 bool defsubckt(dico_t *, const struct card *);
 int findsubckt(dico_t *, const char *s);
 bool nupa_substitute(dico_t *, const char *s, char **lp);
 bool nupa_assignment(dico_t *, const char *s, char mode);
-bool nupa_subcktcall(dico_t *, const char *s, const char *x,
+bool nupa_subcktcall(dico_t *, int idef, const char *s, const char *x,
         char *inst_name);
 void nupa_subcktexit(dico_t *);
 entry_t *entrynb(dico_t *dico, char *s);
