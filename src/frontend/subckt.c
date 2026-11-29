@@ -88,19 +88,21 @@ extern void tprint(struct card* deck);
 
 
 
+extern bool ft_batchmode;
 struct subs;
-static struct card *doit(struct card *deck, wordlist *modnames);
-static int translate(struct card *deck, char *formal, int flen, char *actual,
-		char *scname, const char *subname, struct subs *subs,
-		wordlist const *modnames);
 struct bxx_buffer;
+static struct card *doit(struct card *deck, wordlist *modnames);
+static int translate(struct card *deck, struct subs *sss_invoked, char *formal, int flen,
+		char *actual, char *scname, const char *subname, struct subs *subs,
+		NGHASHPTR subs_hash, struct bxx_buffer *shared_buf,
+		wordlist const *modnames);
 static void finishLine(struct bxx_buffer *dst, char *src, char *scname);
-static int settrans(char *formal, int flen, char *actual, const char *subname);
-static char *gettrans(const char *name, const char *name_end, bool *isglobal);
-static int numnodes(const char* line, struct subs* subs);
+static int settrans(struct subs *sss, char *formal, int flen, char *actual, const char *subname);
+static int numnodes(const char* line, struct subs* subs, NGHASHPTR subs_hash);
 static int  numdevs(char *s);
 static wordlist *modtranslate(struct card *deck, char *subname, wordlist *new_modnames);
 static void devmodtranslate(struct card *deck, char *subname, wordlist * const orig_modnames);
+static struct card *inp_deckcopy_tail(struct card *deck, struct card **out_tail);
 
 /* hash table to store the global nodes
  * For now its use is limited to avoid double entries in global_nodes[] */
@@ -108,14 +110,19 @@ static NGHASHPTR glonodes = NULL;
 #define DUMMYDATA ((void *)42)
 
 /*---------------------------------------------------------------------
- * table is used in settrans and gettrans -- it holds the netnames used
- * in the .subckt definition (t_old), and in the subcircuit invocation
+ * table is used in settrans and translate_node_name -- it holds the netnames
+ * used in the .subckt definition (t_old), and in the subcircuit invocation
  * (t_new).  The table ends when t_old is NULL.
  *--------------------------------------------------------------------*/
 static struct tab {
-    char *t_old;
+    const char *t_old;
+    size_t t_old_len;
     char *t_new;
-} *table;
+    size_t t_new_len;
+    bool t_old_owned;
+    bool t_new_owned;
+} *table = NULL;
+static int table_cap = 0;
 
 
 /*---------------------------------------------------------------------
@@ -126,6 +133,9 @@ struct subs {
     char *su_name;          /* The .subckt name. */
     char *su_args;          /* The .subckt arguments, space separated. */
     int su_numargs;
+    char **su_formal;       /* Pre-tokenized formal netnames [0..su_numargs-1] */
+    size_t *su_formal_len;  /* Lengths of su_formal[i] */
+    bool su_has_models;     /* True if su_def contains any .model card */
     struct card *su_def;    /* Pointer to the .subckt definition. */
     struct subs *su_next;
 };
@@ -373,33 +383,62 @@ inp_subcktexpand(struct card *deck) {
     free_global_nodes();
     wl_free(modnames);
 
-    /* Count numbers of line in deck after expansion */
-    if (deck) {
-        dynMaxckt = 0; /* number of lines in deck after expansion */
-        for (c = deck; c; c = c->nextcard)
-            dynMaxckt++;
-    }
-
-    /* Now check to see if there are still subckt instances undefined... */
-    for (c = deck; c; c = c->nextcard)
+    /* Single pass: count lines in deck after expansion, verify no undefined
+     * subckt invocations remain, and detect 'a' codemodels or '.meas ... param'. */
+    bool has_a_dev = FALSE;
+    bool has_meas_param = FALSE;
+    dynMaxckt = 0;
+    for (c = deck; c; c = c->nextcard) {
+        dynMaxckt++;
+        char c0 = c->line[0];
+        if (c0 == '*')
+            continue;
         if (ciprefix(invoke, c->line)) {
             fprintf(cp_err, "Error: unknown subckt: %s\n", c->line);
             fprintf(cp_err, "    in line no. %d from file %s\n", c->linenum_orig, c->linesource);
 
             nupa_signal(NUPAEVALDONE);
+            FREE(table);
+            table = NULL;
+            table_cap = 0;
             return NULL;
         }
+        if (c0 == 'a' || c0 == 'A')
+            has_a_dev = TRUE;
+        else if (c0 == '.' && ciprefix(".meas", c->line) && strstr(c->line, "param") != NULL)
+            has_meas_param = TRUE;
+    }
 
-    /* the NUMPARAM final line translation pass */
+    bool is_inter = cp_getvar("interactive", CP_BOOL, NULL, 0);
+    nupa_set_need_inst_symbols(!ft_batchmode || is_inter || has_a_dev || has_meas_param);
+
+    /* the NUMPARAM final line translation pass (compacting dead X/.ends/local-.param/* cards) */
     nupa_signal(NUPASUBDONE);
-    for (c = deck; c; c = c->nextcard)
-        /* 'param' .meas statements can have dependencies on measurement values */
-        /* need to skip evaluating here and evaluate after other .meas statements */
-        if (ciprefix(".meas", c->line) && strstr(c->line, "param")) {
-            ;
-        } else {
-            nupa_eval(c);
+    {
+        struct card *prev_c = NULL;
+        struct card *next_c;
+        bool allow_drop = !ft_ngdebug;
+        for (c = deck; c; c = next_c) {
+            next_c = c->nextcard;
+            if (has_meas_param && c->line[0] == '.' &&
+                ciprefix(".meas", c->line) && strstr(c->line, "param")) {
+                prev_c = c;
+                continue;
+            }
+            bool can_drop = FALSE;
+            nupa_eval_and_check_drop(c, &can_drop);
+            if (allow_drop && can_drop && (prev_c != NULL || next_c != NULL)) {
+                if (prev_c)
+                    prev_c->nextcard = next_c;
+                else
+                    deck = next_c;
+                line_free_x(c, FALSE);
+                dynMaxckt--;
+            } else {
+                prev_c = c;
+            }
         }
+    }
 
 #ifdef TRACE
     fprintf(stderr, "Numparams converted deck:\n");
@@ -413,6 +452,10 @@ inp_subcktexpand(struct card *deck) {
     /*nupa_list_params(stdout);*/
     nupa_copy_inst_dico();
     nupa_signal(NUPAEVALDONE);
+
+    FREE(table);
+    table = NULL;
+    table_cap = 0;
 
     return (deck);  /* return the spliced deck.  */
 }
@@ -519,15 +562,27 @@ doit(struct card *deck, wordlist *modnames) {
                     sss->su_args = copy(s);
                     sss->su_def = c->nextcard;
 
-                    /* count the number of args in the .subckt line */
-                    sss->su_numargs = 0;
+                    /* Pre-tokenize formal node arguments once using gettok() */
+                    int fcap = 8;
+                    int fn = 0;
+                    char *fp = sss->su_args;
+                    sss->su_formal = TMALLOC(char *, fcap);
+                    sss->su_formal_len = TMALLOC(size_t, fcap);
                     for (;;) {
-                        s = skip_ws(s);
-                        if (*s == '\0')
+                        char *ftok = gettok(&fp);
+                        if (!ftok)
                             break;
-                        s = skip_non_ws(s);
-                        sss->su_numargs ++;
+                        if (fn == fcap) {
+                            fcap *= 2;
+                            sss->su_formal = TREALLOC(char *, sss->su_formal, fcap);
+                            sss->su_formal_len = TREALLOC(size_t, sss->su_formal_len, fcap);
+                        }
+                        sss->su_formal[fn] = ftok;
+                        sss->su_formal_len[fn] = strlen(ftok);
+                        fn++;
                     }
+                    sss->su_numargs = fn;
+                    sss->su_has_models = FALSE;
                 }
 
                 /* push `sss' onto the `subs' list */
@@ -564,9 +619,55 @@ doit(struct card *deck, wordlist *modnames) {
         return (deck);
 
     /* Otherwise, expand sub-subcircuits recursively. */
-    for (sss = subs; sss; sss = sss->su_next)  /* iterate through the list of subcircuits */
+    int n_subs = 0;
+    for (sss = subs; sss; sss = sss->su_next) { /* iterate through the list of subcircuits */
         if ((sss->su_def = doit(sss->su_def, modnames)) == NULL)
             return (NULL);
+        /* Strip pure comment cards once and detect whether su_def has any .model card */
+        bool has_mod = FALSE;
+        if (!ft_ngdebug) {
+            struct card * prev_sc = NULL;
+            struct card * sc = sss->su_def;
+            while (sc) {
+                struct card * next_sc = sc->nextcard;
+                if (sc->line[0] == '*' && next_sc != NULL) {
+                    char cat = nupa_get_category(sc->linenum);
+                    if (cat == '?' || cat == '*') {
+                        if (prev_sc)
+                            prev_sc->nextcard = next_sc;
+                        else
+                            sss->su_def = next_sc;
+                        line_free_x(sc, FALSE);
+                        sc = next_sc;
+                        continue;
+                    }
+                } else if (sc->line[0] == '.' && ciprefix(".model", sc->line)) {
+                    has_mod = TRUE;
+                }
+                prev_sc = sc;
+                sc = next_sc;
+            }
+        } else {
+            for (struct card *sc = sss->su_def; sc; sc = sc->nextcard) {
+                if (sc->line[0] == '.' && ciprefix(".model", sc->line)) {
+                    has_mod = TRUE;
+                    break;
+                }
+            }
+        }
+        sss->su_has_models = has_mod;
+        n_subs++;
+    }
+
+    /* Build O(1) subcircuit lookup hash when many .subckts exist in scope */
+    NGHASHPTR subs_hash = NULL;
+    if (n_subs >= 8) {
+        subs_hash = nghash_init((unsigned int)((n_subs * 4) / 3 + 16));
+        for (sss = subs; sss; sss = sss->su_next) {
+            if (nghash_find(subs_hash, sss->su_name) == NULL)
+                nghash_insert(subs_hash, sss->su_name, sss);
+        }
+    }
 
 #ifdef TRACE
     /* SDB debug statement */
@@ -594,36 +695,61 @@ doit(struct card *deck, wordlist *modnames) {
         for (; c; prev_of_c = c, c = c->nextcard) {
             if (ciprefix(invoke, c->line)) {  /* found reference to .subckt (i.e. component with refdes X)  */
 
-                char *tofree, *tofree2, *s, *t;
+                char *tofree, *tofree2 = NULL, *s, *args_start;
+                char scbuf[256];
                 char *scname;
 
                 gotone = TRUE;
-                t = tofree = s = copy(c->line);       /*  s & t hold copy of component line  */
+                tofree = s = copy(c->line);       /*  s holds copy of component line  */
 
-                /*  make scname point to first non-whitepace chars after refdes invocation
-                 * e.g. if invocation is Xreference, *scname = reference
-                 */
-                tofree2 = scname = gettok(&s);
-                /*scname += strlen(invoke);   */
+                /* Extract refdes token into scbuf (or heap if >= 256) and save args_start */
+                s = skip_ws(s);
+                {
+                    const char *tok_s = s;
+                    int paren = 0;
+                    char ch;
+                    while ((ch = *s) != '\0' && !isspace_c(ch)) {
+                        if (ch == '(') paren++;
+                        else if (ch == ')') paren--;
+                        else if (ch == ',' && paren < 1) break;
+                        s++;
+                    }
+                    size_t rlen = (size_t)(s - tok_s);
+                    while (isspace_c(*s) || *s == ',')
+                        s++;
+                    args_start = s;
+                    if (rlen < sizeof(scbuf)) {
+                        memcpy(scbuf, tok_s, rlen);
+                        scbuf[rlen] = '\0';
+                        scname = scbuf;
+                    } else {
+                        tofree2 = scname = copy_substring(tok_s, tok_s + rlen);
+                    }
+                }
                 while ((*scname == ' ') || (*scname == '\t') || (*scname == ':'))
                     scname++;
 
                 /*  Now set s to point to last non-space chars in line (i.e.
                  *   the name of the model invoked
                  */
-                while (*s)
-                    s++;
-                s--;
-                while ((*s == ' ') || (*s == '\t'))
-                    *s-- = '\0';
-                while ((*s != ' ') && (*s != '\t'))
+                s = args_start + strlen(args_start);
+                if (s > args_start) {
                     s--;
-                s++;
+                    while (s >= args_start && ((*s == ' ') || (*s == '\t')))
+                        *s-- = '\0';
+                    while (s >= args_start && (*s != ' ') && (*s != '\t'))
+                        s--;
+                    s++;
+                }
 
-                /* iterate through .subckt list and look for .subckt name invoked */
-                for (sss = subs; sss; sss = sss->su_next)
-                    if (eq(sss->su_name, s))
-                        break;
+                /* Look up .subckt name invoked */
+                if (subs_hash) {
+                    sss = (struct subs *)nghash_find(subs_hash, s);
+                } else {
+                    for (sss = subs; sss; sss = sss->su_next)
+                        if (eq(sss->su_name, s))
+                            break;
+                }
 
 
                 /* At this point, sss points to the .subckt invoked,
@@ -636,12 +762,14 @@ doit(struct card *deck, wordlist *modnames) {
                  * instance of a subckt that is defined above at higher level.
                  */
                 if (sss) {
-//                    tprint(sss->su_def);
-                    struct card *su_deck = inp_deckcopy(sss->su_def);
+                    struct card *su_tail = NULL;
+                    struct card *su_deck = inp_deckcopy_tail(sss->su_def, &su_tail);
+                    bool binned = FALSE;
                     /* If we have modern PDKs, we have to reduce the amount of memory required.
                        We try to reduce the models to the one really used.
                        Otherwise su_deck is full of unused binning models.*/
-                    if ((newcompat.hs || newcompat.spe) && c->w > 0 && c->l > 0) {
+                    if (sss->su_has_models && (newcompat.hs || newcompat.spe) && c->w > 0 && c->l > 0) {
+                        binned = TRUE;
                         /* extract wmin, wmax, lmin, lmax */
                         struct card* new_deck = su_deck;
                         struct card* prev = NULL;
@@ -753,28 +881,32 @@ doit(struct card *deck, wordlist *modnames) {
 
                     /* Change the names of .models found in .subckts . . .  */
                     /* prepend the translated model names to the list `modnames' */
-                    modnames = modtranslate(su_deck, scname, modnames);
-
-                    t = nexttok(t);  /* Throw out the subcircuit refdes */
+                    if (sss->su_has_models)
+                        modnames = modtranslate(su_deck, scname, modnames);
 
                     /* now invoke translate, which handles the remainder of the
                      * translation.
                      */
-                    if (!translate(su_deck, sss->su_args, sss->su_numargs, t, scname, sss->su_name, subs, modnames))
+                    if (!translate(su_deck, sss, sss->su_args, sss->su_numargs, args_start, scname, sss->su_name, subs, subs_hash, NULL, modnames))
                         error = 1;
 
                     /* Now splice the decks together. */
                     c->line[0] = '*'; /* comment the invocation */
                     c->nextcard = su_deck;
-                    c = su_deck;
-                    while (c->nextcard)
-                        c = c->nextcard;
+                    if (!binned && su_tail) {
+                        c = su_tail;
+                    } else {
+                        c = su_deck;
+                        while (c->nextcard)
+                            c = c->nextcard;
+                    }
 
                     c->nextcard = rest_of_c;
                 }
 
                 tfree(tofree);
-                tfree(tofree2);
+                if (tofree2)
+                    tfree(tofree2);
             }
         }
     } while (!error && numpasses-- && gotone);
@@ -806,13 +938,21 @@ doit(struct card *deck, wordlist *modnames) {
 
     wl_delete_slice(modnames, xmodnames);
 
+    if (subs_hash)
+        nghash_free(subs_hash, NULL, NULL);
+
     if (error)
         return NULL;    /* error message already reported; should free() */
 
 
     while (subs) {
         struct subs *rest = subs->su_next;
+        int fi;
 
+        for (fi = 0; fi < subs->su_numargs; fi++)
+            tfree(subs->su_formal[fi]);
+        FREE(subs->su_formal);
+        FREE(subs->su_formal_len);
         tfree(subs->su_name);
         tfree(subs->su_args);
         line_free(subs->su_def, TRUE);
@@ -826,9 +966,11 @@ doit(struct card *deck, wordlist *modnames) {
 
 
 /*-------------------------------------------------------------------*/
-/* Copy a deck, including the actual lines.                          */
+/* Copy a deck, including the actual lines, returning tail in *out_tail */
 /*-------------------------------------------------------------------*/
-struct card * inp_deckcopy(struct card *deck) {
+static struct card *
+inp_deckcopy_tail(struct card *deck, struct card **out_tail)
+{
     struct card *d = NULL, *nd = NULL;
 
     while (deck) {
@@ -845,13 +987,24 @@ struct card * inp_deckcopy(struct card *deck) {
         d->w = deck->w;
         d->l = deck->l;
         d->nf = deck->nf;
-        d->line = copy(deck->line);
+        if (deck->line) {
+            size_t llen = strlen(deck->line) + 1;
+            d->line = TMALLOC(char, llen);
+            memcpy(d->line, deck->line, llen);
+        }
         if (deck->error)
             d->error = copy(deck->error);
-        d->actualLine = inp_deckcopy(deck->actualLine);
+        if (deck->actualLine)
+            d->actualLine = inp_deckcopy_tail(deck->actualLine, NULL);
         deck = deck->nextcard;
     }
+    if (out_tail)
+        *out_tail = d;
     return (nd);
+}
+
+struct card * inp_deckcopy(struct card *deck) {
+    return inp_deckcopy_tail(deck, NULL);
 }
 
 /*
@@ -1084,19 +1237,30 @@ bxx_putc(struct bxx_buffer *t, char c)
 }
 
 
+static inline void
+bxx_put_len(struct bxx_buffer *t, const char *str, size_t n)
+{
+    if ((size_t)(t->limit - t->dst) < n)
+        bxx_extend(t, (int)n);
+    if (n > 0) {
+        memcpy(t->dst, str, n);
+        t->dst += n;
+    }
+}
+
+
 static void
 bxx_put_cstring(struct bxx_buffer *t, const char *cstring)
 {
-    while (*cstring)
-        bxx_putc(t, *cstring++);
+    bxx_put_len(t, cstring, strlen(cstring));
 }
 
 
 static void
 bxx_put_substring(struct bxx_buffer *t, const char *str, const char *end)
 {
-    while (str < end)
-        bxx_putc(t, *str++);
+    if (end > str)
+        bxx_put_len(t, str, (size_t)(end - str));
 }
 
 
@@ -1107,6 +1271,8 @@ bxx_buffer(struct bxx_buffer *t)
         bxx_putc(t, '\0');
     return t->buffer;
 }
+
+static struct bxx_buffer shared_trans_buf = { NULL, NULL, NULL };
 
 
 /*------------------------------------------------------------------------------------------*
@@ -1125,31 +1291,59 @@ bxx_buffer(struct bxx_buffer *t)
  *-------------------------------------------------------------------------------------------*/
 
 static void
-translate_node_name(struct bxx_buffer *buffer, const char *scname, const char *name, const char *name_e)
+translate_node_name_len(struct bxx_buffer *buffer, const char *scname, size_t scname_len,
+                        const char *name, const char *name_e)
 {
-    const char *t;
-    bool isglobal;
-
+    int i;
     if (!name_e)
         name_e = strchr(name, '\0');
+    size_t nlen = (size_t)(name_e - name);
 
-    t = gettrans(name, name_e, &isglobal);
-
-    if (t) {
-        bxx_put_cstring(buffer, t);
-        /* free only if t is global node, nodes from table[].t_new are freed elsewhere */
-        if(isglobal)
-            tfree(t);
-    } else {
-        bxx_put_cstring(buffer, scname);
-        bxx_putc(buffer, '.');
-        bxx_put_substring(buffer, name, name_e);
+    /* Fast path for ground node "0" and global nodes without heap allocation */
+    if (nlen == 1 && name[0] == '0') {
+        bxx_putc(buffer, '0');
+        return;
     }
+    if (glonodes) {
+        char glbuf[256];
+        char *glkey = glbuf;
+        if (nlen < sizeof(glbuf)) {
+            memcpy(glbuf, name, nlen);
+            glbuf[nlen] = '\0';
+        } else {
+            glkey = copy_substring(name, name_e);
+        }
+        bool is_gl = (nghash_find(glonodes, glkey) != NULL);
+        if (glkey != glbuf)
+            tfree(glkey);
+        if (is_gl) {
+            bxx_put_len(buffer, name, nlen);
+            return;
+        }
+    }
+
+    for (i = 0; table[i].t_old; i++) {
+        if (table[i].t_old_len == nlen && memcmp(name, table[i].t_old, nlen) == 0) {
+            bxx_put_len(buffer, table[i].t_new, table[i].t_new_len);
+            return;
+        }
+    }
+
+    bxx_put_len(buffer, scname, scname_len);
+    bxx_putc(buffer, '.');
+    bxx_put_len(buffer, name, nlen);
+}
+
+static void
+translate_node_name(struct bxx_buffer *buffer, const char *scname, const char *name, const char *name_e)
+{
+    translate_node_name_len(buffer, scname, strlen(scname), name, name_e);
 }
 
 
 static void
-translate_inst_name(struct bxx_buffer *buffer, const char *scname, const char *name, const char *name_e)
+translate_inst_name_len(struct bxx_buffer *buffer, const char *scname, size_t scname_len,
+                        const char *name, const char *name_e)
 {
     if (!name_e)
         name_e = strchr(name, '\0');
@@ -1158,19 +1352,54 @@ translate_inst_name(struct bxx_buffer *buffer, const char *scname, const char *n
         bxx_putc(buffer, *name);
         bxx_putc(buffer, '.');
     }
-    bxx_put_cstring(buffer, scname);
+    bxx_put_len(buffer, scname, scname_len);
     bxx_putc(buffer, '.');
-    bxx_put_substring(buffer, name, name_e);
+    bxx_put_len(buffer, name, (size_t)(name_e - name));
+}
+
+static void
+translate_inst_name(struct bxx_buffer *buffer, const char *scname, const char *name, const char *name_e)
+{
+    translate_inst_name_len(buffer, scname, strlen(scname), name, name_e);
+}
+
+/* Zero-allocation slice equivalent of gettok_node() */
+static inline bool
+next_node_slice(char **s, const char **tok, const char **tok_e)
+{
+    char *p = *s;
+    char c;
+    if (!p)
+        return FALSE;
+    while ((c = *p) != '\0' && (isspace_c(c) || c == '(' || c == ')' || c == ','))
+        p++;
+    if (!*p) {
+        *s = p;
+        return FALSE;
+    }
+    *tok = p;
+    while ((c = *p) != '\0' && !isspace_c(c) && c != '(' && c != ')' && c != ',')
+        p++;
+    *tok_e = p;
+    while ((c = *p) != '\0' && (isspace_c(c) || c == '(' || c == ')' || c == ','))
+        p++;
+    *s = p;
+    return TRUE;
 }
 
 
 static int
-translate(struct card *deck, char *formal, int flen, char *actual, char *scname, const char *subname, struct subs *subs, wordlist const *modnames)
+translate(struct card *deck, struct subs *sss_invoked, char *formal, int flen,
+          char *actual, char *scname, const char *subname, struct subs *subs,
+          NGHASHPTR subs_hash, struct bxx_buffer *shared_buf,
+          wordlist const *modnames)
 {
 
     struct card *c;
-    struct bxx_buffer buffer;
+    struct bxx_buffer *bufp = shared_buf ? shared_buf : &shared_trans_buf;
     char *next_name, *name, *t, *nametofree, *paren_ptr;
+    const char *sl_s, *sl_e;
+    size_t scname_len = strlen(scname);
     int nnodes, i, dim;
     int rtn = 0;
 
@@ -1179,10 +1408,11 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
 #ifdef XSPICE
     bool got_vnam = FALSE;
 #endif
-    bxx_init(&buffer);
+    if (!bufp->buffer)
+        bxx_init(bufp);
 
     /* settrans builds the table holding the translated netnames.  */
-    i = settrans(formal, flen, actual, subname);
+    i = settrans(sss_invoked, formal, flen, actual, subname);
     if (i < 0) {
         fprintf(stderr,
                 "Too few parameters for subcircuit type \"%s\" (instance: x%s)\n",
@@ -1199,7 +1429,7 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
         char *s = c->line;
         char dev_type = tolower_c(s[0]);
 
-        bxx_rewind(&buffer);
+        bxx_rewind(bufp);
 
 #ifdef TRACE
         printf("\nIn translate, examining line (dev_type: %c, subname: %s, instance: %s) %s \n", dev_type, subname, scname, s);
@@ -1226,27 +1456,27 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
 
                     comma_ptr = strchr(s, ',');
 
-                    bxx_put_substring(&buffer, s, name);
+                    bxx_put_substring(bufp, s, name);
                     /* i(Vxx) */
                     if (curr) {
-                        translate_inst_name(&buffer, scname, name, paren_ptr);
+                        translate_inst_name_len(bufp, scname, scname_len, name, paren_ptr);
                         s = paren_ptr;
                     }
                     /* V(a,b) */
                     else if (comma_ptr && comma_ptr < paren_ptr) {
-                        translate_node_name(&buffer, scname, name, comma_ptr);
-                        bxx_putc(&buffer, ',');
+                        translate_node_name_len(bufp, scname, scname_len, name, comma_ptr);
+                        bxx_putc(bufp, ',');
                         name = comma_ptr + 1;
-                        translate_node_name(&buffer, scname, name, paren_ptr);
+                        translate_node_name_len(bufp, scname, scname_len, name, paren_ptr);
                         s = paren_ptr;
                     }
                     /* V(a) */
                     else {
-                        translate_node_name(&buffer, scname, name, paren_ptr);
+                        translate_node_name_len(bufp, scname, scname_len, name, paren_ptr);
                         s = paren_ptr;
                     }
                 }
-                bxx_put_cstring(&buffer, s); /* rest of line */
+                bxx_put_cstring(bufp, s); /* rest of line */
                 break;
             }
             else if (ciprefix(".ic", s) || ciprefix(".nodeset", s)) {
@@ -1259,12 +1489,12 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
                         goto quit;
                     }
 
-                    bxx_put_substring(&buffer, s, name);
-                    translate_node_name(&buffer, scname, name, paren_ptr);
+                    bxx_put_substring(bufp, s, name);
+                    translate_node_name_len(bufp, scname, scname_len, name, paren_ptr);
 
                     s = paren_ptr;
                 }
-                bxx_put_cstring(&buffer, s); /* rest of line */
+                bxx_put_cstring(bufp, s); /* rest of line */
                 break;
             } else {
                 continue;
@@ -1286,8 +1516,8 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
             /* translate the instance name according to normal rules */
             name = MIFgettok(&s);
 
-            translate_inst_name(&buffer, scname, name, NULL);
-            bxx_putc(&buffer, ' ');
+            translate_inst_name_len(bufp, scname, scname_len, name, NULL);
+            bxx_putc(bufp, ' ');
 
             /* Now translate the nodes, looking ahead one token to recognize */
             /* when we reach the model name which should not be translated   */
@@ -1312,11 +1542,11 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
                 case '[':
                 case ']':
                 case '~':
-                    bxx_put_cstring(&buffer, name);
+                    bxx_put_cstring(bufp, name);
                     break;
 
                 case '%':
-                    bxx_putc(&buffer, '%');
+                    bxx_putc(bufp, '%');
                     /* don't translate the port type identifier */
                     if (name)
                         tfree(name);
@@ -1325,28 +1555,28 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
                     if (eq(name, "vnam"))
                         got_vnam = TRUE;
                     next_name = MIFgettok(&s);
-                    bxx_put_cstring(&buffer, name);
+                    bxx_put_cstring(bufp, name);
                     break;
 
                 default:
                     if (got_vnam) {
                         /* after %vnam an instance name is following */
-                        translate_inst_name(&buffer, scname, name, NULL);
+                        translate_inst_name_len(bufp, scname, scname_len, name, NULL);
                         got_vnam = FALSE;
                     }
                     else {
                         /* must be a node name at this point, so translate it */
-                        translate_node_name(&buffer, scname, name, NULL);
+                        translate_node_name_len(bufp, scname, scname_len, name, NULL);
                     }
                     break;
 
                 }
-                bxx_putc(&buffer, ' ');
+                bxx_putc(bufp, ' ');
             }
 
             /* copy in the last token, which is the model name */
             if (name) {
-                bxx_put_cstring(&buffer, name);
+                bxx_put_cstring(bufp, name);
                 tfree(name);
             }
 
@@ -1377,27 +1607,25 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
             /* Here's where we translate the refdes to e.g. F:subcircuitname:57
              * and stick the translated name into buffer.
              */
-            translate_inst_name(&buffer, scname, name, NULL);
+            translate_inst_name_len(bufp, scname, scname_len, name, NULL);
             tfree(name);
-            bxx_putc(&buffer, ' ');
+            bxx_putc(bufp, ' ');
 
             /* Next iterate over all nodes (netnames) found and translate them.
              * Ignore controlling nodes as they get special treatment for POLY.
              */
 
-            nnodes = numnodes(c->line, subs);
+            nnodes = numnodes(c->line, subs, subs_hash);
             while (--nnodes >= 0) {
-                name = gettok_node(&s);
-                if (name == NULL) {
+                if (!next_node_slice(&s, &sl_s, &sl_e)) {
                     fprintf(cp_err, "Error: too few nodes: %s\n",
                             c->line);
                     fprintf(cp_err, "    line no. %d from file %s\n", c->linenum_orig, c->linesource);
                     goto quit;
                 }
 
-                translate_node_name(&buffer, scname, name, NULL);
-                tfree(name);
-                bxx_putc(&buffer, ' ');
+                translate_node_name_len(bufp, scname, scname_len, sl_s, sl_e);
+                bxx_putc(bufp, ' ');
             }
 
             /* Next we handle the POLY (if any) */
@@ -1434,7 +1662,7 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
                 }
 
                 /* Write POLY(dim) into buffer */
-                bxx_printf(&buffer, "POLY( %d ) ", dim);
+                bxx_printf(bufp, "POLY( %d ) ", dim);
             }
             else
                 dim = 1;    /* only one controlling source . . . */
@@ -1443,50 +1671,40 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
             /* Now translate the controlling source/nodes */
             nnodes = dim * numdevs(c->line);
             while (--nnodes >= 0) {
-                name = gettok_node(&s);   /* name points to the returned token */
-                if (name == NULL) {
+                if (!next_node_slice(&s, &sl_s, &sl_e)) {
                     fprintf(cp_err, "Error: too few devs: %s\n", c->line);
                     fprintf(cp_err, "    line no. %d from file %s\n", c->linenum_orig, c->linesource);
                     goto quit;
                 }
 
                 if ((dev_type == 'f') || (dev_type == 'h'))
-                    translate_inst_name(&buffer, scname, name, NULL);
+                    translate_inst_name_len(bufp, scname, scname_len, sl_s, sl_e);
                 else
-                    translate_node_name(&buffer, scname, name, NULL);
-                tfree(name);
-                bxx_putc(&buffer, ' ');
+                    translate_node_name_len(bufp, scname, scname_len, sl_s, sl_e);
+                bxx_putc(bufp, ' ');
             }
 
             /* Now write out remainder of line (polynomial coeffs) */
-            finishLine(&buffer, s, scname);
+            finishLine(bufp, s, scname);
             break;
 
         default:            /* this section handles ordinary components */
-            name = gettok_node(&s);  /* changed to gettok_node to handle netlists with ( , ) */
-            if (!name)
+            if (!next_node_slice(&s, &sl_s, &sl_e) || sl_s == sl_e)
                 continue;
-            if (!*name) {
-                tfree(name);
-                continue;
-            }
 
-            translate_inst_name(&buffer, scname, name, NULL);
-            tfree(name);
-            bxx_putc(&buffer, ' ');
+            translate_inst_name_len(bufp, scname, scname_len, sl_s, sl_e);
+            bxx_putc(bufp, ' ');
 
-            nnodes = numnodes(c->line, subs);
+            nnodes = numnodes(c->line, subs, subs_hash);
             while (--nnodes >= 0) {
-                name = gettok_node(&s);
-                if (name == NULL) {
+                if (!next_node_slice(&s, &sl_s, &sl_e)) {
                     fprintf(cp_err, "Error: too few nodes: %s\n", c->line);
                     fprintf(cp_err, "    line no. %d from file %s\n", c->linenum_orig, c->linesource);
                     goto quit;
                 }
 
-                translate_node_name(&buffer, scname, name, NULL);
-                tfree(name);
-                bxx_putc(&buffer, ' ');
+                translate_node_name_len(bufp, scname, scname_len, sl_s, sl_e);
+                bxx_putc(bufp, ' ');
             }
 
             /* Now translate any devices (i.e. controlling sources).
@@ -1495,16 +1713,14 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
              */
             nnodes = numdevs(c->line);
             while (--nnodes >= 0) {
-                name = gettok_node(&s);
-                if (name == NULL) {
+                if (!next_node_slice(&s, &sl_s, &sl_e)) {
                     fprintf(cp_err, "Error: too few devs: %s\n", c->line);
                     fprintf(cp_err, "    line no. %d from file %s\n", c->linenum_orig, c->linesource);
                     goto quit;
                 }
 
-                translate_inst_name(&buffer, scname, name, NULL);
-                tfree(name);
-                bxx_putc(&buffer, ' ');
+                translate_inst_name_len(bufp, scname, scname_len, sl_s, sl_e);
+                bxx_putc(bufp, ' ');
             }
 
             /* Now we finish off the line.  For most components (R, C, etc),
@@ -1512,12 +1728,25 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
              * We also scan through the line for v(something) and
              * i(something)...
              */
-            finishLine(&buffer, s, scname);
+            finishLine(bufp, s, scname);
             break;
         }
 
-        tfree(c->line);
-        c->line = copy(bxx_buffer(&buffer));
+        {
+            size_t new_len = (size_t)(bufp->dst - bufp->buffer);
+            if (new_len > 0 && bufp->buffer[new_len - 1] == '\0')
+                new_len--;
+            else
+                bxx_putc(bufp, '\0');
+            size_t old_len = strlen(c->line);
+            if (new_len <= old_len) {
+                memcpy(c->line, bufp->buffer, new_len + 1);
+            } else {
+                tfree(c->line);
+                c->line = TMALLOC(char, new_len + 1);
+                memcpy(c->line, bufp->buffer, new_len + 1);
+            }
+        }
 
 #ifdef TRACE
         printf("In translate, translated line = %s \n", c->line);
@@ -1528,13 +1757,14 @@ translate(struct card *deck, char *formal, int flen, char *actual, char *scname,
     for (i = 0; ; i++) {
         if (!table[i].t_old && !table[i].t_new)
             break;
-        FREE(table[i].t_old);
-        FREE(table[i].t_new);
+        if (table[i].t_old_owned) {
+            char *tmp_old = (char *)table[i].t_old;
+            tfree(tmp_old);
+        }
+        if (table[i].t_new_owned)
+            tfree(table[i].t_new);
     }
-    FREE(table);
-    table = (struct tab *)NULL;
 
-    bxx_free(&buffer);
     return rtn;
 }
 
@@ -1550,6 +1780,12 @@ finishLine(struct bxx_buffer *t, char *src, char *scname)
     char *buf, *buf_end, which;
     char *s;
     int lastwasalpha;
+
+    /* Fast path: if no '(' exists in remainder of line, no v(...) or i(...) can occur */
+    if (strchr(src, '(') == NULL) {
+        bxx_put_cstring(t, src);
+        return;
+    }
 
     lastwasalpha = 0;
     while (*src) {
@@ -1606,29 +1842,74 @@ finishLine(struct bxx_buffer *t, char *src, char *scname)
  * it also compares the number of nets present in the .subckt definition against
  * the number of nets present in the subcircuit invocation.  It returns 0 if they
  * match, otherwise, it returns an error.
- *
- * Variable definitions:
- * formal = copy of the .subckt definition line (e.g. ".subckt subcircuitname 1 2 3") (string)
- * actual = copy of the .subcircuit invocation line (e.g. "Xexample 4 5 6 subcircuitname") (string)
- * subname = copy of the subcircuit name
  *------------------------------------------------------------------------------*/
 static int
-settrans(char *formal, int flen, char *actual, const char *subname)
+settrans(struct subs *sss, char *formal, int flen, char *actual, const char *subname)
 {
     int i;
+    int need = flen + 2;
+    if (need > table_cap) {
+        int ncap = table_cap ? table_cap * 2 : 64;
+        if (ncap < need)
+            ncap = need + 16;
+        table = TREALLOC(struct tab, table, ncap);
+        table_cap = ncap;
+    }
 
-    flen++; // make flen large enough to detect over- or underflow
-    table = TMALLOC(struct tab, flen + 1);
-    memset(table, 0, (size_t)(flen + 1) * sizeof(struct tab));
+    for (i = 0; i <= flen; i++) {
+        if (i < flen && sss && sss->su_formal) {
+            table[i].t_old = sss->su_formal[i];
+            table[i].t_old_len = sss->su_formal_len[i];
+            table[i].t_old_owned = FALSE;
+        } else if (i < flen) {
+            char *fo = gettok(&formal);
+            table[i].t_old = fo;
+            table[i].t_old_len = fo ? strlen(fo) : 0;
+            table[i].t_old_owned = TRUE;
+        } else {
+            table[i].t_old = NULL;
+            table[i].t_old_len = 0;
+            table[i].t_old_owned = FALSE;
+        }
 
-    for (i = 0; i < flen; i++) {
-        table[i].t_old = gettok(&formal);
-        table[i].t_new = gettok(&actual);
+        /* Extract next actual token in-place from mutable `actual` buffer */
+        char *ac_tok = NULL;
+        size_t ac_len = 0;
+        if (actual) {
+            actual = skip_ws(actual);
+            if (*actual) {
+                int paren = 0;
+                char ch;
+                ac_tok = actual;
+                while ((ch = *actual) != '\0' && !isspace_c(ch)) {
+                    if (ch == '(') paren++;
+                    else if (ch == ')') paren--;
+                    else if (ch == ',' && paren < 1) break;
+                    actual++;
+                }
+                char *ac_end = actual;
+                ac_len = (size_t)(ac_end - ac_tok);
+                while (isspace_c(*actual) || *actual == ',')
+                    actual++;
+                *ac_end = '\0';
+            }
+        }
+        table[i].t_new = ac_tok;
+        table[i].t_new_len = ac_len;
+        table[i].t_new_owned = FALSE;
 
-        if (table[i].t_new == NULL) {
+        if (ac_tok == NULL) {
+            table[i + 1].t_old = NULL;
+            table[i + 1].t_new = NULL;
+            table[i + 1].t_old_owned = FALSE;
+            table[i + 1].t_new_owned = FALSE;
             return -1;          /* Too few actual / too many formal */
         } else if (table[i].t_old == NULL) {
-            if (eq(table[i].t_new, subname))
+            table[i + 1].t_old = NULL;
+            table[i + 1].t_new = NULL;
+            table[i + 1].t_old_owned = FALSE;
+            table[i + 1].t_new_owned = FALSE;
+            if (eq(ac_tok, subname))
                 break;
             else
                 return 1;       /* Too many actual / too few formal */
@@ -1653,45 +1934,13 @@ eq_substr(const char *str, const char *end, const char *cstring)
 }
 
 
-/*------------------------------------------------------------------------------*
- * gettrans returns the name of the top level net if it is in the list,
- * otherwise it returns NULL.
- *------------------------------------------------------------------------------*/
-static char *
-gettrans(const char *name, const char *name_end, bool *isglobal)
-{
-    int i;
-    *isglobal = FALSE;
-
-    if (!name_end)
-        name_end = strchr(name, '\0');
-
-    /* Added by H.Tanaka to translate global nodes */
-    char* newgl = copy_substring(name, name_end);
-    if (nghash_find(glonodes, newgl)) {
-        *isglobal = TRUE;
-        return newgl;
-    }
-    else
-        tfree(newgl);
-
-    for (i = 0; table[i].t_old; i++)
-        if (eq_substr(name, name_end, table[i].t_old)) {
-            *isglobal = FALSE;
-            return table[i].t_new;
-        }
-
-    return (NULL);
-}
-
-
 /* Control nodes for E and G sources are not counted as they vary in
  * the case of POLY. The count returned by get_number_terminals() includes
  * devices for K (mutual inductors) and W (current-controlled switch).
  * x lines are special, when nested and containing parameters.
  * Therefore the old code is kept.*/
 static int
-numnodes(const char* line, struct subs* subs)
+numnodes(const char* line, struct subs* subs, NGHASHPTR subs_hash)
 {
     switch (*line) {
         case 'e':
@@ -1704,6 +1953,23 @@ numnodes(const char* line, struct subs* subs)
         {
             const char* xname_e = skip_back_ws(strchr(line, '\0'), line);
             const char* xname = skip_back_non_ws(xname_e, line);
+            if (subs_hash) {
+                size_t xlen = (size_t)(xname_e - xname);
+                char xbuf[256];
+                char *xkey = xbuf;
+                if (xlen < sizeof(xbuf)) {
+                    memcpy(xbuf, xname, xlen);
+                    xbuf[xlen] = '\0';
+                } else {
+                    xkey = copy_substring(xname, xname_e);
+                }
+                struct subs *found = (struct subs *)nghash_find(subs_hash, xkey);
+                if (xkey != xbuf)
+                    tfree(xkey);
+                if (found)
+                    return found->su_numargs;
+                return get_number_terminals((char *)line);
+            }
             for (; subs; subs = subs->su_next)
                 if (eq_substr(xname, xname_e, subs->su_name))
                     return subs->su_numargs;

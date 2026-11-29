@@ -15,6 +15,9 @@ struct card;
 
 extern char  *nupa_copy(struct card *c);
 extern int    nupa_eval(struct card *card);
+extern int    nupa_eval_and_check_drop(struct card *card, bool *out_can_drop);
+extern char   nupa_get_category(int linenum);
+extern void   nupa_set_need_inst_symbols(bool need);
 extern void   nupa_signal(int sig);
 extern void   nupa_scan(const struct card *card);
 extern void   nupa_list_params(FILE *cp_out);

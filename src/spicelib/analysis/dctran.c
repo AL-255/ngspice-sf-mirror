@@ -610,6 +610,18 @@ DCtran(CKTcircuit *ckt,
     int ta_consec_noncon = 0;
     int ta_steps_since_bkpt = 100;
     int ta_steps_at_ord = 0;
+    /* Large-circuit MODEUIC step-0/step-1 startup stabilization (strictly gated on N >= 100k) */
+    int uic_large_stabilize = 0;
+    int uic_bypass_held = 0;
+    int uic_saved_bypass = 0;
+    double *uic_init_state1 = NULL;
+#define UIC_INIT_CLEANUP() \
+    do { \
+        if (uic_bypass_held) { ckt->CKTbypass = uic_saved_bypass; uic_bypass_held = 0; } \
+        FREE(uic_init_state1); \
+    } while (0)
+#else
+#define UIC_INIT_CLEANUP() do { } while (0)
 #endif
     double startdTime;
     double startsTime;
@@ -886,6 +898,24 @@ DCtran(CKTcircuit *ckt,
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_init(&cf, ckt);
 #endif
+#if NGSPICE_OPT_GENERAL
+        {
+            int uic_min_n = ta_get_env_int("NGSPICE_UIC_INIT_MIN_N", 100000);
+            if ((ckt->CKTmode & MODEUIC) && uic_min_n > 0 &&
+                SMPmatSize(ckt->CKTmatrix) >= uic_min_n)
+            {
+                uic_large_stabilize = 1;
+                uic_saved_bypass = ckt->CKTbypass;
+                ckt->CKTbypass = 0;
+                uic_bypass_held = 1;
+                if (ckt->CKTstate1 && ckt->CKTnumStates > 0) {
+                    uic_init_state1 = TMALLOC(double, ckt->CKTnumStates);
+                    memcpy(uic_init_state1, ckt->CKTstate1,
+                           (size_t)ckt->CKTnumStates * sizeof(double));
+                }
+            }
+        }
+#endif
 
     /* End of (restart || ckt->CKTtime == 0) */
     } else {
@@ -959,6 +989,7 @@ DCtran(CKTcircuit *ckt,
     ckt->CKTbreak = 0;
     /* XXX Error will cause single process to bail. */
     if(error)  {
+        UIC_INIT_CLEANUP();
         UPDATE_STATS(DOING_TRAN);
         return(error);
     }
@@ -981,7 +1012,7 @@ DCtran(CKTcircuit *ckt,
     }
 #endif
 #if NGSPICE_OPT_GENERAL
-    if (ta_pred_mode > 0) {
+    if (ta_pred_mode > 0 || (uic_large_stabilize && ckt->CKTstat->STATaccepted <= 64)) {
         const double *acc_sol = (ckt->CKTtime == 0.0 || ckt->CKTmrSubActive) ? ckt->CKTrhsOld : ckt->CKTrhs;
         ta_sol_save(ckt, acc_sol, (ckt->CKTtime == 0.0) ? 0.0 : olddelta);
     }
@@ -1032,6 +1063,7 @@ DCtran(CKTcircuit *ckt,
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_cleanup(&cf, ckt);
 #endif
+        UIC_INIT_CLEANUP();
         ckt->CKTag[0] = ckt->CKTag[1] = 0.;
         return(OK);
     }
@@ -1040,6 +1072,7 @@ DCtran(CKTcircuit *ckt,
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_cleanup(&cf, ckt);
 #endif
+        UIC_INIT_CLEANUP();
         UPDATE_STATS(DOING_TRAN);
         return(E_PAUSE);
     }
@@ -1132,6 +1165,16 @@ resume:
                 CKTsetBreak(ckt, ckt->CKTstep);
 
             ckt->CKTdelta /= 10;
+#if NGSPICE_OPT_GENERAL
+            if (uic_large_stabilize) {
+                /* Start large MODEUIC circuits in the diagonally dominant cshunt/delta
+                 * regime (~2.5e-17 s) so step 1 converges smoothly on the first try
+                 * instead of wasting 600+ Newton iterations across 6 failed rejections. */
+                double uic_dt0 = ta_get_env_double("NGSPICE_UIC_INIT_DT", 2.5e-17);
+                if (uic_dt0 > 0.0)
+                    ckt->CKTdelta = MIN(ckt->CKTdelta, MAX(uic_dt0, 2.0 * ckt->CKTdelmin));
+            }
+#endif
 #ifdef STEPDEBUG
             (void)printf("delta cut for initial timepoint\n");
 #endif
@@ -1429,6 +1472,20 @@ resume:
         if (ta_pred_mode > 0 && (ckt->CKTmode & MODEINITPRED)) {
             ta_pred_apply(ckt, ta_pred_mode);
             ckt->CKTtaPredActive = 1;
+        } else if (uic_large_stabilize && (ckt->CKTmode & MODEINITPRED) &&
+                   ckt->CKTstat->STATaccepted <= 64 && ckt->CKTtaSol[0]) {
+            /* Prevent DEVpred from linearly extrapolating 2*3.3V - 0V = 6.6V
+             * across the instantaneous t=0 MODEUIC supply jump on step 2, and
+             * slope-limit bitcell settling predictions during early UIC startup! */
+            if (ckt->CKTstat->STATaccepted <= 2) {
+                int sz = SMPmatSize(ckt->CKTmatrix);
+                ta_ensure_sol_buffers(ckt, sz);
+                memcpy(ckt->CKTtaPredVec, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+                memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+            } else {
+                ta_pred_apply(ckt, 1);
+            }
+            ckt->CKTtaPredActive = 1;
         } else {
             ckt->CKTtaPredActive = 0;
         }
@@ -1462,7 +1519,8 @@ resume:
 
         ckt->CKTstat->STATtimePts ++;
         ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
-        if(firsttime && ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
+        if(firsttime && (!uic_large_stabilize || converged == 0) &&
+           ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
             memcpy(ckt->CKTstate2, ckt->CKTstate1,
                    (size_t) ckt->CKTnumStates * sizeof(double));
             memcpy(ckt->CKTstate3, ckt->CKTstate1,
@@ -1476,6 +1534,7 @@ resume:
         }
         /* txl, cpl addition */
         if (converged == 1111) {
+                UIC_INIT_CLEANUP();
                 return(converged);
         }
 
@@ -1501,6 +1560,20 @@ resume:
             redostep = 1;
 #endif
 #if NGSPICE_OPT_GENERAL
+            if (uic_large_stabilize && ckt->CKTstat->STATaccepted <= 64) {
+                if (ckt->CKTtaSol[0]) {
+                    int sz = SMPmatSize(ckt->CKTmatrix);
+                    memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+                }
+                if (firsttime && uic_init_state1 && ckt->CKTnumStates > 0) {
+                    if (ckt->CKTstate1)
+                        memcpy(ckt->CKTstate1, uic_init_state1,
+                               (size_t)ckt->CKTnumStates * sizeof(double));
+                    if (ckt->CKTstate0)
+                        memcpy(ckt->CKTstate0, uic_init_state1,
+                               (size_t)ckt->CKTnumStates * sizeof(double));
+                }
+            }
             ta_pi_valid = 0;
             ta_just_rejected = 1;
             ta_steps_at_ord = 0;
@@ -1573,6 +1646,7 @@ resume:
                - If not the first time step, don not accept, but check the truncation errors,
                  and reduce delta accordingly, thenm redo the step, to bound the error. */
             if (firsttime) {
+                UIC_INIT_CLEANUP();
 #ifdef WANT_SENSE2
                 if(ckt->CKTsenInfo && (ckt->CKTsenInfo->SENmode & TRANSEN)){
                     save1 = ckt->CKTmode;
@@ -1826,6 +1900,10 @@ resume:
                 redostep = 1;
 #endif
 #if NGSPICE_OPT_GENERAL
+                if (uic_large_stabilize && ckt->CKTstat->STATaccepted <= 64 && ckt->CKTtaSol[0]) {
+                    int sz = SMPmatSize(ckt->CKTmatrix);
+                    memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+                }
                 ta_pi_valid = 0;
                 ta_just_rejected = 1;
                 ta_steps_at_ord = 0;
@@ -1855,6 +1933,7 @@ resume:
 #if defined(KLU) && NGSPICE_OPT_GENERAL
                 mr_cf_cleanup(&cf, ckt);
 #endif
+                UIC_INIT_CLEANUP();
                 errMsg = CKTtrouble(ckt, "Timestep too small");
                 SPfrontEnd->OUTendPlot(job->TRANplot);
                 job->TRANplot = NULL;
@@ -1922,6 +2001,7 @@ chkStep:
 
     }
     /* NOTREACHED */
+#undef UIC_INIT_CLEANUP
 }
 
 
