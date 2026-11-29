@@ -351,6 +351,9 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
         if (nthreads > 48) nthreads = 48 ;
     }
 
+    /* Free any existing schedule on this Numeric first */
+    klu_solve_sched_free (Numeric) ;
+
     KLUSolveSched *sched = (KLUSolveSched *) calloc (1, sizeof (KLUSolveSched)) ;
     if (sched == NULL) return ;
 
@@ -666,6 +669,8 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double *X_block,
         }
     }
 
+#pragma omp barrier
+
     /* ---------------------------------------------------------------------- */
     /* Upper solve: U x = y */
     /* ---------------------------------------------------------------------- */
@@ -745,6 +750,8 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double *X_block,
             lev = next_wide ;
         }
     }
+
+#pragma omp barrier
 }
 
 /* Multi-tier, lock-free, 100% deterministic IEEE-754 bit-exact parallel KLU_solve */
@@ -820,7 +827,7 @@ Int klu_solve_parallel_exec
         /* ------------------------------------------------------------------ */
         /* Phase 2: BTF Block-DAG Level-Set Solve */
         /* ------------------------------------------------------------------ */
-        for (Int b_lev = sched->n_block_levels - 1 ; b_lev >= 0 ; b_lev--)
+        for (Int b_lev = 0 ; b_lev < sched->n_block_levels ; b_lev++)
         {
             Int start = block_level_ptr [b_lev] ;
             Int end = block_level_ptr [b_lev + 1] ;
