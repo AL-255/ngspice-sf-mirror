@@ -6,7 +6,55 @@
  * or KLU_analyze_given.
  */
 
+#include <string.h>
 #include "klu_internal.h"
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+#include <omp.h>
+#endif
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+static void klu_sort_col_pairs (Int *idx, double *val, Int len, Int *ti, double *tv)
+{
+    if (len <= 1) return ;
+    if (len <= 32)
+    {
+        for (Int a = 1 ; a < len ; a++)
+        {
+            Int ki = idx [a] ;
+            double kv = val [a] ;
+            Int b = a - 1 ;
+            while (b >= 0 && idx [b] > ki)
+            {
+                idx [b + 1] = idx [b] ;
+                val [b + 1] = val [b] ;
+                b-- ;
+            }
+            idx [b + 1] = ki ;
+            val [b + 1] = kv ;
+        }
+        return ;
+    }
+    for (Int width = 1 ; width < len ; width *= 2)
+    {
+        for (Int l = 0 ; l < len ; l += 2 * width)
+        {
+            Int mid = (l + width < len) ? (l + width) : len ;
+            Int r   = (l + 2 * width < len) ? (l + 2 * width) : len ;
+            Int ia = l, ib = mid, ko = l ;
+            while (ia < mid && ib < r)
+            {
+                if (idx [ia] <= idx [ib]) { ti [ko] = idx [ia] ; tv [ko] = val [ia] ; ia++ ; }
+                else                      { ti [ko] = idx [ib] ; tv [ko] = val [ib] ; ib++ ; }
+                ko++ ;
+            }
+            while (ia < mid) { ti [ko] = idx [ia] ; tv [ko] = val [ia] ; ia++ ; ko++ ; }
+            while (ib < r)   { ti [ko] = idx [ib] ; tv [ko] = val [ib] ; ib++ ; ko++ ; }
+        }
+        memcpy (idx, ti, (size_t) len * sizeof (Int)) ;
+        memcpy (val, tv, (size_t) len * sizeof (double)) ;
+    }
+}
+#endif
 
 /* ========================================================================== */
 /* === KLU_factor2 ========================================================== */
@@ -335,6 +383,100 @@ static void factor2
         ASSERT (Offi [p] >= 0 && Offi [p] < n) ;
         Offi [p] = Pinv [Offi [p]] ;
     }
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    /* Sort (Ui, Ux) and (Li, Lx) in strictly increasing row-index order for
+     * large matrices (n >= 2048): improves Lsolve/Usolve/refactor cache locality
+     * and places subtree dependencies before monotonic separator dependencies
+     * for bit-exact multi-core wavefront refactorization. */
+    if (Common->status >= KLU_OK && n >= 2048)
+    {
+        Int max_clen = 0 ;
+        for (k = 0 ; k < n ; k++)
+        {
+            if (Llen [k] > max_clen) max_clen = Llen [k] ;
+            if (Ulen [k] > max_clen) max_clen = Ulen [k] ;
+        }
+        if (max_clen > 1)
+        {
+            int max_t = omp_get_max_threads () ;
+            if ((long long) lnz + (long long) unz >= 100000LL &&
+                max_t > 1 && !omp_in_parallel ())
+            {
+                int sort_t = (max_t > 32) ? 32 : max_t ;
+                #pragma omp parallel num_threads(sort_t)
+                {
+                    Int *ti = (Int *) malloc ((size_t) (max_clen + 1) * sizeof (Int)) ;
+                    double *tv = (double *) malloc ((size_t) (max_clen + 1) * sizeof (double)) ;
+                    if (ti != NULL && tv != NULL)
+                    {
+                        for (Int sb = 0 ; sb < nblocks ; sb++)
+                        {
+                            Int sk1 = R [sb], snk = R [sb + 1] - sk1 ;
+                            if (snk <= 1) continue ;
+                            Unit *sLU = LUbx [sb] ;
+                            Int *sLip = Lip + sk1, *sLlen = Llen + sk1 ;
+                            Int *sUip = Uip + sk1, *sUlen = Ulen + sk1 ;
+                            if (snk >= 512)
+                            {
+                                #pragma omp for schedule(dynamic, 128) nowait
+                                for (Int sk = 0 ; sk < snk ; sk++)
+                                {
+                                    Int *Ui_s, *Li_s, ulen_s, llen_s ;
+                                    double *Ux_s, *Lx_s ;
+                                    GET_POINTER (sLU, sUip, sUlen, Ui_s, Ux_s, sk, ulen_s) ;
+                                    klu_sort_col_pairs (Ui_s, Ux_s, ulen_s, ti, tv) ;
+                                    GET_POINTER (sLU, sLip, sLlen, Li_s, Lx_s, sk, llen_s) ;
+                                    klu_sort_col_pairs (Li_s, Lx_s, llen_s, ti, tv) ;
+                                }
+                            }
+                            else
+                            {
+                                #pragma omp single nowait
+                                {
+                                    for (Int sk = 0 ; sk < snk ; sk++)
+                                    {
+                                        Int *Ui_s, *Li_s, ulen_s, llen_s ;
+                                        double *Ux_s, *Lx_s ;
+                                        GET_POINTER (sLU, sUip, sUlen, Ui_s, Ux_s, sk, ulen_s) ;
+                                        klu_sort_col_pairs (Ui_s, Ux_s, ulen_s, ti, tv) ;
+                                        GET_POINTER (sLU, sLip, sLlen, Li_s, Lx_s, sk, llen_s) ;
+                                        klu_sort_col_pairs (Li_s, Lx_s, llen_s, ti, tv) ;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    free (ti) ;
+                    free (tv) ;
+                }
+            }
+            else
+            {
+                Int *ti = Iwork ;
+                double *tv = (double *) X ;
+                for (block = 0 ; block < nblocks ; block++)
+                {
+                    k1 = R [block] ;
+                    nk = R [block + 1] - k1 ;
+                    if (nk <= 1) continue ;
+                    Unit *sLU = LUbx [block] ;
+                    Int *sLip = Lip + k1, *sLlen = Llen + k1 ;
+                    Int *sUip = Uip + k1, *sUlen = Ulen + k1 ;
+                    for (k = 0 ; k < nk ; k++)
+                    {
+                        Int *Ui_s, *Li_s, ulen_s, llen_s ;
+                        double *Ux_s, *Lx_s ;
+                        GET_POINTER (sLU, sUip, sUlen, Ui_s, Ux_s, k, ulen_s) ;
+                        klu_sort_col_pairs (Ui_s, Ux_s, ulen_s, ti, tv) ;
+                        GET_POINTER (sLU, sLip, sLlen, Li_s, Lx_s, k, llen_s) ;
+                        klu_sort_col_pairs (Li_s, Lx_s, llen_s, ti, tv) ;
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     PRINTF (("\n------------------- Off diagonal entries, new:\n")) ;
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
