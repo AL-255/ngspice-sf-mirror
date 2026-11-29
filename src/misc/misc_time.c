@@ -178,6 +178,8 @@ void perf_timer_get_time(PerfTime *time)
 }
 
 #ifdef USE_OMP
+#include "ngspice/cktdefs.h"
+
 static const void *s_omp_ckt = NULL;
 static int s_omp_max_t = 0;
 static int s_omp_peak_work = 0;
@@ -185,37 +187,80 @@ static int s_omp_peak_nz = 0;
 static int s_omp_team_nt = 1;
 
 #if defined(__linux__)
+static int s_orig_saved = 0;
+static cpu_set_t s_orig_cpuset;
 static int s_disc_max_t = 0;
+static int s_n_native = 0;
+static cpu_set_t s_native_mask[256];
 static int s_n_ordered = 0;
 static int s_ordered[256];
+static int s_custom_pinned = 0;
 static int s_bound_team_nt = 0;
+
+static void
+ngspice_restore_native_affinity(int max_threads)
+{
+    if (!s_custom_pinned || omp_in_parallel())
+        return;
+    int nt = s_n_native;
+    if (max_threads > nt)
+        nt = (max_threads <= 256) ? max_threads : 256;
+    if (nt > 1) {
+        #pragma omp parallel num_threads(nt)
+        {
+            int tid = omp_get_thread_num();
+            if (tid < s_n_native)
+                (void)sched_setaffinity(0, sizeof(cpu_set_t), &s_native_mask[tid]);
+            else if (s_orig_saved)
+                (void)sched_setaffinity(0, sizeof(cpu_set_t), &s_orig_cpuset);
+        }
+    } else if (s_n_native > 0) {
+        (void)sched_setaffinity(0, sizeof(cpu_set_t), &s_native_mask[0]);
+    } else if (s_orig_saved) {
+        (void)sched_setaffinity(0, sizeof(cpu_set_t), &s_orig_cpuset);
+    }
+    s_custom_pinned = 0;
+    s_bound_team_nt = 0;
+}
 
 static void
 ngspice_discover_ccds_once(int max_threads)
 {
     if (max_threads <= 1 || s_disc_max_t == max_threads || omp_in_parallel())
         return;
+    if (!s_orig_saved) {
+        CPU_ZERO(&s_orig_cpuset);
+        (void)sched_getaffinity(0, sizeof(cpu_set_t), &s_orig_cpuset);
+        s_orig_saved = 1;
+    }
+    if (s_custom_pinned) {
+        /* Restore full process cpuset on tid 0 before spawning a resized discovery team */
+        if (s_orig_saved)
+            (void)sched_setaffinity(0, sizeof(cpu_set_t), &s_orig_cpuset);
+        s_custom_pinned = 0;
+        s_bound_team_nt = 0;
+    }
     s_disc_max_t = max_threads;
     s_n_ordered = 0;
-    s_bound_team_nt = 0;
+    s_n_native = 0;
     if (getenv("NGSPICE_NO_CCD_REBIND") != NULL)
         return;
 
     enum { MAX_CPUS = 512 };
     int nt = (max_threads <= 256) ? max_threads : 256;
-    cpu_set_t per_tid[256];
 
     #pragma omp parallel num_threads(nt)
     {
         int tid = omp_get_thread_num();
-        CPU_ZERO(&per_tid[tid]);
-        (void)sched_getaffinity(0, sizeof(cpu_set_t), &per_tid[tid]);
+        CPU_ZERO(&s_native_mask[tid]);
+        (void)sched_getaffinity(0, sizeof(cpu_set_t), &s_native_mask[tid]);
     }
+    s_n_native = nt;
 
     cpu_set_t umask;
     CPU_ZERO(&umask);
     for (int t = 0; t < nt; t++)
-        CPU_OR(&umask, &umask, &per_tid[t]);
+        CPU_OR(&umask, &umask, &s_native_mask[t]);
 
     int avail[MAX_CPUS];
     int c_numa[MAX_CPUS];
@@ -320,21 +365,28 @@ ngspice_discover_ccds_once(int max_threads)
 }
 
 static void
-ngspice_ensure_omp_team_bound(int max_threads, int team_nt)
+ngspice_ensure_omp_team_bound(int max_threads, int team_nt, int allow_custom_pin)
 {
-    if (team_nt <= 1 || omp_in_parallel())
+    if (omp_in_parallel())
         return;
+    if (!allow_custom_pin || team_nt <= 1) {
+        if (s_custom_pinned)
+            ngspice_restore_native_affinity(max_threads);
+        return;
+    }
     ngspice_discover_ccds_once(max_threads);
-    if (s_bound_team_nt == team_nt)
+    if (s_custom_pinned && s_bound_team_nt == team_nt)
         return;
-    s_bound_team_nt = team_nt;
     if (s_n_ordered < team_nt)
         return;
+    if (s_custom_pinned)
+        ngspice_restore_native_affinity(max_threads);
 
     /* Materialize pool->last_team of size team_nt FIRST so libgomp finishes its own
      * gomp_init_thread_affinity, then pin threads 0..team_nt-1 onto fullest L3 CCDs.
-     * Because all parallel regions in this circuit use team_nt, pool->last_team is
-     * reused 100% of the time and libgomp never overwrites this affinity!
+     * Only enabled when KLU_factor/refactor cannot enter #pragma omp parallel
+     * (!CKTkluMODE or Symbolic->n < 2048), guaranteeing pool->last_team never
+     * resizes and zero cross-module core collisions with gomp_places_list[].
      */
     #pragma omp parallel num_threads(team_nt)
     {
@@ -344,6 +396,8 @@ ngspice_ensure_omp_team_bound(int max_threads, int team_nt)
         CPU_SET(s_ordered[tid], &one);
         (void)sched_setaffinity(0, sizeof(cpu_set_t), &one);
     }
+    s_custom_pinned = 1;
+    s_bound_team_nt = team_nt;
 }
 #endif
 
@@ -398,7 +452,18 @@ ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_wor
     if (nt <= 1)
         return 1;
 #if defined(__linux__)
-    ngspice_ensure_omp_team_bound(max_t, nt);
+    int allow_custom_pin = 0;
+    if (ckt != NULL && nt <= 16) {
+        const CKTcircuit *c = (const CKTcircuit *)ckt;
+        int klu_par_possible = 0;
+#ifdef KLU
+        if (c->CKTkluMODE && c->CKTmaxEqNum >= 2049)
+            klu_par_possible = 1;
+#endif
+        if (!klu_par_possible)
+            allow_custom_pin = 1;
+    }
+    ngspice_ensure_omp_team_bound(max_t, nt, allow_custom_pin);
 #endif
     return nt;
 }
