@@ -549,9 +549,9 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
     g_klu_solve_table [g_klu_solve_len++] = sched ;
     klu_solve_spin_unlock () ;
 
-    printf ("[KLU_SCHED] n=%d nblocks=%d levels=%d giant_blocks=%d threads=%d\n",
-            n, nblocks, n_block_levels, n_giant, nthreads) ;
-    fflush (stdout) ;
+    fprintf (stderr, "[KLU_SCHED] n=%d nblocks=%d levels=%d giant_blocks=%d threads=%d\n",
+             n, nblocks, n_block_levels, n_giant, nthreads) ;
+    fflush (stderr) ;
 }
 
 void klu_solve_sched_update (klu_numeric *Numeric)
