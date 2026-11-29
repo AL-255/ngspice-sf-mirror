@@ -9,6 +9,7 @@ Modified: 2000 AlansFixes
 
 /* structure declarations used by either/both input package */
 
+#include <stdint.h>
 #include "ngspice/gendefs.h"
 #include "ngspice/ifsim.h"
 #include "ngspice/inpptree.h"
@@ -19,12 +20,16 @@ typedef struct INPmodel INPmodel;
 struct INPtab {
     char *t_ent;
     struct INPtab *t_next;
+    uint32_t t_hash;
+    uint32_t t_len;
 };
 
 struct INPnTab {
     char *t_ent;
     CKTnode *t_node;
     struct INPnTab *t_next;
+    uint32_t t_hash;
+    uint32_t t_len;
 };
 
 struct INPtables {
@@ -32,6 +37,8 @@ struct INPtables {
     struct INPnTab **INPtermsymtab;
     int INPsize;
     int INPtermsize;
+    int INPsizemask;
+    int INPtermsizemask;
     GENmodel *defAmod;
     GENmodel *defBmod;
     GENmodel *defCmod;
@@ -129,12 +136,14 @@ char *INPgetMod(CKTcircuit *, char *, INPmodel **, INPtables *);
 char *INPgetModBin(CKTcircuit *, char *, INPmodel **, INPtables *, char *);
 int INPgetTok(char **, char **, int);
 int INPgetNetTok(char **, char **, int);
+int INPgetNetTokSlice(char **line, const char **token_start, size_t *token_len, int gobble);
 void INPgetTree(char **, INPparseTree **, CKTcircuit *, INPtables *);
 void INPfreeTree(IFparseTree *);
 IFvalue *INPgetValue(CKTcircuit *, char **, int, INPtables *);
 int INPgndInsert(CKTcircuit *, char **, INPtables *, CKTnode **);
 int INPinsertNofree(char **token, INPtables *tab);
 int INPinsert(char **, INPtables *);
+int INPinsertSlice(const char *token, size_t len, INPtables *tab, char **out_name);
 int INPretrieve(char **, INPtables *);
 int INPremove(char *, INPtables *);
 INPmodel *INPlookMod(const char *);
@@ -147,7 +156,9 @@ void INPpas3(
 void INPpas4(CKTcircuit *, INPtables *);
 int INPpName(char *, IFvalue *, CKTcircuit *, int, GENinstance *);
 int INPtermInsert(CKTcircuit *, char **, INPtables *, CKTnode **);
+int INPtermInsertSlice(CKTcircuit *ckt, const char *token, size_t len, INPtables *tab, CKTnode **node, char **out_name);
 int INPtermSearch(CKTcircuit*, char**, INPtables*, CKTnode**);
+int INPtermSearchSlice(CKTcircuit *ckt, const char *token, size_t len, INPtables *tab, CKTnode **node, char **out_name);
 int INPmkTerm(CKTcircuit *, char **, INPtables *, CKTnode **);
 int INPtypelook(char *);
 int INP2dot(CKTcircuit *, INPtables *, struct card *, TSKtask *, CKTnode *);

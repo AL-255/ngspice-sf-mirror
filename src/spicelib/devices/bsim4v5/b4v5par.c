@@ -212,3 +212,195 @@ IFvalue *select)
     }
     return(OK);
 }
+
+extern double INPevaluate(char **, int *, int);
+
+int
+BSIM4v5FastParseLine(BSIM4v5instance *here, char **line, double scale)
+{
+    char *s = *line;
+
+    while (*s != '\0') {
+        while (*s == ' ' || *s == '\t' || *s == ',' || *s == '\r' || *s == '\n')
+            s++;
+        if (*s == '\0' || *s == ';' || *s == '$') {
+            *line = s;
+            return 0;
+        }
+
+        char *param_start = s;
+        while (*s != '\0' && *s != '=' && *s != ' ' && *s != '\t' && *s != ',' && *s != '\r' && *s != '\n')
+            s++;
+
+        size_t plen = (size_t)(s - param_start);
+        if (plen == 0)
+            break;
+
+        while (*s == ' ' || *s == '\t')
+            s++;
+
+        if (*s == '=') {
+            s++;
+            while (*s == ' ' || *s == '\t')
+                s++;
+        }
+
+        int err = 0;
+        double val = INPevaluate(&s, &err, 0);
+        if (err != 0) {
+            if (plen == 3 && (param_start[0] == 'o' || param_start[0] == 'O') &&
+                             (param_start[1] == 'f' || param_start[1] == 'F') &&
+                             (param_start[2] == 'f' || param_start[2] == 'F')) {
+                here->BSIM4v5off = 1;
+                continue;
+            }
+            *line = param_start;
+            return -1;
+        }
+
+        if (plen == 1) {
+            char c = tolower_c(param_start[0]);
+            if (c == 'l') {
+                here->BSIM4v5l = val * scale;
+                here->BSIM4v5lGiven = TRUE;
+            } else if (c == 'w') {
+                here->BSIM4v5w = val * scale;
+                here->BSIM4v5wGiven = TRUE;
+            } else if (c == 'm') {
+                here->BSIM4v5m = val;
+                here->BSIM4v5mGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else if (plen == 2) {
+            char c0 = tolower_c(param_start[0]);
+            char c1 = tolower_c(param_start[1]);
+            if (c0 == 'n' && c1 == 'f') {
+                here->BSIM4v5nf = val;
+                here->BSIM4v5nfGiven = TRUE;
+            } else if (c0 == 'a' && c1 == 's') {
+                here->BSIM4v5sourceArea = val * scale * scale;
+                here->BSIM4v5sourceAreaGiven = TRUE;
+            } else if (c0 == 'a' && c1 == 'd') {
+                here->BSIM4v5drainArea = val * scale * scale;
+                here->BSIM4v5drainAreaGiven = TRUE;
+            } else if (c0 == 'p' && c1 == 's') {
+                here->BSIM4v5sourcePerimeter = val * scale;
+                here->BSIM4v5sourcePerimeterGiven = TRUE;
+            } else if (c0 == 'p' && c1 == 'd') {
+                here->BSIM4v5drainPerimeter = val * scale;
+                here->BSIM4v5drainPerimeterGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'a') {
+                here->BSIM4v5sa = val * scale;
+                here->BSIM4v5saGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'b') {
+                here->BSIM4v5sb = val * scale;
+                here->BSIM4v5sbGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'd') {
+                here->BSIM4v5sd = val * scale;
+                here->BSIM4v5sdGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'c') {
+                here->BSIM4v5sc = val * scale;
+                here->BSIM4v5scGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else if (plen == 3) {
+            char c0 = tolower_c(param_start[0]);
+            char c1 = tolower_c(param_start[1]);
+            char c2 = tolower_c(param_start[2]);
+            if (c0 == 'n' && c1 == 'r' && c2 == 'd') {
+                here->BSIM4v5drainSquares = val;
+                here->BSIM4v5drainSquaresGiven = TRUE;
+            } else if (c0 == 'n' && c1 == 'r' && c2 == 's') {
+                here->BSIM4v5sourceSquares = val;
+                here->BSIM4v5sourceSquaresGiven = TRUE;
+            } else if (c0 == 'm' && c1 == 'i' && c2 == 'n') {
+                here->BSIM4v5min = (int)floor(val + 0.5);
+                here->BSIM4v5minGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'c' && c2 == 'a') {
+                here->BSIM4v5sca = val;
+                here->BSIM4v5scaGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'c' && c2 == 'b') {
+                here->BSIM4v5scb = val;
+                here->BSIM4v5scbGiven = TRUE;
+            } else if (c0 == 's' && c1 == 'c' && c2 == 'c') {
+                here->BSIM4v5scc = val;
+                here->BSIM4v5sccGiven = TRUE;
+            } else if (c0 == 'x' && c1 == 'g' && c2 == 'w') {
+                here->BSIM4v5xgw = val * scale;
+                here->BSIM4v5xgwGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else if (plen == 5) {
+            if (!strncasecmp(param_start, "mulu0", 5)) {
+                here->BSIM4v5u0temp = val;
+                here->BSIM4v5u0tempGiven = TRUE;
+            } else if (!strncasecmp(param_start, "ngcon", 5)) {
+                here->BSIM4v5ngcon = val;
+                here->BSIM4v5ngconGiven = TRUE;
+            } else if (!strncasecmp(param_start, "dtemp", 5)) {
+                here->BSIM4v5dtemp = val;
+                here->BSIM4v5dtempGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else if (plen == 6) {
+            if (!strncasecmp(param_start, "delvto", 6) || !strncasecmp(param_start, "delvt0", 6)) {
+                here->BSIM4v5delvto = val;
+                here->BSIM4v5delvtoGiven = TRUE;
+            } else if (!strncasecmp(param_start, "geomod", 6)) {
+                here->BSIM4v5geoMod = (int)floor(val + 0.5);
+                here->BSIM4v5geoModGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else if (plen == 4) {
+            if (!strncasecmp(param_start, "rbdb", 4)) {
+                here->BSIM4v5rbdb = val;
+                here->BSIM4v5rbdbGiven = TRUE;
+            } else if (!strncasecmp(param_start, "rbsb", 4)) {
+                here->BSIM4v5rbsb = val;
+                here->BSIM4v5rbsbGiven = TRUE;
+            } else if (!strncasecmp(param_start, "rbpb", 4)) {
+                here->BSIM4v5rbpb = val;
+                here->BSIM4v5rbpbGiven = TRUE;
+            } else if (!strncasecmp(param_start, "rbps", 4)) {
+                here->BSIM4v5rbps = val;
+                here->BSIM4v5rbpsGiven = TRUE;
+            } else if (!strncasecmp(param_start, "rbpd", 4)) {
+                here->BSIM4v5rbpd = val;
+                here->BSIM4v5rbpdGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else if (plen == 7) {
+            if (!strncasecmp(param_start, "rgeomod", 7)) {
+                here->BSIM4v5rgeoMod = (int)floor(val + 0.5);
+                here->BSIM4v5rgeoModGiven = TRUE;
+            } else if (!strncasecmp(param_start, "rgatemod", 7)) {
+                here->BSIM4v5rgateMod = (int)floor(val + 0.5);
+                here->BSIM4v5rgateModGiven = TRUE;
+            } else if (!strncasecmp(param_start, "rbodymod", 7)) {
+                here->BSIM4v5rbodyMod = (int)floor(val + 0.5);
+                here->BSIM4v5rbodyModGiven = TRUE;
+            } else {
+                *line = param_start;
+                return -1;
+            }
+        } else {
+            *line = param_start;
+            return -1;
+        }
+    }
+
+    *line = s;
+    return 0;
+}

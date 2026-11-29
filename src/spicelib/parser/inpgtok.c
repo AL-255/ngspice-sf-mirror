@@ -147,13 +147,10 @@ INPgetTok(char **line, char **token, int gobble)
  *------------------------------------------------------------------*/
 
 int
-INPgetNetTok(char **line, char **token, int gobble)
-/* gobble: eat non-whitespace trash AFTER token? */
+INPgetNetTokSlice(char **line, const char **token_start, size_t *token_len, int gobble)
 {
     char *point;
 
-    /* scan along throwing away garbage characters until end of line
-       or a separation char is found */
     for (point = *line; *point != '\0'; point++) {
         if (*point == ' ')
             continue;
@@ -170,12 +167,8 @@ INPgetNetTok(char **line, char **token, int gobble)
         break;
     }
 
-    /* mark beginning of token */
     *line = point;
 
-    /* now find all good characters up to next occurance of a
-       separation character. INPgetNetTok is very liberal about
-       what it accepts.  */
     for (point = *line; *point != '\0'; point++) {
         if (*point == ' ')
             break;
@@ -191,16 +184,13 @@ INPgetNetTok(char **line, char **token, int gobble)
             break;
     }
 
-    if (point == *line && *point)       /* Weird items, 1 char */
+    if (point == *line && *point)
         point++;
 
-    *token = copy_substring(*line, point);
-    if (!*token)
-        return (E_NOMEM);
-
+    *token_start = *line;
+    *token_len = (size_t)(point - *line);
     *line = point;
 
-    /* gobble garbage to next token */
     for (; **line != '\0'; (*line)++) {
         if (**line == ' ')
             continue;
@@ -215,11 +205,21 @@ INPgetNetTok(char **line, char **token, int gobble)
         break;
     }
 
-#ifdef TRACE
-    /* SDB debug statement */
-    /* printf("found netname token (%s) and rest of line (%s)\n", *token, *line); */
-#endif
+    return (OK);
+}
 
+int
+INPgetNetTok(char **line, char **token, int gobble)
+/* gobble: eat non-whitespace trash AFTER token? */
+{
+    const char *tok_start;
+    size_t tok_len;
+    int error = INPgetNetTokSlice(line, &tok_start, &tok_len, gobble);
+    if (error)
+        return error;
+    *token = copy_substring((char *)tok_start, (char *)(tok_start + tok_len));
+    if (!*token)
+        return (E_NOMEM);
     return (OK);
 }
 
