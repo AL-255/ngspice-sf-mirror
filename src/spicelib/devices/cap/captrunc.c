@@ -229,8 +229,10 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
         double minStep = *timeStep;
 
 #ifdef USE_OMP
-        if (count >= 128 && omp_get_max_threads() > 1) {
-            #pragma omp parallel for schedule(static) reduction(min:minStep)
+        extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+        int eff = ngspice_get_circuit_omp_threads(ckt, count, 4096);
+        if (eff > 1) {
+            #pragma omp parallel for schedule(static) num_threads(eff) reduction(min:minStep)
             for (int k = 0; k < count; k++) {
                 int qcap = arr[k].qcap;
                 double q0 = s0[qcap], q1 = s1[qcap];
@@ -331,17 +333,21 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
 #endif
 
 #ifdef USE_OMP
-    if (count >= 64 && omp_get_max_threads() > 1) {
-        double minStep = *timeStep;
-        #pragma omp parallel for schedule(static) reduction(min:minStep)
-        for (int k = 0; k < count; k++) {
-            double localStep = minStep;
-            CKTterr(arr[k].qcap, ckt, &localStep);
-            if (localStep < minStep)
-                minStep = localStep;
+    {
+        extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+        int eff = ngspice_get_circuit_omp_threads(ckt, count, 2500);
+        if (eff > 1) {
+            double minStep = *timeStep;
+            #pragma omp parallel for schedule(static) num_threads(eff) reduction(min:minStep)
+            for (int k = 0; k < count; k++) {
+                double localStep = minStep;
+                CKTterr(arr[k].qcap, ckt, &localStep);
+                if (localStep < minStep)
+                    minStep = localStep;
+            }
+            *timeStep = minStep;
+            return(OK);
         }
-        *timeStep = minStep;
-        return(OK);
     }
 #endif
 

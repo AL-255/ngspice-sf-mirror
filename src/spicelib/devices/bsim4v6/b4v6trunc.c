@@ -17,6 +17,7 @@
 #include "ngspice/suffix.h"
 #ifdef USE_OMP
 #include <omp.h>
+extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
 #endif
 
 
@@ -28,32 +29,66 @@ double *timeStep)
 {
 BSIM4v6model *model = (BSIM4v6model*)inModel;
 BSIM4v6instance *here;
+#ifdef USE_OMP
+    int InstCount = model->BSIM4v6InstCount;
+    int max_t = omp_get_max_threads();
+#endif
 
 #if NGSPICE_OPT_ZEN4 && !defined(STEPDEBUG)
-    if (BSIM4v6truncAvx(inModel, ckt, timeStep) == 0)
-        return(OK);
+    {
+#ifdef USE_OMP
+        int avx_eff = ngspice_get_circuit_omp_threads(ckt, InstCount, 4096);
+        int need_restore = (max_t != avx_eff && !omp_in_parallel());
+        if (need_restore)
+            omp_set_num_threads(avx_eff);
+#endif
+        int avx_tr = BSIM4v6truncAvx(inModel, ckt, timeStep);
+#ifdef USE_OMP
+        if (need_restore)
+            omp_set_num_threads(max_t);
+#endif
+        if (avx_tr == 0)
+            return(OK);
+    }
 #endif
 
 #ifdef USE_OMP
-    int InstCount = model->BSIM4v6InstCount;
     BSIM4v6instance **InstArray = model->BSIM4v6InstanceArray;
     if (InstCount > 0 && InstArray != NULL) {
         double minStep = *timeStep;
         int idx;
-#pragma omp parallel for reduction(min:minStep) if(InstCount > 256 && omp_get_max_threads() > 1)
-        for (idx = 0; idx < InstCount; idx++) {
-            BSIM4v6instance *inst = InstArray[idx];
-            CKTterr(inst->BSIM4v6qb, ckt, &minStep);
-            CKTterr(inst->BSIM4v6qg, ckt, &minStep);
-            CKTterr(inst->BSIM4v6qd, ckt, &minStep);
-            if (inst->BSIM4v6trnqsMod)
-                CKTterr(inst->BSIM4v6qcdump, ckt, &minStep);
-            if (inst->BSIM4v6rbodyMod) {
-                CKTterr(inst->BSIM4v6qbs, ckt, &minStep);
-                CKTterr(inst->BSIM4v6qbd, ckt, &minStep);
+        int eff = ngspice_get_circuit_omp_threads(ckt, InstCount, 2500);
+        if (eff > 1) {
+#pragma omp parallel for schedule(static) num_threads(eff) reduction(min:minStep)
+            for (idx = 0; idx < InstCount; idx++) {
+                BSIM4v6instance *inst = InstArray[idx];
+                CKTterr(inst->BSIM4v6qb, ckt, &minStep);
+                CKTterr(inst->BSIM4v6qg, ckt, &minStep);
+                CKTterr(inst->BSIM4v6qd, ckt, &minStep);
+                if (inst->BSIM4v6trnqsMod)
+                    CKTterr(inst->BSIM4v6qcdump, ckt, &minStep);
+                if (inst->BSIM4v6rbodyMod) {
+                    CKTterr(inst->BSIM4v6qbs, ckt, &minStep);
+                    CKTterr(inst->BSIM4v6qbd, ckt, &minStep);
+                }
+                if (inst->BSIM4v6rgateMod == 3)
+                    CKTterr(inst->BSIM4v6qgmid, ckt, &minStep);
             }
-            if (inst->BSIM4v6rgateMod == 3)
-                CKTterr(inst->BSIM4v6qgmid, ckt, &minStep);
+        } else {
+            for (idx = 0; idx < InstCount; idx++) {
+                BSIM4v6instance *inst = InstArray[idx];
+                CKTterr(inst->BSIM4v6qb, ckt, &minStep);
+                CKTterr(inst->BSIM4v6qg, ckt, &minStep);
+                CKTterr(inst->BSIM4v6qd, ckt, &minStep);
+                if (inst->BSIM4v6trnqsMod)
+                    CKTterr(inst->BSIM4v6qcdump, ckt, &minStep);
+                if (inst->BSIM4v6rbodyMod) {
+                    CKTterr(inst->BSIM4v6qbs, ckt, &minStep);
+                    CKTterr(inst->BSIM4v6qbd, ckt, &minStep);
+                }
+                if (inst->BSIM4v6rgateMod == 3)
+                    CKTterr(inst->BSIM4v6qgmid, ckt, &minStep);
+            }
         }
         *timeStep = minStep;
         return(OK);

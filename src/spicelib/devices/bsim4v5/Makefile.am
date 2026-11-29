@@ -22,6 +22,7 @@ libbsim4v5_la_SOURCES =	\
 	b4v5temp.c	\
 	b4v5trunc.c	\
 	bsim4v5def.h	\
+	b4v5_omp_gather.h \
 	bsim4v5ext.h	\
 	bsim4v5init.c	\
 	bsim4v5init.h	\

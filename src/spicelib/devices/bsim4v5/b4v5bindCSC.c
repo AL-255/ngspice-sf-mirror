@@ -107,6 +107,9 @@ BSIM4v5bindCSC (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
+#ifdef USE_OMP
+    BSIM4v5freeGather((BSIM4v5model *)inModel);
+#endif
     return (OK) ;
 }
 
@@ -206,6 +209,9 @@ BSIM4v5bindCSCComplex (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
+#ifdef USE_OMP
+    BSIM4v5freeGather((BSIM4v5model *)inModel);
+#endif
     return (OK) ;
 }
 
@@ -305,5 +311,8 @@ BSIM4v5bindCSCComplexToReal (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
+#ifdef USE_OMP
+    BSIM4v5freeGather((BSIM4v5model *)inModel);
+#endif
     return (OK) ;
 }

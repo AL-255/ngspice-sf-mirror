@@ -686,13 +686,21 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
                     }
                     if (head->CAPmrStateLazy)
                         return 4; /* deferred CAP: skip CAPloadKluPar completely during Newton! */
-                    return 3;
+                    {
+                        unsigned int cw = (n > 0x0FFFFFFF) ? 0x0FFFFFFFu : (unsigned int)n;
+                        return (int)(3u | (cw << 3));
+                    }
                 }
             }
         }
     }
 #endif
-    return 1;
+    if (head->CAPfastCount <= 0)
+        return 5;
+    {
+        unsigned int cw = (head->CAPfastCount > 0x0FFFFFFF) ? 0x0FFFFFFFu : (unsigned int)head->CAPfastCount;
+        return (int)(1u | (cw << 3));
+    }
 }
 
 static inline void
