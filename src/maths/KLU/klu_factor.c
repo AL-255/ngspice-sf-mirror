@@ -386,10 +386,12 @@ static void factor2
 
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
     /* Sort (Ui, Ux) and (Li, Lx) in strictly increasing row-index order for
-     * large matrices (n >= 2048): improves Lsolve/Usolve/refactor cache locality
-     * and places subtree dependencies before monotonic separator dependencies
-     * for bit-exact multi-core wavefront refactorization. */
-    if (Common->status >= KLU_OK && n >= 2048)
+     * large matrices (n >= 2048, lnz+unz >= 100k): improves Lsolve/Usolve/refactor
+     * cache locality and places subtree dependencies before monotonic separator
+     * dependencies for bit-exact multi-core wavefront refactorization, while
+     * keeping small/medium matrices 100% bit-identical to baseline LU order. */
+    if (Common->status >= KLU_OK && n >= 2048 &&
+        (long long) lnz + (long long) unz >= 100000LL)
     {
         Int max_clen = 0 ;
         for (k = 0 ; k < n ; k++)
