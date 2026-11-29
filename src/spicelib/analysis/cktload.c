@@ -31,6 +31,11 @@ Modified: 2000 AlansFixes
 
 static int ZeroNoncurRow(SMPmatrix *matrix, CKTnode *nodes, int rownum);
 
+#if NGSPICE_OPT_GENERAL && defined(KLU) && defined(USE_OMP)
+extern void ngspice_note_circuit_work(const void *ckt, int work, int nz);
+extern int  ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+#endif
+
 // #define PER_DEVICE_STATS
 int
 CKTload(CKTcircuit *ckt)
@@ -97,8 +102,12 @@ CKTload(CKTcircuit *ckt)
         double * restrict ax_main = km->KLUmatrixAx;
         double * restrict rhs_main = ckt->CKTrhs;
 
-        int par_devs[16];
-        int par_count = 0;
+        int tls_devs[16];
+        int tls_count = 0;
+        long long tls_work = 0;
+        int state_devs[16];
+        int state_count = 0;
+        long long state_work = 0;
         int skip_mask_res = -1;
         int has_res_base = 0;
 #if NGSPICE_OPT_GENERAL
@@ -123,24 +132,31 @@ CKTload(CKTcircuit *ckt)
                 i = active_devs[ai];
                 if (DEVices[i]->DEVkluPrep) {
                     int prep = DEVices[i]->DEVkluPrep(ckt->CKThead[i], ckt);
-                    if (prep == 2) {
+                    int pmode = prep & 0x7;
+                    int pwork = (int)((unsigned int)prep >> 3);
+                    if (pmode == 2) {
                         has_res_base = 1;
                         skip_mask_res = i;
                         if (use_handled) handled[i] = 1;
                     }
 #if NGSPICE_OPT_GENERAL
-                    else if (prep == 4) {
+                    else if (pmode == 4) {
                         has_cap_base = 1;
                         if (use_handled) handled[i] = 1;
                     }
-                    else if (prep == 3 && DEVices[i]->DEVkluLoadPar && par_count < 16) {
+                    else if (pmode == 5) {
+                        if (use_handled) handled[i] = 1;
+                    }
+                    else if (pmode == 3 && DEVices[i]->DEVkluLoadPar && state_count < 16) {
                         has_cap_base = 1;
-                        par_devs[par_count++] = i;
+                        state_devs[state_count++] = i;
+                        state_work += (pwork > 0) ? pwork : size;
                         if (use_handled) handled[i] = 1;
                     }
 #endif
-                    else if (prep == 1 && DEVices[i]->DEVkluLoadPar && par_count < 16) {
-                        par_devs[par_count++] = i;
+                    else if (pmode == 1 && DEVices[i]->DEVkluLoadPar && tls_count < 16) {
+                        tls_devs[tls_count++] = i;
+                        tls_work += (pwork > 0) ? pwork : size;
                         if (use_handled) handled[i] = 1;
                     }
                 }
@@ -149,24 +165,31 @@ CKTload(CKTcircuit *ckt)
             for (i = 0; i < DEVmaxnum; i++) {
                 if (DEVices[i] && DEVices[i]->DEVkluPrep && ckt->CKThead[i]) {
                     int prep = DEVices[i]->DEVkluPrep(ckt->CKThead[i], ckt);
-                    if (prep == 2) {
+                    int pmode = prep & 0x7;
+                    int pwork = (int)((unsigned int)prep >> 3);
+                    if (pmode == 2) {
                         has_res_base = 1;
                         skip_mask_res = i;
                         if (use_handled) handled[i] = 1;
                     }
 #if NGSPICE_OPT_GENERAL
-                    else if (prep == 4) {
+                    else if (pmode == 4) {
                         has_cap_base = 1;
                         if (use_handled) handled[i] = 1;
                     }
-                    else if (prep == 3 && DEVices[i]->DEVkluLoadPar && par_count < 16) {
+                    else if (pmode == 5) {
+                        if (use_handled) handled[i] = 1;
+                    }
+                    else if (pmode == 3 && DEVices[i]->DEVkluLoadPar && state_count < 16) {
                         has_cap_base = 1;
-                        par_devs[par_count++] = i;
+                        state_devs[state_count++] = i;
+                        state_work += (pwork > 0) ? pwork : size;
                         if (use_handled) handled[i] = 1;
                     }
 #endif
-                    else if (prep == 1 && DEVices[i]->DEVkluLoadPar && par_count < 16) {
-                        par_devs[par_count++] = i;
+                    else if (pmode == 1 && DEVices[i]->DEVkluLoadPar && tls_count < 16) {
+                        tls_devs[tls_count++] = i;
+                        tls_work += (pwork > 0) ? pwork : size;
                         if (use_handled) handled[i] = 1;
                     }
                 }
@@ -179,10 +202,16 @@ CKTload(CKTcircuit *ckt)
         const double * restrict cap_rhs  = has_cap_base ? km->KLUmatrixRhsCapCache : NULL;
         const double cap_ag0 = ckt->CKTag[0];
 #endif
-        int nthreads = omp_get_max_threads();
+        int max_threads = omp_get_max_threads();
+        int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
+        int eff_tls = 1;
+        if (tls_count > 0) {
+            ngspice_note_circuit_work(ckt, clamped_tls, nz);
+            eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 128);
+        }
         int par_error = 0;
 
-        if (nthreads > 1 && par_count > 0 && SMPkluEnsureTls(km, nthreads, rhs_len)) {
+        if (tls_count > 0 && eff_tls > 1 && SMPkluEnsureTls(km, eff_tls, rhs_len)) {
             double * restrict ax_tls_base = km->KLUmatrixAxTls;
             double * restrict rhs_tls_base = km->KLUmatrixRhsTls;
             size_t ax_stride = km->KLUmatrixAxTlsStride;
@@ -190,7 +219,7 @@ CKTload(CKTcircuit *ckt)
             size_t ax_zero_bytes = ((size_t)nz + 1) * sizeof(double);
             size_t rhs_zero_bytes = (size_t)rhs_len * sizeof(double);
 
-            #pragma omp parallel num_threads(nthreads) reduction(|:par_error)
+            #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
             {
                 int tid = omp_get_thread_num();
                 double * restrict my_ax  = ax_tls_base  + (size_t)tid * ax_stride;
@@ -198,15 +227,20 @@ CKTload(CKTcircuit *ckt)
                 memset(my_ax,  0, ax_zero_bytes);
                 memset(my_rhs, 0, rhs_zero_bytes);
 
-                for (int k = 0; k < par_count; k++) {
-                    int di = par_devs[k];
+                for (int k = 0; k < tls_count; k++) {
+                    int di = tls_devs[k];
+                    int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, my_ax, my_rhs);
+                    if (e) par_error |= e;
+                }
+                for (int k = 0; k < state_count; k++) {
+                    int di = state_devs[k];
                     int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, my_ax, my_rhs);
                     if (e) par_error |= e;
                 }
 
                 #pragma omp barrier
 
-                /* Cache-tiled deterministic parallel reduction (t = 0 .. nthreads-1) */
+                /* Cache-tiled deterministic parallel reduction (t = 0 .. eff_tls-1) */
                 #pragma omp for schedule(static) nowait
                 for (int jb = 0; jb < nz; jb += 256) {
                     int jend = jb + 256;
@@ -227,7 +261,7 @@ CKTload(CKTcircuit *ckt)
                         for (int j = jb; j < jend; j++)
                             ax_main[j] = ax_tls_base[j];
                     }
-                    for (int t = 1; t < nthreads; t++) {
+                    for (int t = 1; t < eff_tls; t++) {
                         const double * restrict src = ax_tls_base + (size_t)t * ax_stride;
                         for (int j = jb; j < jend; j++)
                             ax_main[j] += src[j];
@@ -247,17 +281,70 @@ CKTload(CKTcircuit *ckt)
                         for (int j = jb; j < jend; j++)
                             rhs_main[j] = rhs_tls_base[j];
                     }
-                    for (int t = 1; t < nthreads; t++) {
+                    for (int t = 1; t < eff_tls; t++) {
                         const double * restrict src = rhs_tls_base + (size_t)t * rhs_stride;
                         for (int j = jb; j < jend; j++)
                             rhs_main[j] += src[j];
                     }
                 }
             }
+            ax_main[nz] = 0.0;
             if (ckt->CKTnoncon)
                 ckt->CKTtroubleNode = 0;
             if (par_error) return(par_error);
-        } else {
+        }
+#if NGSPICE_OPT_GENERAL
+        else if (tls_count == 0 && max_threads > 1 &&
+                 !ckt->CKTmrSubActive && km->KLUmatrixLatentCount == 0 &&
+                 (nz >= 65536 || state_work >= 4096))
+        {
+            /* Match circuit team size so pool->last_team never thrashes between cktload and DEVload! */
+            int init_work = (nz / 16 > (int)state_work) ? (nz / 16) : (int)state_work;
+            ngspice_note_circuit_work(ckt, init_work, nz);
+            int eff_init = ngspice_get_circuit_omp_threads(ckt, init_work, 4096);
+            if (eff_init <= 1) eff_init = 2;
+
+            #pragma omp parallel num_threads(eff_init) reduction(|:par_error)
+            {
+                for (int k = 0; k < state_count; k++) {
+                    int di = state_devs[k];
+                    int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, NULL);
+                    if (e) par_error |= e;
+                }
+                if (res_base != NULL && cap_unit != NULL) {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = res_base[j] + cap_ag0 * cap_unit[j];
+                } else if (cap_unit != NULL) {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = cap_ag0 * cap_unit[j];
+                } else if (res_base != NULL) {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = res_base[j];
+                } else {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = 0.0;
+                }
+                if (cap_rhs != NULL) {
+                    #pragma omp for schedule(static)
+                    for (int j = 0; j < rhs_len; j++)
+                        rhs_main[j] = cap_rhs[j];
+                } else {
+                    #pragma omp for schedule(static)
+                    for (int j = 0; j < rhs_len; j++)
+                        rhs_main[j] = 0.0;
+                }
+            }
+            ax_main[nz] = 0.0;
+            if (ckt->CKTnoncon)
+                ckt->CKTtroubleNode = 0;
+            if (par_error) return(par_error);
+        }
+#endif
+        else {
             /* Single-thread (or no parallel devices): stamp directly into main KLU Ax & CKTrhs */
 #if NGSPICE_OPT_GENERAL
             int want_latent = (km->KLUmatrixLatentCount > 0 &&
@@ -351,8 +438,15 @@ CKTload(CKTcircuit *ckt)
             memset(rhs_main, 0, (size_t)rhs_len * sizeof(double));
 #endif
 
-            for (int k = 0; k < par_count; k++) {
-                int di = par_devs[k];
+            for (int k = 0; k < tls_count; k++) {
+                int di = tls_devs[k];
+                error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                if (ckt->CKTnoncon)
+                    ckt->CKTtroubleNode = 0;
+                if (error) return(error);
+            }
+            for (int k = 0; k < state_count; k++) {
+                int di = state_devs[k];
                 error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
                 if (ckt->CKTnoncon)
                     ckt->CKTtroubleNode = 0;
@@ -378,8 +472,10 @@ CKTload(CKTcircuit *ckt)
                     if (handled[i]) continue;
                 } else {
                     int skip = (i == skip_mask_res);
-                    for (int k = 0; k < par_count && !skip; k++)
-                        if (par_devs[k] == i) skip = 1;
+                    for (int k = 0; k < tls_count && !skip; k++)
+                        if (tls_devs[k] == i) skip = 1;
+                    for (int k = 0; k < state_count && !skip; k++)
+                        if (state_devs[k] == i) skip = 1;
                     if (skip) continue;
                 }
                 if (DEVices[i] && DEVices[i]->DEVload && ckt->CKThead[i]) {

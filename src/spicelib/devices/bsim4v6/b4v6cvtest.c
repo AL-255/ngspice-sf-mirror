@@ -23,6 +23,7 @@
 #include "ngspice/suffix.h"
 #ifdef USE_OMP
 #include <omp.h>
+extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
 #endif
 
 
@@ -171,9 +172,23 @@ GENmodel *inModel,
 CKTcircuit *ckt)
 {
     BSIM4v6model *model = (BSIM4v6model*)inModel;
+#ifdef USE_OMP
+    int InstCount = model->BSIM4v6InstCount;
+    int max_t = omp_get_max_threads();
+#endif
 #if NGSPICE_OPT_ZEN4
     {
+#ifdef USE_OMP
+        int avx_eff = ngspice_get_circuit_omp_threads(ckt, InstCount, 4096);
+        int need_restore = (max_t != avx_eff && !omp_in_parallel());
+        if (need_restore)
+            omp_set_num_threads(avx_eff);
+#endif
         int avx_rc = BSIM4v6convTestAvx(inModel, ckt);
+#ifdef USE_OMP
+        if (need_restore)
+            omp_set_num_threads(max_t);
+#endif
         if (avx_rc >= 0) {
             if (avx_rc > 0)
                 ckt->CKTnoncon++;
@@ -182,16 +197,23 @@ CKTcircuit *ckt)
     }
 #endif
 #ifdef USE_OMP
-    int InstCount = model->BSIM4v6InstCount;
     BSIM4v6instance **InstArray = model->BSIM4v6InstanceArray;
     if (InstCount > 0 && InstArray != NULL) {
         int noncon = 0;
         int idx;
-        if (InstCount > 256 && omp_get_max_threads() > 1) {
-#pragma omp parallel for reduction(|:noncon)
+        int eff = ngspice_get_circuit_omp_threads(ckt, InstCount, 2500);
+        if (eff > 1) {
+            int any_noncon = 0;
+#pragma omp parallel for schedule(static) num_threads(eff) reduction(|:noncon)
             for (idx = 0; idx < InstCount; idx++) {
-                if (!noncon && BSIM4v6convTestInst(InstArray[idx], ckt))
+                if (noncon)
+                    continue;
+                if ((idx & 63) == 0 && __atomic_load_n(&any_noncon, __ATOMIC_RELAXED))
+                    continue;
+                if (BSIM4v6convTestInst(InstArray[idx], ckt)) {
                     noncon = 1;
+                    __atomic_store_n(&any_noncon, 1, __ATOMIC_RELAXED);
+                }
             }
         } else {
             for (idx = 0; idx < InstCount; idx++) {

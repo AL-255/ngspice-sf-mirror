@@ -95,13 +95,27 @@ b4v6_integrate_fast(CKTcircuit *ckt, double *geq, double *ceq, double cap, int q
 
 #ifdef USE_OMP
 #ifdef KLU
-static int BSIM4v6LoadOMP_core(BSIM4v6instance *here, CKTcircuit *ckt,
-                               double * restrict ax_dst, double * restrict rhs_dst,
-                               const BSIM4v6KluOff * restrict koff);
+static int BSIM4v6LoadOMP_core_s(BSIM4v6instance *here, CKTcircuit *ckt,
+                                 double * restrict ax_dst, double * restrict rhs_dst,
+                                 const BSIM4v6KluOff * restrict koff,
+                                 double * restrict stamp_dst);
+static inline int BSIM4v6LoadOMP_core(BSIM4v6instance *here, CKTcircuit *ckt,
+                                      double * restrict ax_dst, double * restrict rhs_dst,
+                                      const BSIM4v6KluOff * restrict koff)
+{
+    return BSIM4v6LoadOMP_core_s(here, ckt, ax_dst, rhs_dst, koff, NULL);
+}
 #else
-static int BSIM4v6LoadOMP_core(BSIM4v6instance *here, CKTcircuit *ckt,
-                               double * restrict ax_dst, double * restrict rhs_dst,
-                               const void * restrict koff);
+static int BSIM4v6LoadOMP_core_s(BSIM4v6instance *here, CKTcircuit *ckt,
+                                 double * restrict ax_dst, double * restrict rhs_dst,
+                                 const void * restrict koff,
+                                 double * restrict stamp_dst);
+static inline int BSIM4v6LoadOMP_core(BSIM4v6instance *here, CKTcircuit *ckt,
+                                      double * restrict ax_dst, double * restrict rhs_dst,
+                                      const void * restrict koff)
+{
+    return BSIM4v6LoadOMP_core_s(here, ckt, ax_dst, rhs_dst, koff, NULL);
+}
 #endif
 int BSIM4v6LoadOMP(BSIM4v6instance *here, CKTcircuit *ckt);
 void BSIM4v6LoadRhsMat(GENmodel *inModel, CKTcircuit *ckt);
@@ -117,6 +131,12 @@ static inline int BSIM4v6polyDepletion(double phi, double ngate,double epsgate, 
 #undef B4_IS_V6
 #define exp(x) b4_s_exp(x)
 #define log(x) b4_s_log(x)
+#endif
+
+#ifdef USE_OMP
+#define B4P(x) BSIM4v6##x
+#include "b4v6_omp_gather.h"
+#undef B4P
 #endif
 
 #if defined(KLU) && defined(USE_OMP)
@@ -210,7 +230,14 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         head->BSIM4v6AvxDynValid = 0;
     }
 #endif
-    return head->BSIM4v6KluAll4Term ? 1 : 0;
+    if (!head->BSIM4v6KluAll4Term)
+        return 0;
+    if (count <= 0)
+        return 5;
+    {
+        unsigned int w = (count > 0x0FFFFFFF) ? 0x0FFFFFFFu : (unsigned int)count;
+        return (int)(1u | (w << 3));
+    }
 }
 
 int
@@ -298,6 +325,32 @@ CKTcircuit *ckt)
     BSIM4v6instance **InstArray;
     InstArray = model->BSIM4v6InstanceArray;
     int count = model->BSIM4v6InstCount;
+    if (count <= 0 || InstArray == NULL)
+        return OK;
+
+    ngspice_note_circuit_work(ckt, count, 0);
+    int eff = ngspice_get_circuit_omp_threads(ckt, count, 512);
+
+    if (ckt->CKTmode & MODEINITSMSIG) {
+#if NGSPICE_OPT_ZEN4
+        model->BSIM4v6AvxDynValid = 0;
+#endif
+        if (eff == 1) {
+            for (idx = 0; idx < count; idx++) {
+                int local_error = BSIM4v6LoadOMP_core(InstArray[idx], ckt, NULL, NULL, NULL);
+                if (local_error)
+                    error = local_error;
+            }
+        } else {
+            #pragma omp parallel for schedule(static) num_threads(eff) reduction(|:error)
+            for (idx = 0; idx < count; idx++) {
+                int local_error = BSIM4v6LoadOMP_core(InstArray[idx], ckt, NULL, NULL, NULL);
+                if (local_error)
+                    error |= local_error;
+            }
+        }
+        return error;
+    }
 
 #if NGSPICE_OPT_ZEN4
     {
@@ -311,21 +364,60 @@ CKTcircuit *ckt)
             const int *fbIdx = model->BSIM4v6AvxFallbackIdx;
             int nFb = model->BSIM4v6AvxFallbackCount;
             int force_aos = (nFb > 0) ? 1 : 0;
-            if (omp_get_max_threads() == 1 && nFb == 0) {
+            if (eff == 1 && nFb == 0) {
                 double *rhs = ckt->CKTrhs;
                 BSIM4v6evalAvxRange(blocks, dyn, nBlocks, InstArray, ckt, NULL, rhs, 1, is_dc_avx, 0);
                 return OK;
             }
-            #pragma omp parallel for schedule(static) if(omp_get_max_threads() > 1)
-            for (int bi = 0; bi < nBlocks; bi++) {
-                BSIM4v6evalAvxBlock(&blocks[bi], &dyn[bi], InstArray, ckt, NULL, NULL, 2, is_dc_avx, force_aos);
+            if (eff > 1) {
+                B4GatherSched *gs = BSIM4v6ensureGather(model, ckt);
+                if (gs != NULL) {
+                    double * restrict rhs = ckt->CKTrhs;
+                    #pragma omp parallel num_threads(eff) reduction(|:error)
+                    {
+                        #pragma omp for schedule(static) nowait
+                        for (int bi = 0; bi < nBlocks; bi++) {
+                            BSIM4v6evalAvxBlock(&blocks[bi], &dyn[bi], InstArray, ckt, NULL, NULL, 2, is_dc_avx, force_aos);
+                        }
+                        if (nFb > 0) {
+                            #pragma omp for schedule(static) nowait
+                            for (int fi = 0; fi < nFb; fi++) {
+                                int local_error = BSIM4v6LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
+                                if (local_error)
+                                    error |= local_error;
+                            }
+                        }
+                        #pragma omp barrier
+                        #pragma omp for schedule(static)
+                        for (int i = 0; i < count; i++) {
+                            BSIM4v6packInstStampsFromHere(InstArray[i], gs, i);
+                        }
+                        b4_exec_gather_in_parallel(gs, rhs);
+                    }
+                    return error;
+                }
             }
-            if (nFb > 0) {
-                #pragma omp parallel for schedule(static) if(omp_get_max_threads() > 1)
+            if (eff == 1) {
+                for (int bi = 0; bi < nBlocks; bi++) {
+                    BSIM4v6evalAvxBlock(&blocks[bi], &dyn[bi], InstArray, ckt, NULL, NULL, 2, is_dc_avx, force_aos);
+                }
                 for (int fi = 0; fi < nFb; fi++) {
                     int local_error = BSIM4v6LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
                     if (local_error)
                         error = local_error;
+                }
+            } else {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (int bi = 0; bi < nBlocks; bi++) {
+                    BSIM4v6evalAvxBlock(&blocks[bi], &dyn[bi], InstArray, ckt, NULL, NULL, 2, is_dc_avx, force_aos);
+                }
+                if (nFb > 0) {
+                    #pragma omp parallel for schedule(static) num_threads(eff) reduction(|:error)
+                    for (int fi = 0; fi < nFb; fi++) {
+                        int local_error = BSIM4v6LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
+                        if (local_error)
+                            error |= local_error;
+                    }
                 }
             }
             BSIM4v6LoadRhsMat(inModel, ckt);
@@ -335,21 +427,22 @@ CKTcircuit *ckt)
     model->BSIM4v6AvxDynValid = 0;
 #endif
 
-    if (omp_get_max_threads() == 1 && !ckt->CKTbypass) {
-        if (!model->BSIM4v6All4TermChecked) {
-            int all4 = 1;
-            for (idx = 0; idx < count; idx++) {
-                BSIM4v6instance *h = InstArray[idx];
-                BSIM4v6model *m = BSIM4v6modPtr(h);
-                if (h->BSIM4v6rgateMod != 0 || h->BSIM4v6rbodyMod ||
-                    m->BSIM4v6rdsMod || h->BSIM4v6trnqsMod) {
-                    all4 = 0;
-                    break;
-                }
+    if (!model->BSIM4v6All4TermChecked) {
+        int all4 = 1;
+        for (idx = 0; idx < count; idx++) {
+            BSIM4v6instance *h = InstArray[idx];
+            BSIM4v6model *m = BSIM4v6modPtr(h);
+            if (h->BSIM4v6rgateMod != 0 || h->BSIM4v6rbodyMod ||
+                m->BSIM4v6rdsMod || h->BSIM4v6trnqsMod) {
+                all4 = 0;
+                break;
             }
-            model->BSIM4v6All4Term = all4;
-            model->BSIM4v6All4TermChecked = 1;
         }
+        model->BSIM4v6All4Term = all4;
+        model->BSIM4v6All4TermChecked = 1;
+    }
+
+    if (eff == 1) {
         if (model->BSIM4v6All4Term) {
             double *rhs = ckt->CKTrhs;
             for (idx = 0; idx < count; idx++) {
@@ -359,14 +452,49 @@ CKTcircuit *ckt)
             }
             return error;
         }
+        for (idx = 0; idx < count; idx++) {
+            int local_error = BSIM4v6LoadOMP_core(InstArray[idx], ckt, NULL, NULL, NULL);
+            if (local_error)
+                error = local_error;
+        }
+        BSIM4v6LoadRhsMat(inModel, ckt);
+        return error;
     }
 
-#pragma omp parallel for schedule(static)
+    {
+        B4GatherSched *gs = BSIM4v6ensureGather(model, ckt);
+        if (gs != NULL) {
+            double * restrict rhs = ckt->CKTrhs;
+            #pragma omp parallel num_threads(eff) reduction(|:error)
+            {
+                #pragma omp for schedule(static)
+                for (int i = 0; i < count; i++) {
+                    BSIM4v6instance *here = InstArray[i];
+                    double * restrict sdst = gs->stampBuf + gs->instValBase[i];
+                    int local_error = BSIM4v6LoadOMP_core_s(here, ckt, NULL, NULL, NULL, sdst);
+                    if (__builtin_expect(local_error != 0, 0)) {
+                        error |= local_error;
+                        uint32_t n_slots = gs->instValBase[i + 1] - gs->instValBase[i];
+                        for (uint32_t p = 0; p < n_slots; p++)
+                            sdst[p] = 0.0;
+                    } else if (__builtin_expect(
+                                   !(here->BSIM4v6rgateMod == 0 && !here->BSIM4v6rbodyMod &&
+                                     !BSIM4v6modPtr(here)->BSIM4v6rdsMod && !here->BSIM4v6trnqsMod), 0)) {
+                        BSIM4v6packGeneralInstStamps(here, gs, i);
+                    }
+                }
+                b4_exec_gather_in_parallel(gs, rhs);
+            }
+            return error;
+        }
+    }
+
+    #pragma omp parallel for schedule(static) num_threads(eff) reduction(|:error)
     for (idx = 0; idx < count; idx++) {
         BSIM4v6instance *here = InstArray[idx];
         int local_error = BSIM4v6LoadOMP_core(here, ckt, NULL, NULL, NULL);
         if (local_error)
-            error = local_error;
+            error |= local_error;
     }
 
     BSIM4v6LoadRhsMat(inModel, ckt);
@@ -380,13 +508,15 @@ int BSIM4v6LoadOMP(BSIM4v6instance *here, CKTcircuit *ckt)
 }
 
 #ifdef KLU
-static int BSIM4v6LoadOMP_core(BSIM4v6instance *here, CKTcircuit *ckt,
-                               double * restrict ax_dst, double * restrict rhs_dst,
-                               const BSIM4v6KluOff * restrict koff) {
+static int BSIM4v6LoadOMP_core_s(BSIM4v6instance *here, CKTcircuit *ckt,
+                                 double * restrict ax_dst, double * restrict rhs_dst,
+                                 const BSIM4v6KluOff * restrict koff,
+                                 double * restrict stamp_dst) {
 #else
-static int BSIM4v6LoadOMP_core(BSIM4v6instance *here, CKTcircuit *ckt,
-                               double * restrict ax_dst, double * restrict rhs_dst,
-                               const void * restrict koff) {
+static int BSIM4v6LoadOMP_core_s(BSIM4v6instance *here, CKTcircuit *ckt,
+                                 double * restrict ax_dst, double * restrict rhs_dst,
+                                 const void * restrict koff,
+                                 double * restrict stamp_dst) {
     NG_IGNORE(ax_dst);
     NG_IGNORE(koff);
 #endif
@@ -512,7 +642,7 @@ double Rds, dRds_dVg, dRds_dVb, WVCox, WVCoxRds;
 double Vgst2Vtm, VdsatCV;
 double Leff, Weff, dWeff_dVg, dWeff_dVb;
 double AbulkCV, dAbulkCV_dVb;
-double qcheq, qdef, gqdef=0.0, cqdef=0.0, cqcheq=0.0;
+double qcheq, qdef=0.0, gqdef=0.0, cqdef=0.0, cqcheq=0.0;
 double gcqdb=0.0, gcqsb=0.0, gcqgb=0.0, gcqbb=0.0;
 double dxpart, sxpart, ggtg, ggtd, ggts, ggtb;
 double ddxpart_dVd, ddxpart_dVg, ddxpart_dVb, ddxpart_dVs;
@@ -5044,8 +5174,10 @@ line900:
               m = here->BSIM4v6m;
 
 #ifdef USE_OMP
-       if (rhs_dst != NULL) {
-           /* Direct 4-terminal stamping (either KLU/TLS via ax_dst+koff, or 1-thread Sparse via here->*Ptr) */
+       if (rhs_dst != NULL || (stamp_dst != NULL &&
+           here->BSIM4v6rgateMod == 0 && !here->BSIM4v6rbodyMod &&
+           !model->BSIM4v6rdsMod && !here->BSIM4v6trnqsMod)) {
+           /* Direct 4-terminal stamping (KLU/TLS, 1-thread Sparse, or branchless CSR stamp_dst) */
            double rhsd = m * (ceqjd - ceqbd + ceqgdtot - ceqdrn - ceqqd + Idtoteq);
            double rhsg = m * (ceqqg - ceqgcrg + Igtoteq);
            double rhsb = m * (ceqbd + ceqbs - ceqjd - ceqjs - ceqqb + Ibtoteq);
@@ -5093,6 +5225,61 @@ line900:
            double v59 = m * (gcbgb - here->BSIM4v6gbgs - gIbtotg - ggidlg - ggislg);
            double v60 = m * (gcbsb - gjbs + gbbsp - gIbtots + ggidl_sum - ggisls);
            double v61 = m * (gjbd + gjbs + gcbbb - here->BSIM4v6gbbs - gIbtotb - ggidlb - ggislb);
+
+           if (stamp_dst != NULL) {
+               int dp = here->BSIM4v6dNodePrime;
+               int sp = here->BSIM4v6sNodePrime;
+               if (sp == here->BSIM4v6bNodePrime && here->BSIM4v6dNode == dp && here->BSIM4v6sNode == sp) {
+                   stamp_dst[0]  =  rhsd;
+                   stamp_dst[1]  = -rhsg;
+                   stamp_dst[2]  =  rhss + rhsb;
+                   stamp_dst[3]  =  v34;
+                   stamp_dst[4]  =  v35;
+                   stamp_dst[5]  =  v36 + v37;
+                   stamp_dst[6]  =  v44;
+                   stamp_dst[7]  =  v46;
+                   stamp_dst[8]  = -(v47 + v48);
+                   stamp_dst[9]  =  v58 - v51;
+                   stamp_dst[10] =  v52 + v59;
+                   stamp_dst[11] = (v53 - v55) + (v60 + v61);
+                   return OK;
+               }
+               stamp_dst[0]  =  rhsd;
+               stamp_dst[1]  = -rhsg;
+               stamp_dst[2]  =  rhsb;
+               stamp_dst[3]  =  rhss;
+               stamp_dst[4]  =  v34;
+               stamp_dst[5]  =  v35;
+               stamp_dst[6]  =  v36;
+               stamp_dst[7]  =  v37;
+               stamp_dst[8]  =  v44;
+               stamp_dst[9]  =  v46;
+               stamp_dst[10] = -v47;
+               stamp_dst[11] = -v48;
+               stamp_dst[12] = -v51;
+               stamp_dst[13] =  v52;
+               stamp_dst[14] =  v53;
+               stamp_dst[15] = -v55;
+               stamp_dst[16] =  v58;
+               stamp_dst[17] =  v59;
+               stamp_dst[18] =  v60;
+               stamp_dst[19] =  v61;
+               int k = 20;
+               if (here->BSIM4v6dNode != dp) {
+                   double mgd = m * gdpr;
+                   stamp_dst[k]     = -mgd;
+                   stamp_dst[k + 1] = -mgd;
+                   stamp_dst[k + 2] =  mgd;
+                   k += 3;
+               }
+               if (here->BSIM4v6sNode != sp) {
+                   double mgs = m * gspr;
+                   stamp_dst[k]     = -mgs;
+                   stamp_dst[k + 1] = -mgs;
+                   stamp_dst[k + 2] =  mgs;
+               }
+               return OK;
+           }
 
 #ifdef KLU
            if (ax_dst != NULL) {

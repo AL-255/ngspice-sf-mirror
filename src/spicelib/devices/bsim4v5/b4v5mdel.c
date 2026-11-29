@@ -20,6 +20,7 @@ BSIM4v5mDelete(GENmodel *gen_model)
     BSIM4v5model *model = (BSIM4v5model*) gen_model;
 
 #ifdef USE_OMP
+    BSIM4v5freeGather(model);
     FREE(model->BSIM4v5InstanceArray);
 #endif
 #ifdef KLU

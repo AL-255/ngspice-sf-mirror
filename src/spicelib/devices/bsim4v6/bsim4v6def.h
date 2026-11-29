@@ -1817,6 +1817,7 @@ typedef struct sBSIM4v6model
     struct sBSIM4v6instance **BSIM4v6InstanceArray;
     int BSIM4v6All4TermChecked;
     int BSIM4v6All4Term;
+    void *BSIM4v6Gather;
 #endif
 #ifdef KLU
     BSIM4v6KluOff *BSIM4v6KluOffArr;
@@ -3728,6 +3729,9 @@ extern int BSIM4v6debug(BSIM4v6model*, BSIM4v6instance*, CKTcircuit*, int);
 extern int BSIM4v6checkModel(BSIM4v6model*, BSIM4v6instance*, CKTcircuit*);
 extern int BSIM4v6PAeffGeo(double, int, int, double, double, double, double, double *, double *, double *, double *);
 extern int BSIM4v6RdseffGeo(double, int, int, int, double, double, double, double, double, int, double *);
+#ifdef USE_OMP
+extern void BSIM4v6freeGather(BSIM4v6model *);
+#endif
 
 
 #endif /*BSIM4v6*/
