@@ -492,11 +492,15 @@ Int KLU_solve
             double err = fabs (Bz_orig [k] - Bz_par_dbg [k]) ;
             if (err > max_err) { max_err = err ; max_k = k ; }
         }
-        if (max_err > 1e-11 || s_compare_iter <= 5)
+        if (max_err > 1e-11 || s_compare_iter <= 10)
         {
-            fprintf (stderr, "[KLU_COMPARE] iter %d: max_err = %e at k=%d (par=%e ser=%e)\n",
-                     s_compare_iter, max_err, max_k, Bz_par_dbg [max_k], Bz_orig [max_k]) ;
-            fflush (stderr) ;
+            FILE *fp = fopen ("/tmp/klu_compare.log", "a") ;
+            if (fp != NULL)
+            {
+                fprintf (fp, "[KLU_COMPARE] iter %d: max_err = %e at k=%d (par=%e ser=%e)\n",
+                         s_compare_iter, max_err, max_k, Bz_par_dbg [max_k], Bz_orig [max_k]) ;
+                fclose (fp) ;
+            }
         }
         free (Bz_par_dbg) ;
     }
