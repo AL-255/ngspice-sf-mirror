@@ -60,6 +60,7 @@ CDHW*/
 #include "circuits.h"
 #include "spiceif.h"
 #include "variable.h"
+extern double seconds(void);
 
 
 #ifdef XSPICE

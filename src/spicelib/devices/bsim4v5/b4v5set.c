@@ -27,6 +27,7 @@
 #ifdef USE_OMP
 #include "ngspice/cpextern.h"
 #endif
+extern double seconds(void);
 
 #define MAX_EXP 5.834617425e14
 #define MIN_EXP 1.713908431e-15
