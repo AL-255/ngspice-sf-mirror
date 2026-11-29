@@ -2199,22 +2199,46 @@ nupa_subcktcall(dico_t *dico, int idef, const char *s, const char *x,
     unsigned char is_num[64];
     bool err = 0;
 
-    /* Pass 1: define plain numeric arguments first (matches sort_idlist) */
+    /* Pass 1: define plain numeric arguments first (matches sort_idlist order,
+     * while evaluating via formula/fetchnumber so values match stock numparam bit-for-bit!) */
     for (int k = narg - 1; k >= 0; k--) {
-        size_t alen = (size_t)(arg_e[k] - arg_b[k]);
+        const char *nb = arg_b[k];
+        const char *ne = arg_e[k];
         is_num[k] = 0;
-        if (alen > 0 && alen < 60) {
-            char nbuf[64];
-            int eval_err = 0;
-            char *ep = nbuf;
-            memcpy(nbuf, arg_b[k], alen);
-            nbuf[alen] = '\0';
-            double val = INPevaluate(&ep, &eval_err, 1);
-            if (eval_err == 0 && *ep == '\0') {
-                is_num[k] = 1;
-                err = nupa_define(dico, sig->param_names[k], 'N', NUPA_REAL, val, 0, NULL);
-                if (err)
-                    return err;
+        if (nb < ne) {
+            const char *p = nb;
+            if (*p == '+' || *p == '-')
+                p++;
+            if (p < ne && (isdigit_c(*p) || (*p == '.' && (p + 1) < ne && isdigit_c(p[1])))) {
+                while (p < ne && isdigit_c(*p))
+                    p++;
+                if (p < ne && *p == '.') {
+                    p++;
+                    while (p < ne && isdigit_c(*p))
+                        p++;
+                }
+                if (p < ne && (*p == 'e' || *p == 'E' || *p == 'd' || *p == 'D')) {
+                    const char *pe = p + 1;
+                    if (pe < ne && (*pe == '+' || *pe == '-'))
+                        pe++;
+                    if (pe < ne && isdigit_c(*pe)) {
+                        p = pe;
+                        while (p < ne && isdigit_c(*p))
+                            p++;
+                    }
+                }
+                while (p < ne && alfa(*p))
+                    p++;
+                if (p == ne) {
+                    bool ferr = 0;
+                    double val = formula(dico, nb, ne, &ferr);
+                    if (!ferr) {
+                        is_num[k] = 1;
+                        err = nupa_define(dico, sig->param_names[k], 'N', NUPA_REAL, val, 0, NULL);
+                        if (err)
+                            return err;
+                    }
+                }
             }
         }
     }
