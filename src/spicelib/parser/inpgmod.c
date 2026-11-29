@@ -509,7 +509,7 @@ INPgetModBin(CKTcircuit *ckt, char *name, INPmodel **model, INPtables *tab, char
 
     ensure_modbin_cache();
 
-    if (mru_mod && mru_gen == modbin_cache_gen && mru_l == l && mru_w == w && !strcmp(mru_name, name)) {
+    if (mru_mod && mru_gen == modbin_gen && mru_l == l && mru_w == w && !strcmp(mru_name, name)) {
         if (!mru_mod->INPmodfast) {
             int error = create_model(ckt, mru_mod, tab);
             if (error)
@@ -543,7 +543,7 @@ INPgetModBin(CKTcircuit *ckt, char *name, INPmodel **model, INPtables *tab, char
             mru_l = l;
             mru_w = w;
             mru_mod = modtmp;
-            mru_gen = modbin_cache_gen;
+            mru_gen = modbin_gen;
             return NULL;
         }
     }
