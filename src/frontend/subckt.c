@@ -82,7 +82,6 @@ Modified: 2000 AlansFixes
 extern void line_free_x(struct card *deck, bool recurse);
 extern int get_number_terminals(char* c);
 extern void tprint(struct card* deck);
-extern double seconds(void);
 
 #define line_free(line, flag)                   \
     do {                                        \
@@ -268,7 +267,6 @@ inp_subcktexpand(struct card *deck) {
         char temper_name[] = "temper";
         nupa_add_param(temper_name, sim_temp);
     }
-    double t_nupa_copy_0 = seconds();
     /* get the subckt names from the deck */
     for (c = deck; c; c = c->nextcard) {    /* first Numparam pass */
         if (ciprefix(".subckt", c->line)) {
@@ -283,7 +281,6 @@ inp_subcktexpand(struct card *deck) {
         }
         c->line = nupa_copy(c);
     }
-    double t_nupa_copy_1 = seconds();
 
 #ifdef TRACE
     fprintf(stderr, "Numparams transformed deck:\n");
@@ -383,10 +380,8 @@ inp_subcktexpand(struct card *deck) {
     printf("In inp_subcktexpand, about to call doit.\n");
 #endif
 
-    double t_doit_0 = seconds();
     /* doit does the actual splicing in of the .subckt . . .  */
     deck = doit(deck, modnames);
-    double t_doit_1 = seconds();
 
     free_global_nodes();
     wl_free(modnames);
@@ -421,7 +416,6 @@ inp_subcktexpand(struct card *deck) {
     nupa_set_need_inst_symbols(!ft_batchmode || is_inter || has_a_dev || has_meas_param);
 
     /* the NUMPARAM final line translation pass (compacting dead X/.ends/local-.param/* cards) */
-    double t_eval_0 = seconds();
     nupa_signal(NUPASUBDONE);
     {
         struct card *prev_c = NULL;
@@ -453,10 +447,6 @@ inp_subcktexpand(struct card *deck) {
             }
         }
     }
-    double t_eval_1 = seconds();
-    fprintf(stderr, "[SUBSTAGE_TIMING] subckt: nupa_copy=%.4fs doit=%.4fs nupa_eval=%.4fs total=%.4fs\n",
-            t_nupa_copy_1 - t_nupa_copy_0, t_doit_1 - t_doit_0, t_eval_1 - t_eval_0,
-            (t_nupa_copy_1 - t_nupa_copy_0) + (t_doit_1 - t_doit_0) + (t_eval_1 - t_eval_0));
 
 #ifdef TRACE
     fprintf(stderr, "Numparams converted deck:\n");

@@ -27,7 +27,6 @@
 #ifdef USE_OMP
 #include "ngspice/cpextern.h"
 #endif
-extern double seconds(void);
 
 #define MAX_EXP 5.834617425e14
 #define MIN_EXP 1.713908431e-15
@@ -57,7 +56,6 @@ JOB   *job;
 int idx, InstCount;
 BSIM4v5instance **InstArray;
 #endif
-double t_b4set_0 = seconds();
 
     /* Search for a noise analysis request */
     for (job = ft_curckt->ci_curTask->jobs; job; job = job->JOBnextJob) {
@@ -2133,8 +2131,6 @@ do { if((here->ptr = SMPmakeElt(matrix, here->first, here->second)) == NULL){\
     }
 #endif
 
-    double t_b4set_1 = seconds();
-    fprintf(stderr, "[SUBSTAGE_TIMING] BSIM4v5setup=%.4fs\n", t_b4set_1 - t_b4set_0);
     return(OK);
 }  
 
