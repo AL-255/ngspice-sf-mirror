@@ -15,6 +15,9 @@ Author: 1985 Thomas L. Quarles
 #include "ngspice/cktdefs.h"
 #include "ngspice/sperror.h"
 #include "ngspice/smpdefs.h"
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 
 #ifdef PREDICTOR
 
@@ -23,7 +26,6 @@ NIpred(CKTcircuit * ckt)
 {
     int i;
     int size;
-    CKTnode *node;
 
     /* for our prediction, we have:
      *  ckt->CKTrhs[] is the current solution
@@ -34,37 +36,57 @@ NIpred(CKTcircuit * ckt)
      *      previous time steps.
      */
 
-
     size = SMPmatSize(ckt->CKTmatrix);
+    int par = 0, eff = 1;
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    eff = (max_t < 16) ? max_t : 16;
+    par = (eff > 1 && size >= 16384);
+#endif
+
+    double * restrict pred = ckt->CKTpred;
+    double * restrict rhs  = ckt->CKTrhs;
+    const double * restrict s0 = ckt->CKTsols[0];
+    const double * restrict s1 = ckt->CKTsols[1];
+    const double * restrict s2 = ckt->CKTsols[2];
+    const double * restrict s3 = ckt->CKTsols[3];
+    const double * restrict s4 = ckt->CKTsols[4];
+    const double * restrict s5 = ckt->CKTsols[5];
+    const double * restrict s6 = ckt->CKTsols[6];
 
     switch (ckt->CKTintegrateMethod) {
 
     case TRAPEZOIDAL: {
-        double dd0, dd1, a, b;
         switch (ckt->CKTorder) {
 
-        case 1:
+        case 1: {
+            double c0 = 1.0 + ckt->CKTdeltaOld[0] / ckt->CKTdeltaOld[1];
+            double c1 = - ckt->CKTdeltaOld[0] / ckt->CKTdeltaOld[1];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                dd0 = (ckt->CKTsols[0][i] - ckt->CKTsols[1][i]) /
-                    ckt->CKTdeltaOld[1];
-                ckt->CKTpred[i] = ckt->CKTrhs[i] = ckt->CKTsols[0][i] +
-                    ckt->CKTdeltaOld[0] * dd0;
+                pred[i] = rhs[i] = c0 * s0[i] + c1 * s1[i];
             }
             break;
+        }
 
-        case 2:
+        case 2: {
+            double b = - ckt->CKTdeltaOld[0] / (2 * ckt->CKTdeltaOld[1]);
+            double a = 1.0 - b;
+            double f0 = a * ckt->CKTdeltaOld[0] / ckt->CKTdeltaOld[1];
+            double f1 = b * ckt->CKTdeltaOld[0] / ckt->CKTdeltaOld[2];
+            double c0 = 1.0 + f0;
+            double c1 = - f0 + f1;
+            double c2 = - f1;
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                b = - ckt->CKTdeltaOld[0] / (2*ckt->CKTdeltaOld[1]);
-                a = 1 - b;
-                dd0 = (ckt->CKTsols[0][i] - ckt->CKTsols[1][i]) /
-                    ckt->CKTdeltaOld[1];
-                dd1 = (ckt->CKTsols[1][i] - ckt->CKTsols[2][i]) /
-                    ckt->CKTdeltaOld[2];
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTsols[0][i] +
-                    (b * dd1 + a * dd0) * ckt->CKTdeltaOld[0];
+                pred[i] = rhs[i] = c0 * s0[i] + c1 * s1[i] + c2 * s2[i];
             }
             break;
+        }
 
         default:
             return(E_ORDER);
@@ -72,73 +94,75 @@ NIpred(CKTcircuit * ckt)
     }
         break;
 
-    case GEAR:
-        node = ckt->CKTnodes;
+    case GEAR: {
+        const double *agp = ckt->CKTagp;
         switch (ckt->CKTorder) {
 
-        case 1:
+        case 1: {
+            double a0 = agp[0], a1 = agp[1];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTagp[0] * ckt->CKTsols[0][i] +
-                    ckt->CKTagp[1] * ckt->CKTsols[1][i] ;
-                node = node->next;
+                pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i];
             }
             break;
-        case 2:
+        }
+        case 2: {
+            double a0 = agp[0], a1 = agp[1], a2 = agp[2];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTagp[0] * ckt->CKTsols[0][i] +
-                    ckt->CKTagp[1] * ckt->CKTsols[1][i] +
-                    ckt->CKTagp[2] * ckt->CKTsols[2][i] ;
-                node = node->next;
+                pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i];
             }
             break;
-        case 3:
+        }
+        case 3: {
+            double a0 = agp[0], a1 = agp[1], a2 = agp[2], a3 = agp[3];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTagp[0] * ckt->CKTsols[0][i] +
-                    ckt->CKTagp[1] * ckt->CKTsols[1][i] +
-                    ckt->CKTagp[2] * ckt->CKTsols[2][i] +
-                    ckt->CKTagp[3] * ckt->CKTsols[3][i] ;
+                pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i] + a3 * s3[i];
             }
             break;
-        case 4:
+        }
+        case 4: {
+            double a0 = agp[0], a1 = agp[1], a2 = agp[2], a3 = agp[3], a4 = agp[4];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTagp[0] * ckt->CKTsols[0][i] +
-                    ckt->CKTagp[1] * ckt->CKTsols[1][i] +
-                    ckt->CKTagp[2] * ckt->CKTsols[2][i] +
-                    ckt->CKTagp[3] * ckt->CKTsols[3][i] +
-                    ckt->CKTagp[4] * ckt->CKTsols[4][i] ;
+                pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i] + a3 * s3[i] + a4 * s4[i];
             }
             break;
-        case 5:
+        }
+        case 5: {
+            double a0 = agp[0], a1 = agp[1], a2 = agp[2], a3 = agp[3], a4 = agp[4], a5 = agp[5];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTagp[0] * ckt->CKTsols[0][i] +
-                    ckt->CKTagp[1] * ckt->CKTsols[1][i] +
-                    ckt->CKTagp[2] * ckt->CKTsols[2][i] +
-                    ckt->CKTagp[3] * ckt->CKTsols[3][i] +
-                    ckt->CKTagp[4] * ckt->CKTsols[4][i] +
-                    ckt->CKTagp[5] * ckt->CKTsols[5][i] ;
+                pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i] + a3 * s3[i] + a4 * s4[i] + a5 * s5[i];
             }
             break;
-        case 6:
+        }
+        case 6: {
+            double a0 = agp[0], a1 = agp[1], a2 = agp[2], a3 = agp[3], a4 = agp[4], a5 = agp[5], a6 = agp[6];
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
             for (i = 0; i <= size; i++) {
-                ckt->CKTpred[i] = ckt->CKTrhs[i] =
-                    ckt->CKTagp[0] * ckt->CKTsols[0][i] +
-                    ckt->CKTagp[1] * ckt->CKTsols[1][i] +
-                    ckt->CKTagp[2] * ckt->CKTsols[2][i] +
-                    ckt->CKTagp[3] * ckt->CKTsols[3][i] +
-                    ckt->CKTagp[4] * ckt->CKTsols[4][i] +
-                    ckt->CKTagp[5] * ckt->CKTsols[5][i] +
-                    ckt->CKTagp[6] * ckt->CKTsols[6][i] ;
+                pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i] + a3 * s3[i] + a4 * s4[i] + a5 * s5[i] + a6 * s6[i];
             }
             break;
+        }
         default:
             return(E_ORDER);
         }
         break;
+    }
 
     default:
         return(E_METHOD);
