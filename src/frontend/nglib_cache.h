@@ -228,20 +228,31 @@ nglib_expr_is_zero_prod(const char *s, const char *e,
     while (e > s && isspace((unsigned char)e[-1])) e--;
     if (s >= e) return 0;
 
-    /* Must not have top-level '+' or '-' (except unary leading sign) */
+    /* Must be a pure top-level multiplicative product: reject any lower/equal-precedence
+     * or division/ternary/comparison/boolean operator at depth == 0 */
     int depth = 0;
     int has_mul = 0;
     for (const char *p = s; p < e; p++) {
-        if (*p == '(') depth++;
-        else if (*p == ')') { if (depth > 0) depth--; }
-        else if (depth == 0) {
-            if ((*p == '+' || *p == '-') && p > s)
+        char ch = *p;
+        if (ch == '(') {
+            depth++;
+        } else if (ch == ')') {
+            if (depth == 0)
                 return 0;
-            if (*p == '*')
+            depth--;
+        } else if (depth == 0) {
+            if (ch == '*') {
                 has_mul = 1;
+            } else if (ch == '+' || ch == '-') {
+                if (p > s && p[-1] != 'e' && p[-1] != 'E')
+                    return 0;
+            } else if (ch == '/' || ch == '?' || ch == ':' || ch == '<' || ch == '>' ||
+                       ch == '=' || ch == '!' || ch == '|' || ch == '&' || ch == ',') {
+                return 0;
+            }
         }
     }
-    if (!has_mul)
+    if (!has_mul || depth != 0)
         return 0;
 
     /* Split at top-level '*' and check if any bare factor is a known global zero (not shadowed) */
