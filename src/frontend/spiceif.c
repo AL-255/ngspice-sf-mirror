@@ -194,7 +194,9 @@ if_inpdeck(struct card *deck, INPtables **tab)
        Enter the model into the global model table modtab
        and into the corresponding hash table modtabhash.
        The role of 'tab' is unclear (not used any more?). */
+    double t_p1_0 = seconds();
     INPpas1(ckt, deck->nextcard, *tab);
+    double t_p1_1 = seconds();
     /* store the new model tables in the current circuit */
     ft_curckt->ci_modtab = modtab;
     ft_curckt->ci_modtabhash = modtabhash;
@@ -203,7 +205,9 @@ if_inpdeck(struct card *deck, INPtables **tab)
        This is the next major step:
        Scan through the instance lines and parse the circuit.
        Set up the circuit matrix. */
+    double t_p2_0 = seconds();
     INPpas2(ckt, deck->nextcard, *tab, ft_curckt->ci_defTask);
+    double t_p2_1 = seconds();
 #ifdef XSPICE
     if (!Evtcheck_nodes(ckt, *tab)) {
         ft_sperror(E_PRIVATE, "Evtcheck_nodes");
@@ -212,13 +216,21 @@ if_inpdeck(struct card *deck, INPtables **tab)
 #endif
 
     /* If option cshunt is given, add capacitors to each voltage node */
+    double t_p4_0 = seconds();
     INPpas4(ckt, *tab);
+    double t_p4_1 = seconds();
 
     /* Fill in .NODESET and .IC data.
      * nodeset/ic of non-existent nodes is rejected.  */
+    double t_p3_0 = seconds();
     INPpas3(ckt, deck->nextcard,
             *tab, ft_curckt->ci_defTask, ft_sim->nodeParms,
             ft_sim->numNodeParms);
+    double t_p3_1 = seconds();
+
+    fprintf(stderr, "[SUBSTAGE_TIMING] parse: INPpas1=%.4fs INPpas2=%.4fs INPpas4=%.4fs INPpas3=%.4fs total=%.4fs\n",
+            t_p1_1 - t_p1_0, t_p2_1 - t_p2_0, t_p4_1 - t_p4_0, t_p3_1 - t_p3_0,
+            (t_p1_1 - t_p1_0) + (t_p2_1 - t_p2_0) + (t_p4_1 - t_p4_0) + (t_p3_1 - t_p3_0));
 
 #ifdef XSPICE
     /* gtri - begin - wbk - 6/6/91 - Finish initialization of event driven structures */
