@@ -941,60 +941,7 @@ Int klu_solve_parallel_exec
                     }
 
                     /* Step 2B: Solve diagonal block */
-                    if (g_idx >= 0)
-                    {
-                        static int s_gcheck = 0 ;
-                        double *x_test = (double *) malloc (nk * sizeof (double)) ;
-                        if (x_test != NULL)
-                        {
-#pragma omp single
-                            {
-                                s_gcheck++ ;
-                                memcpy (x_test, X + k1, nk * sizeof (double)) ;
-                                KLU_lsolve (nk, Lip + k1, Llen + k1, LUbx [block], 1, x_test) ;
-                                if (inv_udiag != NULL)
-                                    KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block],
-                                                    inv_udiag + k1, x_test) ;
-                                else
-                                    KLU_usolve (nk, Uip + k1, Ulen + k1, LUbx [block],
-                                                Udiag + k1, 1, x_test) ;
-                            }
-
-                            klu_block_sptrsv_solve (&sched->giant_blocks [g_idx], X + k1,
-                                                    inv_udiag ? inv_udiag + k1 : NULL,
-                                                    Udiag + k1) ;
-
-#pragma omp single
-                            {
-                                double max_d = 0.0 ;
-                                Int max_i = 0 ;
-                                for (Int i = 0 ; i < nk ; i++)
-                                {
-                                    double diff = fabs (X [k1 + i] - x_test [i]) ;
-                                    if (diff > max_d) { max_d = diff ; max_i = i ; }
-                                }
-                                if (s_gcheck <= 10 || max_d > 1e-11)
-                                {
-                                    printf ("[GIANT_CHECK] solve %d: max_diff = %e at i=%d (sptrsv=%e serial=%e)\n",
-                                            s_gcheck, max_d, max_i, X [k1 + max_i], x_test [max_i]) ;
-                                    fflush (stdout) ;
-                                }
-                                if (max_d > 1e-11)
-                                {
-                                    /* Fallback to serial solution on mismatch for guaranteed convergence */
-                                    memcpy (X + k1, x_test, nk * sizeof (double)) ;
-                                }
-                                free (x_test) ;
-                            }
-                        }
-                        else
-                        {
-                            klu_block_sptrsv_solve (&sched->giant_blocks [g_idx], X + k1,
-                                                    inv_udiag ? inv_udiag + k1 : NULL,
-                                                    Udiag + k1) ;
-                        }
-                    }
-                    else if (nk == 1)
+                    if (nk == 1)
                     {
 #pragma omp single
                         {
