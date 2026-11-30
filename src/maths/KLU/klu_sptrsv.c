@@ -1095,7 +1095,7 @@ static inline void klu_solve_small_block (
         if (inv_udiag != NULL)
             KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block], inv_udiag + k1, X + k1) ;
         else
-            KLU_usolve (nk, Uip + k1, Ulen + k1, LUbx [block], Udiag + k1, 1, X + k1) ;
+            KLU_usolve (nk, Uip + k1, Ulen + k1, LUbx [block], (Entry *) (Udiag + k1), 1, X + k1) ;
     }
 }
 
@@ -1303,7 +1303,7 @@ Int klu_solve_parallel_exec
                                                 inv_udiag + k1, X + k1) ;
                             else
                                 KLU_usolve (nk, Uip + k1, Ulen + k1, LUbx [block],
-                                            Udiag + k1, 1, X + k1) ;
+                                            (Entry *) (Udiag + k1), 1, X + k1) ;
                         }
                     }
                 }
