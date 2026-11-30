@@ -13,7 +13,7 @@
 #if NGSPICE_OPT_APPLE && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
 #endif
 
@@ -1122,7 +1122,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
 #elif defined(__aarch64__)
                                 __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                                 if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                             }
@@ -1226,7 +1226,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
 #elif defined(__aarch64__)
                                 __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                                 if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                             }

@@ -13,8 +13,10 @@
 #include "klu_internal.h"
 #if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
 #include <omp.h>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
+#endif
+#if defined(__linux__)
 #include <sys/mman.h>
 #endif
 #endif
@@ -999,8 +1001,10 @@ static inline int klu_par_refactor_col
                         {
 #if defined(__x86_64__)
                             __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                            __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                             if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                         }
@@ -1100,7 +1104,7 @@ static inline int klu_par_refactor_col
 #elif defined(__aarch64__)
                                 __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                                 if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                             }
@@ -1186,8 +1190,10 @@ static inline int klu_par_refactor_col
                 {
 #if defined(__x86_64__)
                     __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                    __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                     if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                 }
@@ -1234,8 +1240,10 @@ static inline int klu_par_refactor_col
                 {
 #if defined(__x86_64__)
                     __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                    __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                     if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                 }
@@ -1515,8 +1523,10 @@ static inline int klu_par_refactor_col_delta
             {
 #if defined(__x86_64__)
                 __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
                 if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
             }
