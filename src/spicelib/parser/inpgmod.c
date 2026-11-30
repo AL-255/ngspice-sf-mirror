@@ -501,7 +501,23 @@ INPgetModBin(CKTcircuit *ckt, char *name, INPmodel **model, INPtables *tab, char
     w = parse_values[1] / parse_values[2] * scale;
 
 #if NGSPICE_OPT_GENERAL
+    static char mru_name[64] = "";
+    static double mru_l = -1.0;
+    static double mru_w = -1.0;
+    static INPmodel *mru_mod = NULL;
+    static unsigned long mru_gen = 0;
+
     ensure_modbin_cache();
+
+    if (mru_mod && mru_gen == modbin_gen && mru_l == l && mru_w == w && !strcmp(mru_name, name)) {
+        if (!mru_mod->INPmodfast) {
+            int error = create_model(ckt, mru_mod, tab);
+            if (error)
+                return NULL;
+        }
+        *model = mru_mod;
+        return NULL;
+    }
 
     INPModBinList *bl = modbin_hash ? (INPModBinList *)nghash_find(modbin_hash, name) : NULL;
     if (!bl)
@@ -522,6 +538,12 @@ INPgetModBin(CKTcircuit *ckt, char *name, INPmodel **model, INPtables *tab, char
                     return NULL;
             }
             *model = modtmp;
+            strncpy(mru_name, name, sizeof(mru_name) - 1);
+            mru_name[sizeof(mru_name) - 1] = '\0';
+            mru_l = l;
+            mru_w = w;
+            mru_mod = modtmp;
+            mru_gen = modbin_gen;
             return NULL;
         }
     }

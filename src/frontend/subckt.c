@@ -64,6 +64,9 @@ Modified: 2000 AlansFixes
 #include "ngspice/hash.h"
 
 #include <stdarg.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef XSPICE
 /* gtri - add - wbk - 11/9/90 - include MIF function prototypes */
@@ -114,7 +117,7 @@ static NGHASHPTR glonodes = NULL;
  * used in the .subckt definition (t_old), and in the subcircuit invocation
  * (t_new).  The table ends when t_old is NULL.
  *--------------------------------------------------------------------*/
-static struct tab {
+static __thread struct tab {
     const char *t_old;
     size_t t_old_len;
     char *t_new;
@@ -122,7 +125,7 @@ static struct tab {
     bool t_old_owned;
     bool t_new_owned;
 } *table = NULL;
-static int table_cap = 0;
+static __thread int table_cap = 0;
 
 
 /*---------------------------------------------------------------------
@@ -425,6 +428,11 @@ inp_subcktexpand(struct card *deck) {
                 prev_c = c;
                 continue;
             }
+            char cat = nupa_get_category(c->linenum);
+            if (c->line[0] != '*' && cat != 'P' && cat != 'B' && cat != 'X' && cat != 'U') {
+                prev_c = c;
+                continue;
+            }
             bool can_drop = FALSE;
             nupa_eval_and_check_drop(c, &can_drop);
             if (allow_drop && can_drop && (prev_c != NULL || next_c != NULL)) {
@@ -694,6 +702,206 @@ doit(struct card *deck, wordlist *modnames) {
         gotone = FALSE;
         for (; c; prev_of_c = c, c = c->nextcard) {
             if (ciprefix(invoke, c->line)) {  /* found reference to .subckt (i.e. component with refdes X)  */
+
+                /* Check if we have a contiguous run of X cards to expand in parallel */
+                struct card *probe = c;
+                int run_len = 0;
+                while (probe && ciprefix(invoke, probe->line)) {
+                    run_len++;
+                    probe = probe->nextcard;
+                }
+
+                if (run_len >= 64) {
+                    struct card **x_batch = TMALLOC(struct card *, run_len);
+                    struct card *p = c;
+                    for (int k = 0; k < run_len; k++, p = p->nextcard)
+                        x_batch[k] = p;
+                    struct card *after_run = p;
+
+                    struct card **out_head = TMALLOC(struct card *, run_len);
+                    struct card **out_tail = TMALLOC(struct card *, run_len);
+                    ZERO(out_head, run_len * sizeof(struct card *));
+                    ZERO(out_tail, run_len * sizeof(struct card *));
+                    int *out_error = TMALLOC(int, run_len);
+                    ZERO(out_error, run_len * sizeof(int));
+
+                    gotone = TRUE;
+
+#ifdef _OPENMP
+                    #pragma omp parallel for schedule(static, 256)
+#endif
+                    for (int k = 0; k < run_len; k++) {
+                        struct card *xc = x_batch[k];
+                        char *tofree, *tofree2 = NULL, *s_ptr, *args_start_ptr;
+                        char scbuf_local[256];
+                        char *scname_local;
+                        tofree = s_ptr = copy(xc->line);
+
+                        s_ptr = skip_ws(s_ptr);
+                        {
+                            const char *tok_s = s_ptr;
+                            int paren = 0;
+                            char ch;
+                            while ((ch = *s_ptr) != '\0' && !isspace_c(ch)) {
+                                if (ch == '(') paren++;
+                                else if (ch == ')') paren--;
+                                else if (ch == ',' && paren < 1) break;
+                                s_ptr++;
+                            }
+                            size_t rlen = (size_t)(s_ptr - tok_s);
+                            while (isspace_c(*s_ptr) || *s_ptr == ',')
+                                s_ptr++;
+                            args_start_ptr = s_ptr;
+                            if (rlen < sizeof(scbuf_local)) {
+                                memcpy(scbuf_local, tok_s, rlen);
+                                scbuf_local[rlen] = '\0';
+                                scname_local = scbuf_local;
+                            } else {
+                                tofree2 = scname_local = copy_substring(tok_s, tok_s + rlen);
+                            }
+                        }
+                        while ((*scname_local == ' ') || (*scname_local == '\t') || (*scname_local == ':'))
+                            scname_local++;
+
+                        s_ptr = args_start_ptr + strlen(args_start_ptr);
+                        if (s_ptr > args_start_ptr) {
+                            s_ptr--;
+                            while (s_ptr >= args_start_ptr && ((*s_ptr == ' ') || (*s_ptr == '\t')))
+                                *s_ptr-- = '\0';
+                            while (s_ptr >= args_start_ptr && (*s_ptr != ' ') && (*s_ptr != '\t'))
+                                s_ptr--;
+                            s_ptr++;
+                        }
+
+                        struct subs *call_sss = NULL;
+                        if (subs_hash) {
+                            call_sss = (struct subs *)nghash_find(subs_hash, s_ptr);
+                        } else {
+                            for (struct subs *cur_sss = subs; cur_sss; cur_sss = cur_sss->su_next) {
+                                if (eq(cur_sss->su_name, s_ptr)) {
+                                    call_sss = cur_sss;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (call_sss && !call_sss->su_has_models) {
+                            struct card *su_tail_local = NULL;
+                            struct card *su_deck_local = inp_deckcopy_tail(call_sss->su_def, &su_tail_local);
+                            if (!translate(su_deck_local, call_sss, call_sss->su_args, call_sss->su_numargs,
+                                           args_start_ptr, scname_local, call_sss->su_name, subs, subs_hash, NULL, modnames))
+                                out_error[k] = 1;
+
+                            out_head[k] = su_deck_local;
+                            out_tail[k] = su_tail_local;
+                        }
+
+                        tfree(tofree);
+                        if (tofree2)
+                            tfree(tofree2);
+                    }
+
+                    struct card *link_curr = prev_of_c;
+                    for (int k = 0; k < run_len; k++) {
+                        struct card *xc = x_batch[k];
+                        if (out_error[k])
+                            error = 1;
+
+                        if (out_head[k]) {
+                            xc->line[0] = '*';
+                            xc->nextcard = out_head[k];
+                            if (link_curr)
+                                link_curr->nextcard = xc;
+                            else
+                                deck = xc;
+                            link_curr = out_tail[k];
+                        } else {
+                            /* Fallback: expand serially */
+                            char *tofree, *tofree2 = NULL, *s_ptr, *args_start_ptr;
+                            char scbuf_local[256];
+                            char *scname_local;
+                            tofree = s_ptr = copy(xc->line);
+                            s_ptr = skip_ws(s_ptr);
+                            {
+                                const char *tok_s = s_ptr;
+                                int paren = 0;
+                                char ch;
+                                while ((ch = *s_ptr) != '\0' && !isspace_c(ch)) {
+                                    if (ch == '(') paren++;
+                                    else if (ch == ')') paren--;
+                                    else if (ch == ',' && paren < 1) break;
+                                    s_ptr++;
+                                }
+                                size_t rlen = (size_t)(s_ptr - tok_s);
+                                while (isspace_c(*s_ptr) || *s_ptr == ',')
+                                    s_ptr++;
+                                args_start_ptr = s_ptr;
+                                if (rlen < sizeof(scbuf_local)) {
+                                    memcpy(scbuf_local, tok_s, rlen);
+                                    scbuf_local[rlen] = '\0';
+                                    scname_local = scbuf_local;
+                                } else {
+                                    tofree2 = scname_local = copy_substring(tok_s, tok_s + rlen);
+                                }
+                            }
+                            while ((*scname_local == ' ') || (*scname_local == '\t') || (*scname_local == ':'))
+                                scname_local++;
+                            s_ptr = args_start_ptr + strlen(args_start_ptr);
+                            if (s_ptr > args_start_ptr) {
+                                s_ptr--;
+                                while (s_ptr >= args_start_ptr && ((*s_ptr == ' ') || (*s_ptr == '\t')))
+                                    *s_ptr-- = '\0';
+                                while (s_ptr >= args_start_ptr && (*s_ptr != ' ') && (*s_ptr != '\t'))
+                                    s_ptr--;
+                                s_ptr++;
+                            }
+
+                            struct subs *call_sss = subs_hash ? (struct subs *)nghash_find(subs_hash, s_ptr) : NULL;
+                            if (!call_sss) {
+                                for (call_sss = subs; call_sss; call_sss = call_sss->su_next) {
+                                    if (eq(call_sss->su_name, s_ptr)) break;
+                                }
+                            }
+
+                            if (call_sss) {
+                                struct card *su_tail_local = NULL;
+                                struct card *su_deck_local = inp_deckcopy_tail(call_sss->su_def, &su_tail_local);
+                                if (call_sss->su_has_models)
+                                    modnames = modtranslate(su_deck_local, scname_local, modnames);
+                                if (!translate(su_deck_local, call_sss, call_sss->su_args, call_sss->su_numargs,
+                                               args_start_ptr, scname_local, call_sss->su_name, subs, subs_hash, NULL, modnames))
+                                    error = 1;
+                                xc->line[0] = '*';
+                                xc->nextcard = su_deck_local;
+                                if (link_curr)
+                                    link_curr->nextcard = xc;
+                                else
+                                    deck = xc;
+                                link_curr = su_tail_local;
+                            } else {
+                                if (link_curr)
+                                    link_curr->nextcard = xc;
+                                else
+                                    deck = xc;
+                                link_curr = xc;
+                            }
+                            tfree(tofree);
+                            if (tofree2)
+                                tfree(tofree2);
+                        }
+                    }
+
+                    if (link_curr)
+                        link_curr->nextcard = after_run;
+                    c = link_curr ? link_curr : deck;
+                    prev_of_c = link_curr;
+
+                    FREE(x_batch);
+                    FREE(out_head);
+                    FREE(out_tail);
+                    FREE(out_error);
+                    continue;
+                }
 
                 char *tofree, *tofree2 = NULL, *s, *args_start;
                 char scbuf[256];
@@ -1272,7 +1480,7 @@ bxx_buffer(struct bxx_buffer *t)
     return t->buffer;
 }
 
-static struct bxx_buffer shared_trans_buf = { NULL, NULL, NULL };
+static __thread struct bxx_buffer shared_trans_buf = { NULL, NULL, NULL };
 
 
 /*------------------------------------------------------------------------------------------*
