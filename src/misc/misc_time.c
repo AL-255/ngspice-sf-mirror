@@ -478,6 +478,8 @@ ngspice_note_circuit_work(const void *ckt, int work, int nz)
 #if defined(__APPLE__)
 static int s_apple_qos_nt = 0;
 static int s_apple_large_cores = -1;
+static int s_apple_super_cores = 0;
+static int s_apple_qos_allowed = 1;
 
 int
 ngspice_apple_large_cores(void)
@@ -494,6 +496,7 @@ ngspice_apple_large_cores(void)
     int p0 = 0, p1 = 0;
     sz = sizeof(int);
     (void)sysctlbyname("hw.perflevel0.physicalcpu", &p0, &sz, NULL, 0);
+    s_apple_super_cores = p0;
     int large = p0;
     if (nlevels >= 3) {
         sz = sizeof(int);
@@ -505,25 +508,42 @@ ngspice_apple_large_cores(void)
 }
 
 static inline void
-ngspice_apple_boost_self_qos(void)
+ngspice_apple_set_tid_qos(int tid, int large, int super)
 {
-    if (getenv("NGSPICE_NO_APPLE_QOS") != NULL)
+    if (!s_apple_qos_allowed || getenv("NGSPICE_NO_APPLE_QOS") != NULL)
         return;
-    qos_class_t cur_qos = QOS_CLASS_UNSPECIFIED;
-    int rel_prio = 0;
-    if (pthread_get_qos_class_np(pthread_self(), &cur_qos, &rel_prio) == 0) {
-        /* Never override explicit taskpolicy -c utility / background clamps */
-        if (cur_qos == QOS_CLASS_UTILITY || cur_qos == QOS_CLASS_BACKGROUND)
-            return;
+    /* Tiered QoS for heterogeneous Apple Silicon (e.g. M6 2 Super + 4 P + 6 E):
+     *   tid 0..super-1:   USER_INTERACTIVE (rel 0)  -> Super cores
+     *   tid super..large-1: USER_INTERACTIVE (rel -1) -> Performance cores
+     *   tid >= large:     USER_INITIATED (rel -2)   -> E-cores; never preempts tid 0..large-1
+     *                     when KLU SpTRSV clamps to large cores under OMP_WAIT_POLICY=ACTIVE. */
+    if (large > 0 && tid >= large) {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -2);
+    } else if (super > 0 && tid >= super) {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, -1);
+    } else {
+        (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     }
-    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
 __attribute__((constructor))
 static void
 ngspice_apple_init_qos(void)
 {
-    ngspice_apple_boost_self_qos();
+    if (getenv("NGSPICE_NO_APPLE_QOS") != NULL) {
+        s_apple_qos_allowed = 0;
+        return;
+    }
+    qos_class_t cur_qos = QOS_CLASS_UNSPECIFIED;
+    int rel_prio = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &cur_qos, &rel_prio) == 0) {
+        /* Never override explicit taskpolicy -c utility / background clamps */
+        if (cur_qos == QOS_CLASS_UTILITY || cur_qos == QOS_CLASS_BACKGROUND) {
+            s_apple_qos_allowed = 0;
+            return;
+        }
+    }
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
 static void
@@ -531,11 +551,13 @@ ngspice_apple_ensure_omp_qos(int nt)
 {
     if (nt <= 1 || s_apple_qos_nt >= nt || omp_in_parallel())
         return;
-    if (getenv("NGSPICE_NO_APPLE_QOS") != NULL)
+    if (!s_apple_qos_allowed || getenv("NGSPICE_NO_APPLE_QOS") != NULL)
         return;
+    int large = ngspice_apple_large_cores();
+    int super = s_apple_super_cores;
     #pragma omp parallel num_threads(nt)
     {
-        ngspice_apple_boost_self_qos();
+        ngspice_apple_set_tid_qos(omp_get_thread_num(), large, super);
     }
     s_apple_qos_nt = nt;
 }
