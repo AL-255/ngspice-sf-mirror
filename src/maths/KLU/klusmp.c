@@ -1150,6 +1150,11 @@ SMPcSolve (SMPmatrix *Matrix, double RHS[], double iRHS[], double Spare[], doubl
  * SMPsolve()
  */
 
+#if NGSPICE_OPT_GENERAL && defined(USE_OMP)
+extern int klu_par_refactor_is_approx (klu_numeric *Numeric) ;
+static int klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext) ;
+#endif
+
 void
 SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 {
@@ -1181,8 +1186,12 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
                 km->KLUmatrixIdentityMap = is_id ;
             }
             if (km->KLUmatrixIdentityMap == 1) {
+#if defined(USE_OMP)
+                ret = klu_ir_solve_compressed (km, RHS + 1, km->KLUmatrixIntermediate) ;
+#else
                 ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int)n, 1,
                                  RHS + 1, km->KLUmatrixCommon) ;
+#endif
                 if (ret == 0) {
                     if (km->KLUmatrixCommon == NULL)
                         fprintf (stderr, "Error (Solve): KLUcommon object is NULL. A problem occurred\n") ;
@@ -1207,7 +1216,8 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
             extern int ngspice_apple_large_cores (void) ;
 #endif
             int slv_t = omp_get_max_threads () ;
-            if (slv_t > 16) slv_t = 16 ;
+            int slv_cap = (n >= 100000u) ? 64 : 16 ;
+            if (slv_t > slv_cap) slv_t = slv_cap ;
 #if defined(__APPLE__)
             {
                 int lc = ngspice_apple_large_cores () ;
@@ -1223,8 +1233,12 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
                 }
             }
 
+#if NGSPICE_OPT_GENERAL && defined(USE_OMP)
+            ret = klu_ir_solve_compressed (km, inter, NULL) ;
+#else
             ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                              inter, km->KLUmatrixCommon) ;
+#endif
 
             if (ret == 0)
             {
@@ -1288,7 +1302,7 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 }
 
 #if NGSPICE_OPT_GENERAL
-#define KLU_CHORD_BANDS 16
+#define KLU_CHORD_MAX_BANDS 64
 
 typedef struct sKLUChordCache {
     KLUmatrix *owner ;
@@ -1296,13 +1310,23 @@ typedef struct sKLUChordCache {
     const int *Ai_ref ;
     unsigned int n ;
     unsigned int nz ;
-    unsigned int b_row_lo [KLU_CHORD_BANDS + 1] ;
-    int b_col_base [KLU_CHORD_BANDS + 1] ;
+    int n_bands ;
+    unsigned int b_row_lo [KLU_CHORD_MAX_BANDS + 1] ;
+    int b_col_base [KLU_CHORD_MAX_BANDS + 1] ;
     int *col_id ;
     int *col_ptr ;
     int *b_row ;
     int *b_ax_pos ;
     double *x_comp ;
+    double *b_save ;
+    int prof_enabled ;
+    unsigned long long prof_calls ;
+    double prof_t_res ;
+    double prof_t_slv ;
+    unsigned long long ir_calls ;
+    unsigned long long ir_applied ;
+    double ir_t_res ;
+    double ir_t_slv ;
 } KLUChordCache ;
 
 static KLUChordCache **g_chord_table = NULL ;
@@ -1313,11 +1337,20 @@ static void
 klu_chord_cache_free_entry (KLUChordCache *c)
 {
     if (!c) return ;
+    if (c->prof_enabled && (c->prof_calls > 0 || c->ir_calls > 0))
+    {
+        fprintf (stderr,
+            "[KLU_CHORD_PROF] n=%u nz=%u bands=%d calls=%llu | res=%.3fs slv=%.3fs | ir=%llu/%llu ir_res=%.3fs ir_slv=%.3fs\n",
+            c->n, c->nz, c->n_bands, c->prof_calls,
+            c->prof_t_res, c->prof_t_slv,
+            c->ir_applied, c->ir_calls, c->ir_t_res, c->ir_t_slv) ;
+    }
     free (c->col_id) ;
     free (c->col_ptr) ;
     free (c->b_row) ;
     free (c->b_ax_pos) ;
     free (c->x_comp) ;
+    free (c->b_save) ;
     free (c) ;
 }
 
@@ -1358,20 +1391,23 @@ klu_chord_cache_get (KLUmatrix *km)
 
     KLUChordCache *c = (KLUChordCache *) calloc (1, sizeof (KLUChordCache)) ;
     if (!c) return NULL ;
-    c->owner  = km ;
-    c->Ap_ref = Ap ;
-    c->Ai_ref = Ai ;
-    c->n      = n ;
-    c->nz     = nz ;
+    c->owner   = km ;
+    c->Ap_ref  = Ap ;
+    c->Ai_ref  = Ai ;
+    c->n       = n ;
+    c->nz      = nz ;
+    int nbands = (n >= 100000u) ? 64 : 16 ;
+    c->n_bands = nbands ;
+    c->prof_enabled = (getenv ("NGSPICE_KLU_PROF") != NULL) ? 1 : 0 ;
 
     /* Cache-line aligned (multiples of 8 doubles) disjoint row bands */
-    unsigned int base_chunk = (((n + KLU_CHORD_BANDS - 1) / KLU_CHORD_BANDS) + 7u) & ~7u ;
+    unsigned int base_chunk = (((n + (unsigned int) nbands - 1u) / (unsigned int) nbands) + 7u) & ~7u ;
     if (base_chunk < 8u) base_chunk = 8u ;
     c->b_row_lo [0] = 0 ;
-    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    for (int b = 0 ; b < nbands ; b++)
     {
         unsigned int hi = c->b_row_lo [b] + base_chunk ;
-        if (hi > n || b == KLU_CHORD_BANDS - 1) hi = n ;
+        if (hi > n || b == nbands - 1) hi = n ;
         c->b_row_lo [b + 1] = hi ;
     }
 
@@ -1381,49 +1417,50 @@ klu_chord_cache_get (KLUmatrix *km)
         klu_chord_cache_free_entry (c) ;
         return NULL ;
     }
-    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    for (int b = 0 ; b < nbands ; b++)
     {
         for (unsigned int r = c->b_row_lo [b] ; r < c->b_row_lo [b + 1] ; r++)
             band_of_row [r] = (unsigned char) b ;
     }
 
     /* Pass 1: count nonzeros and active columns per band */
-    int b_nnz [KLU_CHORD_BANDS] = {0} ;
-    int b_ncols [KLU_CHORD_BANDS] = {0} ;
+    int b_nnz [KLU_CHORD_MAX_BANDS] = {0} ;
+    int b_ncols [KLU_CHORD_MAX_BANDS] = {0} ;
     for (unsigned int col = 0 ; col < n ; col++)
     {
-        unsigned int seen_mask = 0 ;
+        uint64_t seen_mask = 0 ;
         int pend = Ap [col + 1] ;
         for (int p = Ap [col] ; p < pend ; p++)
         {
             int b = band_of_row [Ai [p]] ;
             b_nnz [b]++ ;
-            seen_mask |= (1u << b) ;
+            seen_mask |= (1ULL << b) ;
         }
         while (seen_mask)
         {
-            int b = __builtin_ctz (seen_mask) ;
+            int b = __builtin_ctzll (seen_mask) ;
             b_ncols [b]++ ;
-            seen_mask &= seen_mask - 1u ;
+            seen_mask &= seen_mask - 1ULL ;
         }
     }
 
     c->b_col_base [0] = 0 ;
-    int b_nz_off [KLU_CHORD_BANDS + 1] ;
+    int b_nz_off [KLU_CHORD_MAX_BANDS + 1] ;
     b_nz_off [0] = 0 ;
-    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    for (int b = 0 ; b < nbands ; b++)
     {
         c->b_col_base [b + 1] = c->b_col_base [b] + b_ncols [b] ;
         b_nz_off [b + 1]      = b_nz_off [b] + b_nnz [b] ;
     }
-    int total_bcols = c->b_col_base [KLU_CHORD_BANDS] ;
+    int total_bcols = c->b_col_base [nbands] ;
 
     c->col_id   = (int *) malloc ((size_t) (total_bcols > 0 ? total_bcols : 1) * sizeof (int)) ;
     c->col_ptr  = (int *) malloc ((size_t) (total_bcols + 1) * sizeof (int)) ;
     c->b_row    = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
     c->b_ax_pos = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
     c->x_comp   = (double *) malloc ((size_t) n * sizeof (double)) ;
-    if (!c->col_id || !c->col_ptr || !c->b_row || !c->b_ax_pos || !c->x_comp)
+    c->b_save   = (double *) malloc ((size_t) n * sizeof (double)) ;
+    if (!c->col_id || !c->col_ptr || !c->b_row || !c->b_ax_pos || !c->x_comp || !c->b_save)
     {
         free (band_of_row) ;
         klu_chord_cache_free_entry (c) ;
@@ -1431,10 +1468,10 @@ klu_chord_cache_get (KLUmatrix *km)
     }
 
     /* Pass 2: populate monotonic column-major slices per row band */
-    int cur_col_slot [KLU_CHORD_BANDS] ;
-    int cur_nz_slot [KLU_CHORD_BANDS] ;
-    int last_col_in_band [KLU_CHORD_BANDS] ;
-    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    int cur_col_slot [KLU_CHORD_MAX_BANDS] ;
+    int cur_nz_slot [KLU_CHORD_MAX_BANDS] ;
+    int last_col_in_band [KLU_CHORD_MAX_BANDS] ;
+    for (int b = 0 ; b < nbands ; b++)
     {
         cur_col_slot [b]     = c->b_col_base [b] ;
         cur_nz_slot [b]      = b_nz_off [b] ;
@@ -1461,7 +1498,7 @@ klu_chord_cache_get (KLUmatrix *km)
         }
     }
     c->col_ptr [total_bcols] = (int) nz ;
-    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    for (int b = 0 ; b < nbands ; b++)
     {
         int end_cs = c->b_col_base [b + 1] ;
         if (end_cs <= total_bcols)
@@ -1485,6 +1522,125 @@ klu_chord_cache_get (KLUmatrix *km)
     g_chord_table [g_chord_len++] = c ;
     return c ;
 }
+
+#if defined(USE_OMP)
+static int
+klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
+{
+    unsigned int n = km->KLUmatrixN ;
+    static int ir_env_checked = 0 ;
+    static int ir_disabled = 0 ;
+    if (!ir_env_checked)
+    {
+        ir_disabled = (getenv ("NGSPICE_NO_KLU_IR") != NULL) ? 1 : 0 ;
+        ir_env_checked = 1 ;
+    }
+
+    if (ir_disabled || km->KLUmatrixIsComplex || n < 100000u || omp_in_parallel () ||
+        !klu_par_refactor_is_approx (km->KLUmatrixNumeric))
+    {
+        return klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                          x_vec, km->KLUmatrixCommon) ;
+    }
+
+    KLUChordCache *cc = klu_chord_cache_get (km) ;
+    if (cc == NULL || cc->b_save == NULL)
+    {
+        return klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                          x_vec, km->KLUmatrixCommon) ;
+    }
+
+    int ir_t = omp_get_max_threads () ;
+    if (ir_t > 32) ir_t = 32 ;
+    if (ir_t < 1) ir_t = 1 ;
+
+    double * restrict b_sv = cc->b_save ;
+    double * restrict r_buf = (r_ext != NULL) ? r_ext : cc->x_comp ;
+    memcpy (b_sv, x_vec, (size_t) n * sizeof (double)) ;
+
+    int ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                         x_vec, km->KLUmatrixCommon) ;
+    if (ret == 0)
+        return 0 ;
+
+    double t_ir0 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
+    const double * restrict Ax = km->KLUmatrixAx ;
+    const int * restrict col_id   = cc->col_id ;
+    const int * restrict col_ptr  = cc->col_ptr ;
+    const int * restrict b_row    = cc->b_row ;
+    const int * restrict b_ax_pos = cc->b_ax_pos ;
+    int nbands = cc->n_bands ;
+
+    #pragma omp parallel for num_threads(ir_t) schedule(dynamic, 1)
+    for (int b = 0 ; b < nbands ; b++)
+    {
+        unsigned int r_lo = cc->b_row_lo [b] ;
+        unsigned int r_hi = cc->b_row_lo [b + 1] ;
+        if (r_lo >= r_hi) continue ;
+        memcpy (r_buf + r_lo, b_sv + r_lo, (size_t) (r_hi - r_lo) * sizeof (double)) ;
+        int cs_start = cc->b_col_base [b] ;
+        int cs_end   = cc->b_col_base [b + 1] ;
+        for (int cs = cs_start ; cs < cs_end ; cs++)
+        {
+            double xj = x_vec [col_id [cs]] ;
+            if (xj == 0.0) continue ;
+            int q = col_ptr [cs], qend = col_ptr [cs + 1] ;
+            for ( ; q + 3 < qend ; q += 4)
+            {
+                int i0 = b_row [q],     i1 = b_row [q + 1] ;
+                int i2 = b_row [q + 2], i3 = b_row [q + 3] ;
+                double r0 = r_buf [i0] - Ax [b_ax_pos [q]]     * xj ;
+                double r1 = r_buf [i1] - Ax [b_ax_pos [q + 1]] * xj ;
+                double r2 = r_buf [i2] - Ax [b_ax_pos [q + 2]] * xj ;
+                double r3 = r_buf [i3] - Ax [b_ax_pos [q + 3]] * xj ;
+                r_buf [i0] = r0 ; r_buf [i1] = r1 ;
+                r_buf [i2] = r2 ; r_buf [i3] = r3 ;
+            }
+            for ( ; q < qend ; q++)
+            {
+                r_buf [b_row [q]] -= Ax [b_ax_pos [q]] * xj ;
+            }
+        }
+    }
+
+    double t_ir1 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
+    int ret2 = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                          r_buf, km->KLUmatrixCommon) ;
+    if (ret2 != 0)
+    {
+        double max_x0 = 0.0, max_dx = 0.0 ;
+        int bad_ir = 0 ;
+        #pragma omp parallel for num_threads(ir_t) schedule(static) \
+            reduction(max:max_x0, max_dx) reduction(|:bad_ir)
+        for (unsigned int k = 0 ; k < n ; k++)
+        {
+            double ax0 = fabs (x_vec [k]) ;
+            double adx = fabs (r_buf [k]) ;
+            if (!(adx < 1.0e50)) bad_ir = 1 ;
+            else
+            {
+                if (ax0 > max_x0) max_x0 = ax0 ;
+                if (adx > max_dx) max_dx = adx ;
+            }
+        }
+        if (!bad_ir && max_dx <= 0.5 * max_x0 + 1.0e-3)
+        {
+            #pragma omp parallel for num_threads(ir_t) schedule(static)
+            for (unsigned int k = 0 ; k < n ; k++)
+                x_vec [k] += r_buf [k] ;
+            if (cc->prof_enabled) cc->ir_applied++ ;
+        }
+    }
+    if (cc->prof_enabled)
+    {
+        double t_ir2 = omp_get_wtime () ;
+        cc->ir_calls++ ;
+        cc->ir_t_res += (t_ir1 - t_ir0) ;
+        cc->ir_t_slv += (t_ir2 - t_ir1) ;
+    }
+    return ret ;
+}
+#endif
 
 /*
  * Shamanskii / Modified Chord Newton step for KLU:
@@ -1528,13 +1684,17 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
         if (cc != NULL)
         {
             int chord_t = max_t ;
-            if (km->KLUmatrixNZ < 3000000u)
+            if (km->KLUmatrixNZ < 3000000u && n < 100000u)
             {
                 if (chord_t > 8) chord_t = 8 ;
             }
-            else
+            else if (n < 100000u)
             {
                 if (chord_t > 16) chord_t = 16 ;
+            }
+            else
+            {
+                if (chord_t > 32) chord_t = 32 ;
             }
 #if defined(__APPLE__)
             {
@@ -1560,6 +1720,8 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             const int * restrict b_row    = cc->b_row ;
             const int * restrict b_ax_pos = cc->b_ax_pos ;
             int is_id = (km->KLUmatrixIdentityMap == 1) ;
+            int nbands = cc->n_bands ;
+            double t_c0 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
 
             #pragma omp parallel num_threads(chord_t)
             {
@@ -1581,7 +1743,7 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
 
                 /* L2-resident row-band streaming CSC residual (100% IEEE-754 bit-exact) */
                 #pragma omp for schedule(dynamic, 1)
-                for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+                for (int b = 0 ; b < nbands ; b++)
                 {
                     unsigned int r_lo = cc->b_row_lo [b] ;
                     unsigned int r_hi = cc->b_row_lo [b + 1] ;
@@ -1648,6 +1810,7 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
                 }
             }
 
+            double t_c1 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
             ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                              r, km->KLUmatrixCommon) ;
             if (ret == 0)
@@ -1663,6 +1826,13 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
                     bad_val = 1 ;
                 else if (a > max_dx)
                     max_dx = a ;
+            }
+            if (cc->prof_enabled)
+            {
+                double t_c2 = omp_get_wtime () ;
+                cc->prof_calls++ ;
+                cc->prof_t_res += (t_c1 - t_c0) ;
+                cc->prof_t_slv += (t_c2 - t_c1) ;
             }
             if (bad_val)
                 return 0 ;
@@ -1729,7 +1899,8 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
     int max_t = omp_get_max_threads () ;
     if (n >= 8192 && max_t > 1 && !omp_in_parallel ())
     {
-        int commit_t = (max_t > 16) ? 16 : max_t ;
+        int commit_cap = (n >= 100000u) ? 64 : 16 ;
+        int commit_t = (max_t > commit_cap) ? commit_cap : max_t ;
 #if defined(__APPLE__)
         {
             extern int ngspice_apple_large_cores (void) ;
@@ -3717,7 +3888,8 @@ LoadGmin_CSC (double **diag, unsigned int n, double Gmin)
     if (Gmin != 0.0) {
 #ifdef USE_OMP
         int gmin_t = omp_get_max_threads () ;
-        if (gmin_t > 16) gmin_t = 16 ;
+        int gmin_cap = (n >= 100000u) ? 64 : 16 ;
+        if (gmin_t > gmin_cap) gmin_t = gmin_cap ;
         #pragma omp parallel for num_threads(gmin_t) schedule(static) if(n >= 16384 && gmin_t > 1)
 #endif
         for (i = 0 ; i < n ; i++) {

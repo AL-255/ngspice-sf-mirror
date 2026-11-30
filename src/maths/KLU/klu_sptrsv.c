@@ -13,6 +13,9 @@
 #if NGSPICE_OPT_APPLE && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 #define KLU_SPTRSV_WIDE_ROWS 256
 #define KLU_SPTRSV_WAVE_NNZ  4096
@@ -64,6 +67,8 @@ static void klu_block_sptrsv_free (KLUBlockSpTRSV *blk)
     free (blk->L_cj) ;
     free (blk->L_sync_start) ;
     free (blk->L_val_off) ;
+    free (blk->L_col_ptr) ;
+    free (blk->L_csc2csr) ;
     free (blk->Lx_csr) ;
     free (blk->L_level_ptr) ;
     free (blk->L_level_rows) ;
@@ -73,6 +78,8 @@ static void klu_block_sptrsv_free (KLUBlockSpTRSV *blk)
     free (blk->U_cj) ;
     free (blk->U_sync_start) ;
     free (blk->U_val_off) ;
+    free (blk->U_col_ptr) ;
+    free (blk->U_csc2csr) ;
     free (blk->Ux_csr) ;
     free (blk->U_level_ptr) ;
     free (blk->U_level_rows) ;
@@ -84,9 +91,28 @@ static void klu_block_sptrsv_free (KLUBlockSpTRSV *blk)
 static void klu_solve_sched_destroy (KLUSolveSched *sched)
 {
     if (sched == NULL) return ;
+    if (getenv ("NGSPICE_KLU_PROF") != NULL)
+    {
+        fprintf (stderr, "[KLU_SOLVE_PROF] n=%d nth=%d b_levs=%d giants=%d",
+                 (int) sched->n, sched->nthreads, (int) sched->n_block_levels, (int) sched->n_giant_blocks) ;
+        for (Int i = 0 ; i < sched->n_giant_blocks ; i++)
+        {
+            KLUBlockSpTRSV *gb = &sched->giant_blocks [i] ;
+            Int w_thr = gb->wide_rows > 0 ? gb->wide_rows : KLU_SPTRSV_WIDE_ROWS ;
+            Int wL = 0, wU = 0 ;
+            for (Int l = 0 ; l < gb->n_L_levels ; l++)
+                if (gb->L_level_ptr [l + 1] - gb->L_level_ptr [l] >= w_thr) wL++ ;
+            for (Int l = 0 ; l < gb->n_U_levels ; l++)
+                if (gb->U_level_ptr [l + 1] - gb->U_level_ptr [l] >= w_thr) wU++ ;
+            fprintf (stderr, " | g%d:nk=%d Llev=%d(wide=%d) Ulev=%d(wide=%d)",
+                     (int) i, (int) gb->nk, (int) gb->n_L_levels, (int) wL, (int) gb->n_U_levels, (int) wU) ;
+        }
+        fprintf (stderr, "\n") ;
+    }
     free (sched->Off_rp) ;
     free (sched->Off_cj) ;
     free (sched->Off_csc_pos) ;
+    free (sched->Off_csc2csr) ;
     free (sched->Offx_csr) ;
     free (sched->block_level_ptr) ;
     free (sched->block_list) ;
@@ -156,7 +182,7 @@ static inline void klu_sort_key_off (uint64_t * restrict keys,
 
 /* Partition each narrow-level row into settled (< lev_lo) + level-sorted (>= lev_lo) */
 static int klu_prepare_narrow_wavefront (
-    Int nk, Int n_levels,
+    Int nk, Int n_levels, Int wide_rows,
     const Int * restrict level_ptr,
     const Int * restrict level_rows,
     const Int * restrict row_level,
@@ -197,7 +223,7 @@ static int klu_prepare_narrow_wavefront (
     for (Int lev = 0 ; lev < n_levels ; )
     {
         Int cnt = level_ptr [lev + 1] - level_ptr [lev] ;
-        if (cnt >= KLU_SPTRSV_WIDE_ROWS)
+        if (cnt >= wide_rows)
         {
             Int s = level_ptr [lev], e = level_ptr [lev + 1] ;
             for (Int idx = s ; idx < e ; idx++)
@@ -211,7 +237,7 @@ static int klu_prepare_narrow_wavefront (
         {
             Int next_wide = lev + 1 ;
             while (next_wide < n_levels &&
-                   (level_ptr [next_wide + 1] - level_ptr [next_wide]) < KLU_SPTRSV_WIDE_ROWS)
+                   (level_ptr [next_wide + 1] - level_ptr [next_wide]) < wide_rows)
             {
                 next_wide++ ;
             }
@@ -248,14 +274,14 @@ static int klu_prepare_narrow_wavefront (
                 {
                     cj [p0 + m]      = cj_lo [m] ;
                     val_off [p0 + m] = off_lo [m] ;
-                    val_csr [p0 + m] = LU_dbl [off_lo [m]] ;
+                    if (LU_dbl != NULL) val_csr [p0 + m] = LU_dbl [off_lo [m]] ;
                 }
                 Int base_hi = p0 + n_lo ;
                 for (Int m = 0 ; m < n_hi ; m++)
                 {
                     cj [base_hi + m]      = (Int) (uint32_t) key_hi [m] ;
                     val_off [base_hi + m] = off_hi [m] ;
-                    val_csr [base_hi + m] = LU_dbl [off_hi [m]] ;
+                    if (LU_dbl != NULL) val_csr [base_hi + m] = LU_dbl [off_hi [m]] ;
                 }
             }
             lev = next_wide ;
@@ -278,6 +304,7 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     blk->block = block ;
     blk->nk = nk ;
     blk->k1 = k1 ;
+    blk->wide_rows = (nk >= 500000) ? 2048 : KLU_SPTRSV_WIDE_ROWS ;
 
     const double *LU_dbl = (const double *) LU ;
 
@@ -300,14 +327,19 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     blk->L_cj          = (Int *) malloc ((size_t) (lnz > 0 ? lnz : 1) * sizeof (Int)) ;
     blk->L_sync_start  = (Int *) malloc ((size_t) nk * sizeof (Int)) ;
     blk->L_val_off     = (uint32_t *) malloc ((size_t) (lnz > 0 ? lnz : 1) * sizeof (uint32_t)) ;
+    blk->L_col_ptr     = (uint32_t *) malloc ((size_t) (nk + 1) * sizeof (uint32_t)) ;
+    blk->L_csc2csr     = (uint32_t *) malloc ((size_t) (lnz > 0 ? lnz : 1) * sizeof (uint32_t)) ;
     blk->Lx_csr        = (double *) malloc ((size_t) (lnz > 0 ? lnz : 1) * sizeof (double)) ;
     blk->L_level_nnz_prefix = (Int *) malloc ((size_t) (nk + 1) * sizeof (Int)) ;
 
     Int *L_row_cnt = (Int *) calloc ((size_t) nk, sizeof (Int)) ;
+    uint32_t *L_lu_off = (uint32_t *) malloc ((size_t) (lnz > 0 ? lnz : 1) * sizeof (uint32_t)) ;
     if (!blk->L_rp || !blk->L_cj || !blk->L_sync_start || !blk->L_val_off ||
-        !blk->Lx_csr || !blk->L_level_nnz_prefix || !L_row_cnt)
+        !blk->L_col_ptr || !blk->L_csc2csr || !blk->Lx_csr || !blk->L_level_nnz_prefix ||
+        !L_row_cnt || !L_lu_off)
     {
         free (L_row_cnt) ;
+        free (L_lu_off) ;
         return FALSE ;
     }
 
@@ -333,12 +365,15 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     if (!curr_pos)
     {
         free (L_row_cnt) ;
+        free (L_lu_off) ;
         return FALSE ;
     }
     memcpy (curr_pos, blk->L_rp, (size_t) nk * sizeof (Int)) ;
 
+    uint32_t l_ord = 0 ;
     for (Int k = 0 ; k < nk ; k++)
     {
+        blk->L_col_ptr [k] = l_ord ;
         GET_POINTER (LU, Lip_k1, Llen_k1, Li, Lx, k, len) ;
         uint32_t base_off = (uint32_t) ((const double *) Lx - LU_dbl) ;
         for (Int p = 0 ; p < len ; p++)
@@ -346,10 +381,12 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
             Int r = Li [p] ;
             Int pos = curr_pos [r]++ ;
             blk->L_cj [pos] = k ;
-            blk->L_val_off [pos] = base_off + (uint32_t) p ;
-            blk->Lx_csr [pos] = Lx [p] ;
+            L_lu_off [l_ord] = base_off + (uint32_t) p ;
+            blk->L_val_off [pos] = l_ord ;
+            l_ord++ ;
         }
     }
+    blk->L_col_ptr [nk] = l_ord ;
     free (L_row_cnt) ;
 
     /* Level sets for L */
@@ -390,16 +427,27 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
         blk->L_level_rows [curr_pos [lev]++] = r ;
     }
 
-    if (!klu_prepare_narrow_wavefront (nk, n_L_levels, blk->L_level_ptr, blk->L_level_rows,
+    if (!klu_prepare_narrow_wavefront (nk, n_L_levels, blk->wide_rows,
+                                       blk->L_level_ptr, blk->L_level_rows,
                                        row_level_L, blk->L_rp, blk->L_cj, blk->L_val_off,
-                                       blk->Lx_csr, LU_dbl, blk->L_sync_start,
+                                       blk->Lx_csr, NULL, blk->L_sync_start,
                                        blk->L_level_nnz_prefix))
     {
         free (row_level_L) ;
         free (L_lev_cnt) ;
         free (curr_pos) ;
+        free (L_lu_off) ;
         return FALSE ;
     }
+    for (Int pos = 0 ; pos < lnz ; pos++)
+    {
+        uint32_t ord = blk->L_val_off [pos] ;
+        uint32_t lu_off = L_lu_off [ord] ;
+        blk->L_csc2csr [ord] = (uint32_t) pos ;
+        blk->L_val_off [pos] = lu_off ;
+        blk->Lx_csr [pos]    = LU_dbl [lu_off] ;
+    }
+    free (L_lu_off) ;
     free (row_level_L) ;
     free (L_lev_cnt) ;
 
@@ -410,14 +458,19 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     blk->U_cj          = (Int *) malloc ((size_t) (unz > 0 ? unz : 1) * sizeof (Int)) ;
     blk->U_sync_start  = (Int *) malloc ((size_t) nk * sizeof (Int)) ;
     blk->U_val_off     = (uint32_t *) malloc ((size_t) (unz > 0 ? unz : 1) * sizeof (uint32_t)) ;
+    blk->U_col_ptr     = (uint32_t *) malloc ((size_t) (nk + 1) * sizeof (uint32_t)) ;
+    blk->U_csc2csr     = (uint32_t *) malloc ((size_t) (unz > 0 ? unz : 1) * sizeof (uint32_t)) ;
     blk->Ux_csr        = (double *) malloc ((size_t) (unz > 0 ? unz : 1) * sizeof (double)) ;
     blk->U_level_nnz_prefix = (Int *) malloc ((size_t) (nk + 1) * sizeof (Int)) ;
 
     Int *U_row_cnt = (Int *) calloc ((size_t) nk, sizeof (Int)) ;
+    uint32_t *U_lu_off = (uint32_t *) malloc ((size_t) (unz > 0 ? unz : 1) * sizeof (uint32_t)) ;
     if (!blk->U_rp || !blk->U_cj || !blk->U_sync_start || !blk->U_val_off ||
-        !blk->Ux_csr || !blk->U_level_nnz_prefix || !U_row_cnt)
+        !blk->U_col_ptr || !blk->U_csc2csr || !blk->Ux_csr || !blk->U_level_nnz_prefix ||
+        !U_row_cnt || !U_lu_off)
     {
         free (U_row_cnt) ;
+        free (U_lu_off) ;
         free (curr_pos) ;
         return FALSE ;
     }
@@ -440,8 +493,10 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     }
 
     memcpy (curr_pos, blk->U_rp, (size_t) nk * sizeof (Int)) ;
+    uint32_t u_ord = 0 ;
     for (Int k = 0 ; k < nk ; k++)
     {
+        blk->U_col_ptr [k] = u_ord ;
         GET_POINTER (LU, Uip_k1, Ulen_k1, Ui, Ux, k, len) ;
         uint32_t base_off = (uint32_t) ((const double *) Ux - LU_dbl) ;
         for (Int p = 0 ; p < len ; p++)
@@ -449,10 +504,12 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
             Int r = Ui [p] ;
             Int pos = curr_pos [r]++ ;
             blk->U_cj [pos] = k ;
-            blk->U_val_off [pos] = base_off + (uint32_t) p ;
-            blk->Ux_csr [pos] = Ux [p] ;
+            U_lu_off [u_ord] = base_off + (uint32_t) p ;
+            blk->U_val_off [pos] = u_ord ;
+            u_ord++ ;
         }
     }
+    blk->U_col_ptr [nk] = u_ord ;
     free (U_row_cnt) ;
     free (curr_pos) ;
 
@@ -490,6 +547,7 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     curr_pos = (Int *) malloc ((size_t) n_U_levels * sizeof (Int)) ;
     if (!curr_pos)
     {
+        free (U_lu_off) ;
         free (row_level_U) ;
         free (U_lev_cnt) ;
         return FALSE ;
@@ -503,15 +561,26 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     }
     free (curr_pos) ;
 
-    if (!klu_prepare_narrow_wavefront (nk, n_U_levels, blk->U_level_ptr, blk->U_level_rows,
+    if (!klu_prepare_narrow_wavefront (nk, n_U_levels, blk->wide_rows,
+                                       blk->U_level_ptr, blk->U_level_rows,
                                        row_level_U, blk->U_rp, blk->U_cj, blk->U_val_off,
-                                       blk->Ux_csr, LU_dbl, blk->U_sync_start,
+                                       blk->Ux_csr, NULL, blk->U_sync_start,
                                        blk->U_level_nnz_prefix))
     {
+        free (U_lu_off) ;
         free (row_level_U) ;
         free (U_lev_cnt) ;
         return FALSE ;
     }
+    for (Int pos = 0 ; pos < unz ; pos++)
+    {
+        uint32_t ord = blk->U_val_off [pos] ;
+        uint32_t lu_off = U_lu_off [ord] ;
+        blk->U_csc2csr [ord] = (uint32_t) pos ;
+        blk->U_val_off [pos] = lu_off ;
+        blk->Ux_csr [pos]    = LU_dbl [lu_off] ;
+    }
+    free (U_lu_off) ;
 
     free (row_level_U) ;
     free (U_lev_cnt) ;
@@ -538,19 +607,16 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
         return ;
     }
 
-    /* CCD-aware thread clamping (1 Zen 5 CCD = 8 cores / 32 MiB shared L3) */
+    /* CCD-aware thread clamping (1 Zen 5 CCD = 8 cores / 32 MiB shared L3;
+     * 2 CCDs = 16 cores / 64 MiB L3 minimizes barrier latency across level sets) */
     int nthreads = max_threads ;
     if (n < 160000 && total_nz < 8000000LL)
     {
         if (nthreads > 8) nthreads = 8 ;
     }
-    else if (total_nz < 15000000LL)
-    {
-        if (nthreads > 16) nthreads = 16 ;
-    }
     else
     {
-        if (nthreads > 32) nthreads = 32 ;
+        if (nthreads > 16) nthreads = 16 ;
     }
 #if defined(__APPLE__)
     /* On heterogeneous Apple Silicon (Super/P + E cores), keep barrier-heavy
@@ -582,10 +648,12 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
     sched->Off_rp      = (Int *) malloc ((size_t) (n + 1) * sizeof (Int)) ;
     sched->Off_cj      = (Int *) malloc ((size_t) (nzoff > 0 ? nzoff : 1) * sizeof (Int)) ;
     sched->Off_csc_pos = (Int *) malloc ((size_t) (nzoff > 0 ? nzoff : 1) * sizeof (Int)) ;
+    sched->Off_csc2csr = (Int *) malloc ((size_t) (nzoff > 0 ? nzoff : 1) * sizeof (Int)) ;
     sched->Offx_csr    = (double *) malloc ((size_t) (nzoff > 0 ? nzoff : 1) * sizeof (double)) ;
 
     Int *row_cnt = (Int *) calloc ((size_t) n, sizeof (Int)) ;
-    if (!sched->Off_rp || !sched->Off_cj || !sched->Off_csc_pos || !sched->Offx_csr || !row_cnt)
+    if (!sched->Off_rp || !sched->Off_cj || !sched->Off_csc_pos ||
+        !sched->Off_csc2csr || !sched->Offx_csr || !row_cnt)
     {
         free (row_cnt) ;
         klu_solve_sched_destroy (sched) ;
@@ -634,6 +702,7 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
                 Int pos = curr_p [r]++ ;
                 sched->Off_cj [pos] = c ;
                 sched->Off_csc_pos [pos] = p ;
+                sched->Off_csc2csr [p] = pos ;
                 sched->Offx_csr [pos] = Offx [p] ;
             }
         }
@@ -827,6 +896,86 @@ void klu_solve_sched_update_omp (KLUSolveSched *sched, klu_numeric *Numeric)
     }
 }
 
+/* Incremental CSR update for dirty columns only (Offx_csr already updated in Step 1) */
+void klu_solve_sched_update_inc_omp (KLUSolveSched *sched, klu_numeric *Numeric,
+                                     const unsigned char *col_dirty, Int total_dirty_cols)
+{
+    if (sched == NULL || Numeric == NULL) return ;
+    if (total_dirty_cols <= 0 || sched->n_giant_blocks <= 0) return ;
+
+    for (Int g = 0 ; g < sched->n_giant_blocks ; g++)
+    {
+        KLUBlockSpTRSV *blk = &sched->giant_blocks [g] ;
+        Int nk = blk->nk ;
+        Int k1 = blk->k1 ;
+        if (col_dirty != NULL && blk->L_csc2csr != NULL && blk->U_csc2csr != NULL &&
+            total_dirty_cols * 3 < sched->n)
+        {
+            const unsigned char * restrict bdirty = col_dirty + k1 ;
+            Unit *LU = (Unit *) Numeric->LUbx [blk->block] ;
+            const Int * restrict Lip_k1  = Numeric->Lip  + k1 ;
+            const Int * restrict Llen_k1 = Numeric->Llen + k1 ;
+            const Int * restrict Uip_k1  = Numeric->Uip  + k1 ;
+            const Int * restrict Ulen_k1 = Numeric->Ulen + k1 ;
+            const uint32_t * restrict L_col_ptr = blk->L_col_ptr ;
+            const uint32_t * restrict L_csc2csr = blk->L_csc2csr ;
+            const uint32_t * restrict U_col_ptr = blk->U_col_ptr ;
+            const uint32_t * restrict U_csc2csr = blk->U_csc2csr ;
+            double * restrict Lx_csr = blk->Lx_csr ;
+            double * restrict Ux_csr = blk->Ux_csr ;
+
+#pragma omp for schedule(dynamic, 256) nowait
+            for (Int k = 0 ; k < nk ; k++)
+            {
+                unsigned char d = bdirty [k] ;
+                if (!d) continue ;
+                Int *Idx, len ;
+                double *Val ;
+                if (d & 5u)
+                {
+                    GET_POINTER (LU, Lip_k1, Llen_k1, Idx, Val, k, len) ;
+                    (void) Idx ;
+                    const uint32_t * restrict lmap = L_csc2csr + L_col_ptr [k] ;
+                    for (Int p = 0 ; p < len ; p++)
+                    {
+                        Lx_csr [lmap [p]] = Val [p] ;
+                    }
+                }
+                if (d & 2u)
+                {
+                    GET_POINTER (LU, Uip_k1, Ulen_k1, Idx, Val, k, len) ;
+                    (void) Idx ;
+                    const uint32_t * restrict umap = U_csc2csr + U_col_ptr [k] ;
+                    for (Int p = 0 ; p < len ; p++)
+                    {
+                        Ux_csr [umap [p]] = Val [p] ;
+                    }
+                }
+            }
+        }
+        else
+        {
+            const double * restrict LU_dbl = (const double *) Numeric->LUbx [blk->block] ;
+            Int lnz = blk->lnz ;
+            const uint32_t * restrict L_val_off = blk->L_val_off ;
+            double * restrict Lx_csr = blk->Lx_csr ;
+#pragma omp for schedule(static) nowait
+            for (Int p = 0 ; p < lnz ; p++)
+            {
+                Lx_csr [p] = LU_dbl [L_val_off [p]] ;
+            }
+            Int unz = blk->unz ;
+            const uint32_t * restrict U_val_off = blk->U_val_off ;
+            double * restrict Ux_csr = blk->Ux_csr ;
+#pragma omp for schedule(static) nowait
+            for (Int p = 0 ; p < unz ; p++)
+            {
+                Ux_csr [p] = LU_dbl [U_val_off [p]] ;
+            }
+        }
+    }
+}
+
 void klu_solve_sched_update (klu_numeric *Numeric)
 {
     KLUSolveSched *sched = klu_solve_sched_get (Numeric) ;
@@ -909,6 +1058,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                                     int tid, int nth)
 {
     uint32_t * restrict row_done = blk->row_done ;
+    Int wide_rows = blk->wide_rows > 0 ? blk->wide_rows : KLU_SPTRSV_WIDE_ROWS ;
 
     /* ---------------------------------------------------------------------- */
     /* Lower solve: L y = x */
@@ -928,7 +1078,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
         Int end   = L_level_ptr [lev + 1] ;
         Int cnt   = end - start ;
 
-        if (cnt >= KLU_SPTRSV_WIDE_ROWS)
+        if (cnt >= wide_rows)
         {
 #pragma omp for schedule(static)
             for (Int idx = start ; idx < end ; idx++)
@@ -942,7 +1092,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
         {
             Int next_wide = lev + 1 ;
             while (next_wide < n_L_levels &&
-                   (L_level_ptr [next_wide + 1] - L_level_ptr [next_wide]) < KLU_SPTRSV_WIDE_ROWS)
+                   (L_level_ptr [next_wide + 1] - L_level_ptr [next_wide]) < wide_rows)
             {
                 next_wide++ ;
             }
@@ -964,12 +1114,16 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                         Int c = L_cj [p] ;
                         if (__builtin_expect (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_L, 0))
                         {
+                            uint32_t sp_cnt = 0 ;
                             do
                             {
 #if defined(__x86_64__)
                                 __builtin_ia32_pause () ;
 #elif defined(__aarch64__)
                                 __asm__ __volatile__ ("yield" ::: "memory") ;
+#endif
+#if defined(__linux__)
+                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_L) ;
@@ -1014,7 +1168,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
         Int end   = U_level_ptr [lev + 1] ;
         Int cnt   = end - start ;
 
-        if (cnt >= KLU_SPTRSV_WIDE_ROWS)
+        if (cnt >= wide_rows)
         {
             if (inv_udiag_block != NULL)
             {
@@ -1042,7 +1196,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
         {
             Int next_wide = lev + 1 ;
             while (next_wide < n_U_levels &&
-                   (U_level_ptr [next_wide + 1] - U_level_ptr [next_wide]) < KLU_SPTRSV_WIDE_ROWS)
+                   (U_level_ptr [next_wide + 1] - U_level_ptr [next_wide]) < wide_rows)
             {
                 next_wide++ ;
             }
@@ -1064,12 +1218,16 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                         Int c = U_cj [p] ;
                         if (__builtin_expect (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_U, 0))
                         {
+                            uint32_t sp_cnt = 0 ;
                             do
                             {
 #if defined(__x86_64__)
                                 __builtin_ia32_pause () ;
 #elif defined(__aarch64__)
                                 __asm__ __volatile__ ("yield" ::: "memory") ;
+#endif
+#if defined(__linux__)
+                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
 #endif
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_U) ;

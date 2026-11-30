@@ -21,11 +21,21 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include "ngspice/sperror.h"
 #include "ngspice/fteext.h"
 #include "ngspice/missing_math.h"
-#if defined(KLU) && NGSPICE_OPT_GENERAL
+#if NGSPICE_OPT_GENERAL
+#include <stdint.h>
+#include <time.h>
+#include <errno.h>
+#if !defined(_MSC_VER)
+#include <unistd.h>
+#include <sys/stat.h>
+#endif
 #include "ngspice/devdefs.h"
 #include "vsrc/vsrcdefs.h"
 #include "isrc/isrcdefs.h"
+#include "cap/capdefs.h"
+#if defined(KLU)
 #include "dio/diodefs.h"
+#endif
 #ifdef USE_OMP
 #include <omp.h>
 #endif
@@ -154,6 +164,40 @@ ta_sol_save(CKTcircuit *ckt, const double *sol, double dt_accepted)
         ckt->CKTtaSolCount++;
 }
 
+static int
+ta_vsrc_rail_bounds(CKTcircuit *ckt, const double *x0, int size,
+                    double *lo_out, double *hi_out)
+{
+    double lo = 0.0, hi = 0.0;
+    int found = 0;
+    int vcode = CKTtypelook("Vsource");
+    if (vcode >= 0 && ckt->CKThead[vcode]) {
+        for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[vcode]; m; m = VSRCnextModel(m)) {
+            for (VSRCinstance *h = VSRCinstances(m); h; h = VSRCnextInstance(h)) {
+                int p = h->VSRCposNode;
+                int n = h->VSRCnegNode;
+                double vp = (p > 0 && p <= size) ? x0[p] : 0.0;
+                double vn = (n > 0 && n <= size) ? x0[n] : 0.0;
+                if (!found) {
+                    lo = (vp < vn) ? vp : vn;
+                    hi = (vp > vn) ? vp : vn;
+                    found = 1;
+                } else {
+                    if (vp < lo) lo = vp;
+                    if (vn < lo) lo = vn;
+                    if (vp > hi) hi = vp;
+                    if (vn > hi) hi = vn;
+                }
+            }
+        }
+    }
+    if (!found || !(hi > lo))
+        return 0;
+    *lo_out = lo;
+    *hi_out = hi;
+    return 1;
+}
+
 static void
 ta_pred_apply(CKTcircuit *ckt, int pred_mode)
 {
@@ -180,8 +224,8 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
     int par = (eff > 1 && size >= 16384);
 #endif
 
-    /* 0th-order hold at t=0 or right after a breakpoint discontinuity */
-    if (ckt->CKTtaSolCount == 1 || h1 <= 0.0) {
+    /* 0th-order hold at t=0, explicit hold mode (pred_mode == 0), or right after a breakpoint discontinuity */
+    if (pred_mode == 0 || ckt->CKTtaSolCount == 1 || h1 <= 0.0) {
 #ifdef USE_OMP
         if (par) {
             #pragma omp parallel for schedule(static) num_threads(eff)
@@ -199,6 +243,45 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
 
     const double * restrict x1 = ckt->CKTtaSol[1];
     const double r1 = h / h1;
+
+    /* Dedicated MODEUIC rail-box + diode-safe slope-limited predictor (pred_mode == 4) */
+    if (pred_mode == 4) {
+        static int s_uic_pred_init = 0;
+        static double s_uic_dx_clamp = 0.12;
+        static int s_uic_rail_clamp = 1;
+        if (!s_uic_pred_init) {
+            s_uic_dx_clamp = ta_get_env_double("NGSPICE_UIC_PRED_CLAMP", 0.12);
+            s_uic_rail_clamp = ta_get_env_int("NGSPICE_UIC_RAIL_CLAMP", 1);
+            s_uic_pred_init = 1;
+        }
+        const double r_eff = (r1 > 1.0) ? 1.0 : r1;
+        const double dxc = s_uic_dx_clamp;
+        double rail_lo = 0.0, rail_hi = 0.0;
+        const int has_rails = s_uic_rail_clamp
+                              ? ta_vsrc_rail_bounds(ckt, x0, size, &rail_lo, &rail_hi) : 0;
+#ifdef USE_OMP
+        #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
+        for (int k = 1; k <= size; k++) {
+            if ((isFast && !isFast[k]) || !isVolt[k]) {
+                pred[k] = rhsOld[k] = x0[k];
+                continue;
+            }
+            double dx = r_eff * (x0[k] - x1[k]);
+            if (dx > dxc) dx = dxc;
+            else if (dx < -dxc) dx = -dxc;
+            double v = x0[k] + dx;
+            if (has_rails) {
+                if (x0[k] >= rail_lo && x1[k] >= rail_lo && v < rail_lo)
+                    v = rail_lo;
+                if (x0[k] <= rail_hi && x1[k] <= rail_hi && v > rail_hi)
+                    v = rail_hi;
+            }
+            pred[k] = v;
+            rhsOld[k] = v;
+        }
+        return;
+    }
 
     /* 1st-order slope-limited linear predictor */
     if (pred_mode == 1 || ckt->CKTtaSolCount == 2 || ckt->CKTorder == 1 || h2 <= 0.0) {
@@ -334,6 +417,788 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
         pred[k] = v;
         rhsOld[k] = v;
     }
+}
+
+static void
+ta_copy_sol_to_rhsold(CKTcircuit *ckt)
+{
+    int sz = SMPmatSize(ckt->CKTmatrix);
+    if (sz <= 0 || !ckt->CKTtaSol[0])
+        return;
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    int eff = (max_t < 16) ? max_t : 16;
+    if (eff > 1 && sz >= 16384) {
+        double * restrict dst = ckt->CKTrhsOld;
+        const double * restrict src = ckt->CKTtaSol[0];
+        #pragma omp parallel for schedule(static) num_threads(eff)
+        for (int k = 0; k <= sz; k++)
+            dst[k] = src[k];
+        return;
+    }
+#endif
+    memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+}
+
+static void
+ta_measure_step_activity(const CKTcircuit *ckt, double active_v_thr,
+                         double *max_dv_out, int *active_cnt_out)
+{
+    *max_dv_out = 0.0;
+    *active_cnt_out = 0;
+    if (!ckt->CKTmatrix || !ckt->CKTrhs || !ckt->CKTtaSol[0] || ckt->CKTtaSolCount <= 0)
+        return;
+    int sz = SMPmatSize(ckt->CKTmatrix);
+    if (sz <= 0 || ckt->CKTtaSolSize < sz + 1)
+        return;
+    const double * restrict xn = ckt->CKTrhs;
+    const double * restrict xp = ckt->CKTtaSol[0];
+    const unsigned char * restrict isVolt =
+        (ckt->CKTnodeIsVolt && ckt->CKTnodeIsVoltSize >= sz) ? ckt->CKTnodeIsVolt : NULL;
+    double mx = 0.0;
+    int cnt = 0;
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    int eff = (max_t < 16) ? max_t : 16;
+    if (eff > 1 && sz >= 16384 && !omp_in_parallel()) {
+        #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(+:cnt)
+        for (int k = 1; k <= sz; k++) {
+            if (isVolt && !isVolt[k]) continue;
+            double d = fabs(xn[k] - xp[k]);
+            if (d > mx) mx = d;
+            if (d > active_v_thr) cnt++;
+        }
+        *max_dv_out = mx;
+        *active_cnt_out = cnt;
+        return;
+    }
+#endif
+    for (int k = 1; k <= sz; k++) {
+        if (isVolt && !isVolt[k]) continue;
+        double d = fabs(xn[k] - xp[k]);
+        if (d > mx) mx = d;
+        if (d > active_v_thr) cnt++;
+    }
+    *max_dv_out = mx;
+    *active_cnt_out = cnt;
+}
+
+static double g_tran_proc_t0 = 0.0;
+
+static double
+ta_mono_sec(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+    return SPfrontEnd->IFseconds();
+}
+
+#if defined(__GNUC__)
+__attribute__((constructor))
+static void
+ta_init_proc_t0(void)
+{
+#ifdef CLOCK_MONOTONIC
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        g_tran_proc_t0 = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+#endif
+
+#define TRAN_CKPT_MAGIC   0x4E475350434B5033ULL /* "NGSPCKP3" */
+#define TRAN_CKPT_FOOTER  0x33504B435053474EULL /* "3PKCPSGN" */
+#define TRAN_CKPT_VERSION 3u
+
+typedef struct {
+    int ta_pi_valid;
+    int ta_just_rejected;
+    int ta_consec_noncon;
+    int ta_steps_since_bkpt;
+    int ta_steps_at_ord;
+    int uic_hold_steps;
+    int uic_nc_cooldown;
+    double ta_rho_prev;
+    double ta_h_ratio_prev;
+    double olddelta;
+} TranCkptLocalState;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    int32_t  mat_size;
+    int32_t  max_eq_num;
+    int32_t  num_states;
+    int32_t  rot_ord;
+    int32_t  sols_mask;
+    int32_t  has_pred;
+    int32_t  ta_sol_count;
+    int32_t  break_size;
+    int32_t  num_vsrc;
+    int32_t  num_isrc;
+    int32_t  ckt_order;
+    int32_t  ckt_max_order;
+    int32_t  ckt_break;
+    int32_t  ta_last_iter;
+    int32_t  ta_pi_valid;
+    int32_t  ta_just_rejected;
+    int32_t  ta_consec_noncon;
+    int32_t  ta_steps_since_bkpt;
+    int32_t  ta_steps_at_ord;
+    int32_t  uic_hold_steps;
+    int32_t  uic_nc_cooldown;
+    int32_t  cap_mr_present;
+    int32_t  cap_mr_n;
+    int32_t  cap_mr_hist_valid;
+    int32_t  cap_mr_state_lazy;
+    int32_t  cap_mr_incr_age;
+    int32_t  cap_mr_accepted_steps;
+
+    double   ckt_time;
+    double   ckt_delta;
+    double   olddelta;
+    double   ckt_save_delta;
+    double   ckt_min_break;
+    double   ckt_final_time;
+    double   ckt_delta_old[7];
+    double   ckt_ag[7];
+    double   ckt_agp[7];
+    double   ta_sol_dt[3];
+    double   ta_rho_prev;
+    double   ta_h_ratio_prev;
+    double   xspice_bp_curr;
+    double   xspice_bp_last;
+
+    int32_t  stat_num_iter;
+    int32_t  stat_tran_iter;
+    int32_t  stat_old_iter;
+    int32_t  stat_time_pts;
+    int32_t  stat_accepted;
+    int32_t  stat_rejected;
+    double   stat_tot_anal_time;
+    double   stat_load_time;
+    double   stat_decomp_time;
+    double   stat_solve_time;
+    double   stat_reorder_time;
+    double   stat_sync_time;
+    double   stat_tran_time;
+    double   stat_tran_decomp_time;
+    double   stat_tran_solve_time;
+    double   stat_tran_load_time;
+    double   stat_tran_trunc_time;
+    double   stat_tran_sync_time;
+    double   cum_step_wall_s;
+    double   orig_setup_wall_s;
+} TranCkptHeader;
+
+static void
+ckpt_mkdirs_for_file(const char *filepath)
+{
+#if !defined(_MSC_VER)
+    if (!filepath || !*filepath)
+        return;
+    size_t len = strlen(filepath);
+    char *buf = TMALLOC(char, len + 1);
+    if (!buf)
+        return;
+    memcpy(buf, filepath, len + 1);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(buf, 0755);
+            *p = '/';
+        }
+    }
+    FREE(buf);
+#else
+    NG_IGNORE(filepath);
+#endif
+}
+
+static int
+ckpt_write_all(FILE *fp, const void *buf, size_t bytes)
+{
+    if (bytes == 0)
+        return 1;
+    return fwrite(buf, 1, bytes, fp) == bytes;
+}
+
+static int
+ckpt_read_all(FILE *fp, void *buf, size_t bytes)
+{
+    if (bytes == 0)
+        return 1;
+    return fread(buf, 1, bytes, fp) == bytes;
+}
+
+static int
+ckpt_count_vsrc(CKTcircuit *ckt)
+{
+    int cnt = 0;
+    int vcode = CKTtypelook("Vsource");
+    if (vcode >= 0 && ckt->CKThead[vcode]) {
+        for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[vcode]; m; m = VSRCnextModel(m))
+            for (VSRCinstance *h = VSRCinstances(m); h; h = VSRCnextInstance(h))
+                cnt++;
+    }
+    return cnt;
+}
+
+static int
+ckpt_count_isrc(CKTcircuit *ckt)
+{
+    int cnt = 0;
+    int icode = CKTtypelook("Isource");
+    if (icode >= 0 && ckt->CKThead[icode]) {
+        for (ISRCmodel *m = (ISRCmodel *)ckt->CKThead[icode]; m; m = ISRCnextModel(m))
+            for (ISRCinstance *h = ISRCinstances(m); h; h = ISRCnextInstance(h))
+                cnt++;
+    }
+    return cnt;
+}
+
+static int
+tran_ckpt_save(CKTcircuit *ckt, const char *out_path, int rot_ord,
+               const TranCkptLocalState *loc, double cum_step_wall_s,
+               double orig_setup_wall_s)
+{
+    if (!out_path || !*out_path)
+        return E_PARMVAL;
+
+    ckpt_mkdirs_for_file(out_path);
+    size_t plen = strlen(out_path);
+    char *tmp_path = TMALLOC(char, plen + 64);
+    if (!tmp_path)
+        return E_NOMEM;
+#if !defined(_MSC_VER)
+    snprintf(tmp_path, plen + 64, "%s.tmp.%d", out_path, (int)getpid());
+#else
+    snprintf(tmp_path, plen + 64, "%s.tmp", out_path);
+#endif
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        fprintf(stderr, "Error: [TRAN_CKPT] cannot open '%s' for write: %s\n",
+                tmp_path, strerror(errno));
+        FREE(tmp_path);
+        return E_PARMVAL;
+    }
+
+    char *iobuf = (char *)malloc(4u * 1024u * 1024u);
+    if (iobuf)
+        setvbuf(fp, iobuf, _IOFBF, 4u * 1024u * 1024u);
+
+    int size = SMPmatSize(ckt->CKTmatrix);
+    int sols_mask = 0;
+#ifdef PREDICTOR
+    for (int k = 0; k < 8; k++) {
+        if (ckt->CKTsols[k])
+            sols_mask |= (1 << k);
+    }
+#endif
+    int nvsrc = ckpt_count_vsrc(ckt);
+    int nisrc = ckpt_count_isrc(ckt);
+    int cap_code = CKTtypelook("Capacitor");
+    CAPmodel *cap_head = (cap_code >= 0) ? (CAPmodel *)ckt->CKThead[cap_code] : NULL;
+    int cap_mr_present = (cap_head && cap_head->CAPmrBuilt && cap_head->CAPmrN > 1 &&
+                          cap_head->CAPmrVhist[0] && cap_head->CAPmrVhist[1] &&
+                          cap_head->CAPmrVhist[2] && cap_head->CAPmrVhist[3] &&
+                          cap_head->CAPmrQnode[0] && cap_head->CAPmrQnode[1] &&
+                          cap_head->CAPmrQnode[2] &&
+                          cap_head->CAPmrInodePrev && cap_head->CAPmrDvdtPrev) ? 1 : 0;
+    int ta_cnt = (ckt->CKTtaSolCount > 0 && ckt->CKTtaSol[0] && ckt->CKTtaSolSize >= size + 1)
+                 ? ckt->CKTtaSolCount : 0;
+
+    TranCkptHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic          = TRAN_CKPT_MAGIC;
+    hdr.version        = TRAN_CKPT_VERSION;
+    hdr.mat_size       = size;
+    hdr.max_eq_num     = ckt->CKTmaxEqNum;
+    hdr.num_states     = ckt->CKTnumStates;
+    hdr.rot_ord        = rot_ord;
+    hdr.sols_mask      = sols_mask;
+    hdr.has_pred       = (ckt->CKTpred != NULL) ? 1 : 0;
+    hdr.ta_sol_count   = ta_cnt;
+    hdr.break_size     = ckt->CKTbreakSize;
+    hdr.num_vsrc       = nvsrc;
+    hdr.num_isrc       = nisrc;
+    hdr.ckt_order      = ckt->CKTorder;
+    hdr.ckt_max_order  = ckt->CKTmaxOrder;
+    hdr.ckt_break      = ckt->CKTbreak;
+    hdr.ta_last_iter   = ckt->CKTtaLastIter;
+    hdr.ta_pi_valid    = loc->ta_pi_valid;
+    hdr.ta_just_rejected = loc->ta_just_rejected;
+    hdr.ta_consec_noncon = loc->ta_consec_noncon;
+    hdr.ta_steps_since_bkpt = loc->ta_steps_since_bkpt;
+    hdr.ta_steps_at_ord = loc->ta_steps_at_ord;
+    hdr.uic_hold_steps = loc->uic_hold_steps;
+    hdr.uic_nc_cooldown = loc->uic_nc_cooldown;
+    hdr.cap_mr_present  = cap_mr_present;
+    if (cap_mr_present) {
+        hdr.cap_mr_n              = cap_head->CAPmrN;
+        hdr.cap_mr_hist_valid     = cap_head->CAPmrHistValid;
+        hdr.cap_mr_state_lazy     = cap_head->CAPmrStateLazy;
+        hdr.cap_mr_incr_age       = cap_head->CAPmrIncrAge;
+        hdr.cap_mr_accepted_steps = cap_head->CAPmrAcceptedSteps;
+    }
+
+    hdr.ckt_time       = ckt->CKTtime;
+    hdr.ckt_delta      = ckt->CKTdelta;
+    hdr.olddelta       = loc->olddelta;
+    hdr.ckt_save_delta = ckt->CKTsaveDelta;
+    hdr.ckt_min_break  = ckt->CKTminBreak;
+    hdr.ckt_final_time = ckt->CKTfinalTime;
+    memcpy(hdr.ckt_delta_old, ckt->CKTdeltaOld, 7 * sizeof(double));
+    memcpy(hdr.ckt_ag, ckt->CKTag, 7 * sizeof(double));
+#ifdef PREDICTOR
+    memcpy(hdr.ckt_agp, ckt->CKTagp, 7 * sizeof(double));
+#endif
+    memcpy(hdr.ta_sol_dt, ckt->CKTtaSolDt, 3 * sizeof(double));
+    hdr.ta_rho_prev    = loc->ta_rho_prev;
+    hdr.ta_h_ratio_prev = loc->ta_h_ratio_prev;
+#ifdef XSPICE
+    hdr.xspice_bp_curr = g_mif_info.breakpoint.current;
+    hdr.xspice_bp_last = g_mif_info.breakpoint.last;
+#endif
+
+    hdr.stat_num_iter         = ckt->CKTstat->STATnumIter;
+    hdr.stat_tran_iter        = ckt->CKTstat->STATtranIter;
+    hdr.stat_old_iter         = ckt->CKTstat->STAToldIter;
+    hdr.stat_time_pts         = ckt->CKTstat->STATtimePts;
+    hdr.stat_accepted         = ckt->CKTstat->STATaccepted;
+    hdr.stat_rejected         = ckt->CKTstat->STATrejected;
+    hdr.stat_tot_anal_time    = ckt->CKTstat->STATtotAnalTime;
+    hdr.stat_load_time        = ckt->CKTstat->STATloadTime;
+    hdr.stat_decomp_time      = ckt->CKTstat->STATdecompTime;
+    hdr.stat_solve_time       = ckt->CKTstat->STATsolveTime;
+    hdr.stat_reorder_time     = ckt->CKTstat->STATreorderTime;
+    hdr.stat_sync_time        = ckt->CKTstat->STATsyncTime;
+    hdr.stat_tran_time        = ckt->CKTstat->STATtranTime;
+    hdr.stat_tran_decomp_time = ckt->CKTstat->STATtranDecompTime;
+    hdr.stat_tran_solve_time  = ckt->CKTstat->STATtranSolveTime;
+    hdr.stat_tran_load_time   = ckt->CKTstat->STATtranLoadTime;
+    hdr.stat_tran_trunc_time  = ckt->CKTstat->STATtranTruncTime;
+    hdr.stat_tran_sync_time   = ckt->CKTstat->STATtranSyncTime;
+    hdr.cum_step_wall_s       = cum_step_wall_s;
+    hdr.orig_setup_wall_s     = orig_setup_wall_s;
+
+    int ok = ckpt_write_all(fp, &hdr, sizeof(hdr));
+    size_t vec_bytes = (size_t)(size + 1) * sizeof(double);
+    if (ok) ok = ckpt_write_all(fp, ckt->CKTrhsOld, vec_bytes);
+    if (ok) ok = ckpt_write_all(fp, ckt->CKTrhs, vec_bytes);
+    if (ok && hdr.has_pred)
+        ok = ckpt_write_all(fp, ckt->CKTpred, vec_bytes);
+#ifdef PREDICTOR
+    for (int k = 0; ok && k < 8; k++) {
+        if ((sols_mask >> k) & 1)
+            ok = ckpt_write_all(fp, ckt->CKTsols[k], vec_bytes);
+    }
+#endif
+    size_t st_bytes = (size_t)ckt->CKTnumStates * sizeof(double);
+    for (int s = 0; ok && s <= rot_ord + 1; s++) {
+        if (st_bytes > 0) {
+            if (ckt->CKTstates[s]) {
+                ok = ckpt_write_all(fp, ckt->CKTstates[s], st_bytes);
+            } else {
+                double *z = (double *)calloc((size_t)ckt->CKTnumStates, sizeof(double));
+                if (!z) { ok = 0; break; }
+                ok = ckpt_write_all(fp, z, st_bytes);
+                free(z);
+            }
+        }
+    }
+    if (ok && ta_cnt > 0) {
+        for (int k = 0; ok && k < 4; k++)
+            ok = ckpt_write_all(fp, ckt->CKTtaSol[k], vec_bytes);
+    }
+    if (ok && hdr.break_size > 0)
+        ok = ckpt_write_all(fp, ckt->CKTbreaks, (size_t)hdr.break_size * sizeof(double));
+
+    if (ok && nvsrc > 0) {
+        double *vb = TMALLOC(double, nvsrc);
+        if (!vb) {
+            ok = 0;
+        } else {
+            int idx = 0;
+            int vcode = CKTtypelook("Vsource");
+            for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[vcode]; m; m = VSRCnextModel(m))
+                for (VSRCinstance *h = VSRCinstances(m); h; h = VSRCnextInstance(h))
+                    vb[idx++] = h->VSRCbreak_time;
+            ok = ckpt_write_all(fp, vb, (size_t)nvsrc * sizeof(double));
+            FREE(vb);
+        }
+    }
+    if (ok && nisrc > 0) {
+        double *ib = TMALLOC(double, nisrc);
+        if (!ib) {
+            ok = 0;
+        } else {
+            int idx = 0;
+            int icode = CKTtypelook("Isource");
+            for (ISRCmodel *m = (ISRCmodel *)ckt->CKThead[icode]; m; m = ISRCnextModel(m))
+                for (ISRCinstance *h = ISRCinstances(m); h; h = ISRCnextInstance(h))
+                    ib[idx++] = h->ISRCbreak_time;
+            ok = ckpt_write_all(fp, ib, (size_t)nisrc * sizeof(double));
+            FREE(ib);
+        }
+    }
+    if (ok && cap_mr_present) {
+        size_t cap_bytes = (size_t)(hdr.cap_mr_n + 1) * sizeof(double);
+        for (int k = 0; ok && k < 4; k++)
+            ok = ckpt_write_all(fp, cap_head->CAPmrVhist[k], cap_bytes);
+        for (int k = 0; ok && k < 3; k++)
+            ok = ckpt_write_all(fp, cap_head->CAPmrQnode[k], cap_bytes);
+        if (ok) ok = ckpt_write_all(fp, cap_head->CAPmrInodePrev, cap_bytes);
+        if (ok) ok = ckpt_write_all(fp, cap_head->CAPmrDvdtPrev, cap_bytes);
+    }
+
+    uint64_t footer = TRAN_CKPT_FOOTER;
+    if (ok) ok = ckpt_write_all(fp, &footer, sizeof(footer));
+    if (ok && fflush(fp) != 0)
+        ok = 0;
+    if (fclose(fp) != 0)
+        ok = 0;
+    free(iobuf);
+
+    if (!ok) {
+        fprintf(stderr, "Error: [TRAN_CKPT] failed writing '%s'\n", tmp_path);
+        (void)remove(tmp_path);
+        FREE(tmp_path);
+        return E_PARMVAL;
+    }
+    if (rename(tmp_path, out_path) != 0) {
+        fprintf(stderr, "Error: [TRAN_CKPT] rename '%s' -> '%s' failed: %s\n",
+                tmp_path, out_path, strerror(errno));
+        (void)remove(tmp_path);
+        FREE(tmp_path);
+        return E_PARMVAL;
+    }
+    FREE(tmp_path);
+    return OK;
+}
+
+static int
+tran_ckpt_load(CKTcircuit *ckt, const char *in_path, int rot_ord,
+               TranCkptLocalState *loc, double *prev_wall_out,
+               double *orig_setup_out)
+{
+    FILE *fp = fopen(in_path, "rb");
+    if (!fp) {
+        fprintf(stderr, "Error: [TRAN_CKPT] cannot open '%s' for read: %s\n",
+                in_path, strerror(errno));
+        return E_PARMVAL;
+    }
+
+    char *iobuf = (char *)malloc(4u * 1024u * 1024u);
+    if (iobuf)
+        setvbuf(fp, iobuf, _IOFBF, 4u * 1024u * 1024u);
+
+    TranCkptHeader hdr;
+    if (!ckpt_read_all(fp, &hdr, sizeof(hdr)) ||
+        hdr.magic != TRAN_CKPT_MAGIC || hdr.version != TRAN_CKPT_VERSION)
+    {
+        fprintf(stderr, "Error: [TRAN_CKPT] invalid header in '%s'\n", in_path);
+        fclose(fp);
+        free(iobuf);
+        return E_PARMVAL;
+    }
+
+    int size = SMPmatSize(ckt->CKTmatrix);
+    int nvsrc = ckpt_count_vsrc(ckt);
+    int nisrc = ckpt_count_isrc(ckt);
+    if (hdr.mat_size != size || hdr.max_eq_num != ckt->CKTmaxEqNum ||
+        hdr.num_states != ckt->CKTnumStates || hdr.rot_ord < 1 || hdr.rot_ord > 6 ||
+        hdr.num_vsrc != nvsrc || hdr.num_isrc != nisrc)
+    {
+        fprintf(stderr,
+                "Error: [TRAN_CKPT] circuit dimension mismatch in '%s' "
+                "(size %d vs %d, states %d vs %d, vsrc %d vs %d, isrc %d vs %d)\n",
+                in_path, (int)hdr.mat_size, size,
+                (int)hdr.num_states, ckt->CKTnumStates,
+                (int)hdr.num_vsrc, nvsrc, (int)hdr.num_isrc, nisrc);
+        fclose(fp);
+        free(iobuf);
+        return E_PARMVAL;
+    }
+
+    int ok = 1;
+    size_t vec_bytes = (size_t)(size + 1) * sizeof(double);
+    if (ok) ok = ckpt_read_all(fp, ckt->CKTrhsOld, vec_bytes);
+    if (ok) ok = ckpt_read_all(fp, ckt->CKTrhs, vec_bytes);
+    if (ok && hdr.has_pred) {
+        if (ckt->CKTpred) {
+            ok = ckpt_read_all(fp, ckt->CKTpred, vec_bytes);
+        } else {
+            double *skip = TMALLOC(double, size + 1);
+            if (!skip) ok = 0;
+            else { ok = ckpt_read_all(fp, skip, vec_bytes); FREE(skip); }
+        }
+    }
+    for (int k = 0; ok && k < 8; k++) {
+        if ((hdr.sols_mask >> k) & 1) {
+#ifdef PREDICTOR
+            if (!ckt->CKTsols[k])
+                ckt->CKTsols[k] = TMALLOC(double, size + 1);
+            if (!ckt->CKTsols[k]) ok = 0;
+            else ok = ckpt_read_all(fp, ckt->CKTsols[k], vec_bytes);
+#else
+            double *skip = TMALLOC(double, size + 1);
+            if (!skip) ok = 0;
+            else { ok = ckpt_read_all(fp, skip, vec_bytes); FREE(skip); }
+#endif
+        }
+    }
+
+    int max_s = (hdr.rot_ord > rot_ord) ? hdr.rot_ord : rot_ord;
+    size_t st_bytes = (size_t)ckt->CKTnumStates * sizeof(double);
+    for (int s = 0; ok && s <= max_s + 1; s++) {
+        if (st_bytes > 0 && !ckt->CKTstates[s])
+            ckt->CKTstates[s] = TMALLOC(double, ckt->CKTnumStates);
+    }
+    for (int s = 0; ok && s <= hdr.rot_ord + 1; s++) {
+        if (st_bytes > 0)
+            ok = ckpt_read_all(fp, ckt->CKTstates[s], st_bytes);
+    }
+
+    if (ok && hdr.ta_sol_count > 0) {
+        ta_ensure_sol_buffers(ckt, size);
+        for (int k = 0; ok && k < 4; k++)
+            ok = ckpt_read_all(fp, ckt->CKTtaSol[k], vec_bytes);
+        ckt->CKTtaSolCount = hdr.ta_sol_count;
+    } else {
+        ckt->CKTtaSolCount = 0;
+    }
+
+    double *saved_breaks = NULL;
+    if (ok && hdr.break_size > 0) {
+        saved_breaks = TMALLOC(double, hdr.break_size);
+        if (!saved_breaks) ok = 0;
+        else ok = ckpt_read_all(fp, saved_breaks, (size_t)hdr.break_size * sizeof(double));
+    }
+
+    double *vb = NULL;
+    if (ok && nvsrc > 0) {
+        vb = TMALLOC(double, nvsrc);
+        if (!vb) ok = 0;
+        else ok = ckpt_read_all(fp, vb, (size_t)nvsrc * sizeof(double));
+    }
+    double *ib = NULL;
+    if (ok && nisrc > 0) {
+        ib = TMALLOC(double, nisrc);
+        if (!ib) ok = 0;
+        else ok = ckpt_read_all(fp, ib, (size_t)nisrc * sizeof(double));
+    }
+    double *cap_buf = NULL;
+    if (ok && hdr.cap_mr_present) {
+        if (hdr.cap_mr_n != ckt->CKTmaxEqNum || hdr.cap_mr_n <= 1) {
+            ok = 0;
+        } else {
+            size_t cap_tot = 9u * (size_t)(hdr.cap_mr_n + 1);
+            cap_buf = TMALLOC(double, cap_tot);
+            if (!cap_buf) ok = 0;
+            else ok = ckpt_read_all(fp, cap_buf, cap_tot * sizeof(double));
+        }
+    }
+
+    uint64_t footer = 0;
+    if (ok) ok = ckpt_read_all(fp, &footer, sizeof(footer));
+    fclose(fp);
+    free(iobuf);
+
+    if (!ok || footer != TRAN_CKPT_FOOTER) {
+        fprintf(stderr, "Error: [TRAN_CKPT] truncated or corrupted checkpoint '%s'\n", in_path);
+        FREE(saved_breaks);
+        FREE(vb);
+        FREE(ib);
+        FREE(cap_buf);
+        return E_PARMVAL;
+    }
+
+    ckt->CKTtime      = hdr.ckt_time;
+    ckt->CKTdelta     = hdr.ckt_delta;
+    ckt->CKTsaveDelta = hdr.ckt_save_delta;
+    ckt->CKTminBreak  = hdr.ckt_min_break;
+    ckt->CKTorder     = hdr.ckt_order;
+    ckt->CKTmaxOrder  = hdr.ckt_max_order;
+    ckt->CKTbreak     = hdr.ckt_break;
+    ckt->CKTtaLastIter = hdr.ta_last_iter;
+    memcpy(ckt->CKTdeltaOld, hdr.ckt_delta_old, 7 * sizeof(double));
+    memcpy(ckt->CKTag, hdr.ckt_ag, 7 * sizeof(double));
+#ifdef PREDICTOR
+    memcpy(ckt->CKTagp, hdr.ckt_agp, 7 * sizeof(double));
+#endif
+    memcpy(ckt->CKTtaSolDt, hdr.ta_sol_dt, 3 * sizeof(double));
+
+    loc->olddelta           = hdr.olddelta;
+    loc->ta_pi_valid        = hdr.ta_pi_valid;
+    loc->ta_just_rejected   = hdr.ta_just_rejected;
+    loc->ta_consec_noncon   = hdr.ta_consec_noncon;
+    loc->ta_steps_since_bkpt = hdr.ta_steps_since_bkpt;
+    loc->ta_steps_at_ord    = hdr.ta_steps_at_ord;
+    loc->uic_hold_steps     = hdr.uic_hold_steps;
+    loc->uic_nc_cooldown    = hdr.uic_nc_cooldown;
+    loc->ta_rho_prev        = hdr.ta_rho_prev;
+    loc->ta_h_ratio_prev   = hdr.ta_h_ratio_prev;
+
+#ifdef XSPICE
+    g_mif_info.breakpoint.current = hdr.xspice_bp_curr;
+    g_mif_info.breakpoint.last    = hdr.xspice_bp_last;
+#endif
+
+    int same_tstop = AlmostEqualUlps(ckt->CKTfinalTime, hdr.ckt_final_time, 100);
+    if (vb && nvsrc > 0) {
+        int idx = 0;
+        int vcode = CKTtypelook("Vsource");
+        for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[vcode]; m; m = VSRCnextModel(m)) {
+            for (VSRCinstance *h = VSRCinstances(m); h; h = VSRCnextInstance(h)) {
+                double bt = vb[idx++];
+                if (!same_tstop && bt >= hdr.ckt_final_time - hdr.ckt_min_break)
+                    bt = 0.0;
+                h->VSRCbreak_time = bt;
+            }
+        }
+    }
+    if (ib && nisrc > 0) {
+        int idx = 0;
+        int icode = CKTtypelook("Isource");
+        for (ISRCmodel *m = (ISRCmodel *)ckt->CKThead[icode]; m; m = ISRCnextModel(m)) {
+            for (ISRCinstance *h = ISRCinstances(m); h; h = ISRCnextInstance(h)) {
+                double bt = ib[idx++];
+                if (!same_tstop && bt >= hdr.ckt_final_time - hdr.ckt_min_break)
+                    bt = 0.0;
+                h->ISRCbreak_time = bt;
+            }
+        }
+    }
+    FREE(vb);
+    FREE(ib);
+
+    if (same_tstop && saved_breaks && hdr.break_size > 0) {
+        FREE(ckt->CKTbreaks);
+        ckt->CKTbreaks = saved_breaks;
+        ckt->CKTbreakSize = hdr.break_size;
+        saved_breaks = NULL;
+    } else {
+        FREE(ckt->CKTbreaks);
+        ckt->CKTbreaks = TMALLOC(double, 2);
+        ckt->CKTbreaks[0] = ckt->CKTtime;
+        ckt->CKTbreaks[1] = ckt->CKTfinalTime;
+        ckt->CKTbreakSize = 2;
+        CKTclrBreak(ckt);
+        if (saved_breaks) {
+            for (int bi = 0; bi < hdr.break_size; bi++) {
+                double b = saved_breaks[bi];
+                if (b > ckt->CKTtime + ckt->CKTminBreak && b < ckt->CKTfinalTime &&
+                    !AlmostEqualUlps(b, hdr.ckt_final_time, 100))
+                {
+                    (void)CKTsetBreak(ckt, b);
+                }
+            }
+        }
+        int vcode = CKTtypelook("Vsource");
+        if (vcode >= 0 && ckt->CKThead[vcode] && DEVices[vcode] && DEVices[vcode]->DEVaccept)
+            (void)DEVices[vcode]->DEVaccept(ckt, ckt->CKThead[vcode]);
+        int icode = CKTtypelook("Isource");
+        if (icode >= 0 && ckt->CKThead[icode] && DEVices[icode] && DEVices[icode]->DEVaccept)
+            (void)DEVices[icode]->DEVaccept(ckt, ckt->CKThead[icode]);
+        while (ckt->CKTbreakSize > 1 && ckt->CKTbreaks[0] <= ckt->CKTtime + ckt->CKTminBreak &&
+               ckt->CKTbreaks[0] < ckt->CKTfinalTime)
+        {
+            CKTclrBreak(ckt);
+        }
+    }
+    FREE(saved_breaks);
+
+    /* Reconstruct in-instance device operating-point / bypass / von fields at CKTtime
+     * without modifying restored CKTstates[0..rot_ord+1], CKTrhsOld, or CKTrhs. */
+    if (ckt->CKTnumStates > 0 && ckt->CKTstates[0] && size > 0) {
+        double *saved_s0 = ckt->CKTstates[0];
+        double *tmp_s0 = TMALLOC(double, ckt->CKTnumStates);
+        double *tmp_rhs = TMALLOC(double, size + 1);
+        if (tmp_s0 && tmp_rhs) {
+            memcpy(tmp_s0, saved_s0, (size_t)ckt->CKTnumStates * sizeof(double));
+            memcpy(tmp_rhs, ckt->CKTrhs, (size_t)(size + 1) * sizeof(double));
+            ckt->CKTstates[0] = tmp_s0;
+            int saved_byp = ckt->CKTbypass;
+            int saved_noncon = ckt->CKTnoncon;
+            ckt->CKTbypass = 0;
+            ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRAN | MODEINITFLOAT;
+            (void)CKTload(ckt);
+            ckt->CKTstates[0] = saved_s0;
+            ckt->CKTbypass = saved_byp;
+            ckt->CKTnoncon = saved_noncon;
+            memcpy(ckt->CKTrhs, tmp_rhs, (size_t)(size + 1) * sizeof(double));
+        }
+        FREE(tmp_s0);
+        FREE(tmp_rhs);
+    }
+
+    {
+        int cap_code = CKTtypelook("Capacitor");
+        CAPmodel *cap_head = (cap_code >= 0) ? (CAPmodel *)ckt->CKThead[cap_code] : NULL;
+        if (cap_head) {
+            cap_head->CAPcacheValid = 0;
+            if (hdr.cap_mr_present && cap_buf) {
+                CAPensureFastCache((GENmodel *)cap_head, ckt);
+                CAPmrEnsureBuilt((GENmodel *)cap_head, ckt);
+                if (cap_head->CAPmrBuilt && cap_head->CAPmrN == hdr.cap_mr_n) {
+                    size_t clen = (size_t)(hdr.cap_mr_n + 1);
+                    size_t cbytes = clen * sizeof(double);
+                    const double *p = cap_buf;
+                    for (int k = 0; k < 4; k++, p += clen)
+                        memcpy(cap_head->CAPmrVhist[k], p, cbytes);
+                    for (int k = 0; k < 3; k++, p += clen)
+                        memcpy(cap_head->CAPmrQnode[k], p, cbytes);
+                    memcpy(cap_head->CAPmrInodePrev, p, cbytes); p += clen;
+                    memcpy(cap_head->CAPmrDvdtPrev,  p, cbytes);
+                    cap_head->CAPmrHistValid     = hdr.cap_mr_hist_valid;
+                    cap_head->CAPmrStateLazy     = hdr.cap_mr_state_lazy;
+                    cap_head->CAPmrIncrAge       = hdr.cap_mr_incr_age;
+                    cap_head->CAPmrAcceptedSteps = hdr.cap_mr_accepted_steps;
+                }
+            }
+        }
+        FREE(cap_buf);
+    }
+
+    ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRAN | MODEINITPRED;
+    ckt->CKTkluLuValid = 0;
+    ckt->CKTkluChordCount = 0;
+    ckt->CKTkluLastStepSmooth = 0;
+    ckt->CKTtaPredActive = 0;
+#ifdef KLU
+    if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix)
+        ckt->CKTmatrix->SMPkluMatrix->KLUmatrixRhsCapValid = 0;
+#endif
+
+    ckt->CKTstat->STATnumIter         = hdr.stat_num_iter;
+    ckt->CKTstat->STATtranIter        = hdr.stat_tran_iter;
+    ckt->CKTstat->STAToldIter         = hdr.stat_old_iter;
+    ckt->CKTstat->STATtimePts         = hdr.stat_time_pts;
+    ckt->CKTstat->STATaccepted        = hdr.stat_accepted;
+    ckt->CKTstat->STATrejected        = hdr.stat_rejected;
+    ckt->CKTstat->STATtotAnalTime     = hdr.stat_tot_anal_time;
+    ckt->CKTstat->STATloadTime        = hdr.stat_load_time;
+    ckt->CKTstat->STATdecompTime      = hdr.stat_decomp_time;
+    ckt->CKTstat->STATsolveTime       = hdr.stat_solve_time;
+    ckt->CKTstat->STATreorderTime     = hdr.stat_reorder_time;
+    ckt->CKTstat->STATsyncTime        = hdr.stat_sync_time;
+    ckt->CKTstat->STATtranTime        = hdr.stat_tran_time;
+    ckt->CKTstat->STATtranDecompTime  = hdr.stat_tran_decomp_time;
+    ckt->CKTstat->STATtranSolveTime   = hdr.stat_tran_solve_time;
+    ckt->CKTstat->STATtranLoadTime    = hdr.stat_tran_load_time;
+    ckt->CKTstat->STATtranTruncTime   = hdr.stat_tran_trunc_time;
+    ckt->CKTstat->STATtranSyncTime    = hdr.stat_tran_sync_time;
+
+    if (prev_wall_out)
+        *prev_wall_out = hdr.cum_step_wall_s;
+    if (orig_setup_out)
+        *orig_setup_out = hdr.orig_setup_wall_s;
+    return OK;
 }
 #endif
 
@@ -655,9 +1520,45 @@ DCtran(CKTcircuit *ckt,
     int ta_consec_noncon = 0;
     int ta_steps_since_bkpt = 100;
     int ta_steps_at_ord = 0;
-    /* Large-circuit MODEUIC step-0/step-1 startup stabilization (strictly gated on N >= 100k) */
+    /* Large-circuit MODEUIC startup & post-rejection stabilization (strictly gated on N >= 100k) */
     int uic_large_stabilize = 0;
+    int uic_hold_steps = 0;
+    int uic_nc_cooldown = 0;
     double *uic_init_state1 = NULL;
+    /* Super-VLSI (N >= 100k) CTS / clock-edge plateau & zero-rejection step control */
+    int super_cts_ctrl  = ta_get_env_int("NGSPICE_SUPER_CTS_CTRL", 1);
+    int super_cts_active = 0;
+    int super_cts_cooldown = 0;
+    double super_bkpt_dt = ta_get_env_double("NGSPICE_SUPER_BKPT_DT", 2.4e-11);
+    double super_cts_dt  = ta_get_env_double("NGSPICE_SUPER_CTS_DT", 2.10e-10);
+    double super_cts_dv  = ta_get_env_double("NGSPICE_SUPER_CTS_DV", 0.45);
+    int super_cts_nodes  = ta_get_env_int("NGSPICE_SUPER_CTS_NODES", 48);
+    double super_lte_acc = ta_get_env_double("NGSPICE_SUPER_LTE_ACC", 0.82);
+    int tran_trace = ta_get_env_int("NGSPICE_TRAN_TRACE", 0);
+    int trace_rej_cnt = 0;
+    /* Optional binary transient checkpoint / resume state */
+    const char *ckpt_in_env  = getenv("NGSPICE_TRAN_CKPT_IN");
+    const char *ckpt_out_env = getenv("NGSPICE_TRAN_CKPT_OUT");
+    double ckpt_max_wall_s   = ta_get_env_double("NGSPICE_TRAN_MAX_WALL_S", 0.0);
+    double ckpt_at_t         = ta_get_env_double("NGSPICE_TRAN_CKPT_AT_T", 0.0);
+    int ckpt_pending_load    = 0;
+    int ckpt_loaded          = 0;
+    double ckpt_loaded_time  = -1.0;
+    double ckpt_prev_wall_s  = 0.0;
+    double ckpt_orig_setup_s = 0.0;
+    double ckpt_tran_entry_t0 = ta_mono_sec();
+    double ckpt_wall_base_t0  = (g_tran_proc_t0 > 0.0) ? g_tran_proc_t0 : ckpt_tran_entry_t0;
+    if (ckpt_max_wall_s > 0.0 && (ckpt_tran_entry_t0 - ckpt_wall_base_t0) >= 0.85 * ckpt_max_wall_s) {
+        ckpt_wall_base_t0 = ckpt_tran_entry_t0;
+    }
+    double ckpt_step_t0 = ckpt_tran_entry_t0;
+    if (ckpt_in_env && *ckpt_in_env) {
+        FILE *probe_fp = fopen(ckpt_in_env, "rb");
+        if (probe_fp) {
+            fclose(probe_fp);
+            ckpt_pending_load = 1;
+        }
+    }
 #define UIC_INIT_CLEANUP() \
     do { \
         FREE(uic_init_state1); \
@@ -955,8 +1856,8 @@ DCtran(CKTcircuit *ckt,
 #if NGSPICE_OPT_GENERAL
         {
             int uic_min_n = ta_get_env_int("NGSPICE_UIC_INIT_MIN_N", 100000);
-            if ((ckt->CKTmode & MODEUIC) && uic_min_n > 0 &&
-                SMPmatSize(ckt->CKTmatrix) >= uic_min_n)
+            int mat_sz_init = SMPmatSize(ckt->CKTmatrix);
+            if ((ckt->CKTmode & MODEUIC) && uic_min_n > 0 && mat_sz_init >= uic_min_n)
             {
                 uic_large_stabilize = 1;
                 if (ckt->CKTstate1 && ckt->CKTnumStates > 0) {
@@ -965,6 +1866,8 @@ DCtran(CKTcircuit *ckt,
                            (size_t)ckt->CKTnumStates * sizeof(double));
                 }
             }
+            if (super_cts_ctrl > 0 && mat_sz_init >= 100000)
+                super_cts_active = 1;
         }
 #endif
 
@@ -976,6 +1879,10 @@ DCtran(CKTcircuit *ckt,
         INIT_STATS();
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_init(&cf, ckt);
+#endif
+#if NGSPICE_OPT_GENERAL
+        if (super_cts_ctrl > 0 && SMPmatSize(ckt->CKTmatrix) >= 100000)
+            super_cts_active = 1;
 #endif
         if(ckt->CKTminBreak == 0)
             ckt->CKTminBreak = ckt->CKTmaxStep * 5e-5;
@@ -1063,9 +1970,26 @@ DCtran(CKTcircuit *ckt,
     }
 #endif
 #if NGSPICE_OPT_GENERAL
-    if (ta_pred_mode > 0 || (uic_large_stabilize && ckt->CKTstat->STATaccepted <= 64)) {
+    if (ta_pred_mode > 0 || uic_large_stabilize || super_cts_active) {
         const double *acc_sol = (ckt->CKTtime == 0.0 || ckt->CKTmrSubActive) ? ckt->CKTrhsOld : ckt->CKTrhs;
         ta_sol_save(ckt, acc_sol, (ckt->CKTtime == 0.0) ? 0.0 : olddelta);
+    }
+    if (uic_hold_steps > 0 && ckt->CKTtime > 0.0)
+        uic_hold_steps--;
+    if (uic_nc_cooldown > 0 && ckt->CKTtime > 0.0)
+        uic_nc_cooldown--;
+    if (super_cts_cooldown > 0 && ckt->CKTtime > 0.0)
+        super_cts_cooldown--;
+    if (tran_trace > 0 &&
+        (ckt->CKTstat->STATaccepted <= 5 || (ckt->CKTstat->STATaccepted % 10 == 0) || ta_consec_noncon > 0))
+    {
+        fprintf(stderr,
+                "[TRACE_ACC] acc=%d rej=%d tot_it=%d last_it=%d t=%.6e dt=%.3e next_dt=%.3e ord=%d wall=%.2f\n",
+                ckt->CKTstat->STATaccepted, ckt->CKTstat->STATrejected,
+                ckt->CKTstat->STATnumIter, ckt->CKTtaLastIter,
+                ckt->CKTtime, olddelta, ckt->CKTdelta, ckt->CKTorder,
+                ta_mono_sec() - ckpt_wall_base_t0);
+        fflush(stderr);
     }
     ta_consec_noncon = 0;
     if (ckt->CKTtime > 0.0) {
@@ -1074,11 +1998,17 @@ DCtran(CKTcircuit *ckt,
         if (ta_steps_at_ord < 1000)
             ta_steps_at_ord++;
     }
-#endif
+    if (!ckpt_pending_load &&
+        ((ckt->CKTmode & MODEUIC && ckt->CKTtime > 0 && ckt->CKTtime >= ckt->CKTinitTime)
+         || (!(ckt->CKTmode & MODEUIC) && ckt->CKTtime >= ckt->CKTinitTime))) {
+        CKTdump(ckt, ckt->CKTtime, job->TRANplot);
+    }
+#else
     if ((ckt->CKTmode & MODEUIC && ckt->CKTtime > 0 && ckt->CKTtime >= ckt->CKTinitTime)
         || (!(ckt->CKTmode & MODEUIC) && ckt->CKTtime >= ckt->CKTinitTime)) {
         CKTdump(ckt, ckt->CKTtime, job->TRANplot);
     }
+#endif
 #ifdef XSPICE
     /* Update event queues/data for accepted timepoint */
     /* Note: this must be done AFTER sending results to SI so it can't
@@ -1114,6 +2044,19 @@ DCtran(CKTcircuit *ckt,
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_cleanup(&cf, ckt);
 #endif
+#if NGSPICE_OPT_GENERAL
+        if (ckpt_loaded) {
+            double now_mono = ta_mono_sec();
+            double elapsed_wall = now_mono - ckpt_wall_base_t0;
+            double seg_step_wall = now_mono - ckpt_step_t0;
+            double cum_step_wall = ckpt_prev_wall_s + seg_step_wall;
+            fprintf(stdout,
+                    "[TRAN_CKPT_COMPLETED] t=%.17g pts=%d iter=%d wall=%.3f seg_step_wall=%.3f cum_step_wall=%.3f orig_setup_wall=%.3f\n",
+                    ckt->CKTtime, ckt->CKTstat->STATaccepted, ckt->CKTstat->STATnumIter,
+                    elapsed_wall, seg_step_wall, cum_step_wall, ckpt_orig_setup_s);
+            fflush(stdout);
+        }
+#endif
         UIC_INIT_CLEANUP();
         ckt->CKTag[0] = ckt->CKTag[1] = 0.;
         return(OK);
@@ -1127,6 +2070,62 @@ DCtran(CKTcircuit *ckt,
         UPDATE_STATS(DOING_TRAN);
         return(E_PAUSE);
     }
+#if NGSPICE_OPT_GENERAL
+    if (!firsttime && ckt->CKTtime > 0.0 && ckt->CKTtime > ckpt_loaded_time &&
+#if defined(KLU)
+        !ckt->CKTmrSubActive &&
+#endif
+        ckpt_out_env && *ckpt_out_env &&
+        (ckpt_max_wall_s > 0.0 || ckpt_at_t > 0.0))
+    {
+        int do_ckpt = 0;
+        double now_mono = 0.0;
+        if (ckpt_at_t > 0.0 && ckt->CKTtime >= ckpt_at_t) {
+            now_mono = ta_mono_sec();
+            do_ckpt = 1;
+        } else if (ckpt_max_wall_s > 0.0 && ((ckt->CKTstat->STATaccepted & 3) == 0)) {
+            now_mono = ta_mono_sec();
+            if ((now_mono - ckpt_wall_base_t0) >= ckpt_max_wall_s)
+                do_ckpt = 1;
+        }
+        if (do_ckpt) {
+            double elapsed_wall = now_mono - ckpt_wall_base_t0;
+            double seg_step_wall = now_mono - ckpt_step_t0;
+            double cum_step_wall = ckpt_prev_wall_s + seg_step_wall;
+            int rot_ord_ckpt = (ta_eff_maxord > ckt->CKTmaxOrder) ? ta_eff_maxord : ckt->CKTmaxOrder;
+            TranCkptLocalState loc_st;
+            loc_st.ta_pi_valid         = ta_pi_valid;
+            loc_st.ta_just_rejected    = ta_just_rejected;
+            loc_st.ta_consec_noncon    = ta_consec_noncon;
+            loc_st.ta_steps_since_bkpt = ta_steps_since_bkpt;
+            loc_st.ta_steps_at_ord     = ta_steps_at_ord;
+            loc_st.uic_hold_steps      = uic_hold_steps;
+            loc_st.uic_nc_cooldown     = uic_nc_cooldown;
+            loc_st.ta_rho_prev         = ta_rho_prev;
+            loc_st.ta_h_ratio_prev     = ta_h_ratio_prev;
+            loc_st.olddelta            = olddelta;
+
+            UPDATE_STATS(0);
+            error = tran_ckpt_save(ckt, ckpt_out_env, rot_ord_ckpt, &loc_st,
+                                   cum_step_wall, ckpt_orig_setup_s);
+            SPfrontEnd->OUTendPlot(job->TRANplot);
+            job->TRANplot = NULL;
+#if defined(KLU)
+            mr_cf_cleanup(&cf, ckt);
+#endif
+            UIC_INIT_CLEANUP();
+            ckt->CKTag[0] = ckt->CKTag[1] = 0.;
+            if (error)
+                return error;
+            fprintf(stdout,
+                    "[TRAN_CKPT_SAVED] t=%.17g pts=%d iter=%d wall=%.3f seg_step_wall=%.3f cum_step_wall=%.3f orig_setup_wall=%.3f\n",
+                    ckt->CKTtime, ckt->CKTstat->STATaccepted, ckt->CKTstat->STATnumIter,
+                    elapsed_wall, seg_step_wall, cum_step_wall, ckpt_orig_setup_s);
+            fflush(stdout);
+            return OK;
+        }
+    }
+#endif
 resume:
 #ifdef STEPDEBUG
     if( (ckt->CKTdelta <= ckt->CKTfinalTime/50) &&
@@ -1154,7 +2153,7 @@ resume:
     if ( AlmostEqualUlps( ckt->CKTtime, g_mif_info.breakpoint.last, 100 ) ) {
         ckt->CKTorder = 1;
 #if NGSPICE_OPT_GENERAL
-        if (ta_pred_mode > 0 && ckt->CKTtaSolCount > 1)
+        if ((ta_pred_mode > 0 || uic_large_stabilize) && ckt->CKTtaSolCount > 1)
             ckt->CKTtaSolCount = 1;
         ta_pi_valid = 0;
         ta_steps_since_bkpt = 0;
@@ -1171,7 +2170,7 @@ resume:
            and previous timestep. */
         ckt->CKTorder = 1;
 #if NGSPICE_OPT_GENERAL
-        if (ta_pred_mode > 0 && ckt->CKTtaSolCount > 1)
+        if ((ta_pred_mode > 0 || uic_large_stabilize) && ckt->CKTtaSolCount > 1)
             ckt->CKTtaSolCount = 1;
         ta_pi_valid = 0;
         ta_just_rejected = 0;
@@ -1209,6 +2208,17 @@ resume:
 #endif
         ckt->CKTdelta = MIN(ckt->CKTdelta, .1 * MIN(ckt->CKTsaveDelta,
             ckt->CKTbreaks[1] - ckt->CKTbreaks[0]));
+#if NGSPICE_OPT_GENERAL
+        if (super_cts_active && !firsttime && super_bkpt_dt > 0.0 &&
+            ckt->CKTmaxStep >= 2.0e-10)
+        {
+            /* Distinguish ramp-start (coming off >= 1 ns quiet plateau: 75 ps gives 4 smooth
+             * steps across a 1 ns ramp with 0 rejections) vs ramp-end slew corner (< 1 ns:
+             * 24 ps avoids the guaranteed ord=1 corner rejection). */
+            double bk_cap = (ckt->CKTsaveDelta >= 1.0e-9) ? MAX(super_bkpt_dt, 7.5e-11) : super_bkpt_dt;
+            ckt->CKTdelta = MIN(ckt->CKTdelta, bk_cap);
+        }
+#endif
 
         if(firsttime) {
             /* set a breakpoint to reduce ringing of current in devices */
@@ -1523,18 +2533,20 @@ resume:
         if (ta_pred_mode > 0 && (ckt->CKTmode & MODEINITPRED)) {
             ta_pred_apply(ckt, ta_pred_mode);
             ckt->CKTtaPredActive = 1;
-        } else if (uic_large_stabilize && (ckt->CKTmode & MODEINITPRED) &&
-                   ckt->CKTstat->STATaccepted <= 64 && ckt->CKTtaSol[0]) {
+        } else if (uic_large_stabilize && (ckt->CKTmode & MODEINITPRED) && ckt->CKTtaSol[0]) {
             /* Prevent DEVpred from linearly extrapolating 2*3.3V - 0V = 6.6V
-             * across the instantaneous t=0 MODEUIC supply jump on step 2, and
-             * slope-limit bitcell settling predictions during early UIC startup! */
-            if (ckt->CKTstat->STATaccepted <= 2) {
-                int sz = SMPmatSize(ckt->CKTmatrix);
-                ta_ensure_sol_buffers(ckt, sz);
-                memcpy(ckt->CKTtaPredVec, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
-                memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+             * across the instantaneous t=0 MODEUIC supply jump, use 0th-order
+             * hold after any rejection, and rail-box slope-limit all UIC steps! */
+            static int s_uic_pm_init = 0;
+            static int s_uic_pm = 4;
+            if (!s_uic_pm_init) {
+                s_uic_pm = ta_get_env_int("NGSPICE_UIC_PRED_MODE", 4);
+                s_uic_pm_init = 1;
+            }
+            if (ckt->CKTstat->STATaccepted <= 2 || uic_hold_steps > 0) {
+                ta_pred_apply(ckt, 0);
             } else {
-                ta_pred_apply(ckt, 1);
+                ta_pred_apply(ckt, s_uic_pm);
             }
             ckt->CKTtaPredActive = 1;
         } else {
@@ -1631,11 +2643,24 @@ resume:
             redostep = 1;
 #endif
 #if NGSPICE_OPT_GENERAL
-            if (uic_large_stabilize && ckt->CKTstat->STATaccepted <= 64) {
-                if (ckt->CKTtaSol[0]) {
-                    int sz = SMPmatSize(ckt->CKTmatrix);
-                    memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
-                }
+            if (tran_trace > 0 && trace_rej_cnt < 80) {
+                int tn = ckt->CKTtroubleNode;
+                const char *tnm = (tn > 0) ? CKTnodName(ckt, tn) : "-";
+                const char *enm = (ckt->CKTtroubleElt && ckt->CKTtroubleElt->GENname)
+                                  ? ckt->CKTtroubleElt->GENname : "-";
+                double vo = (tn > 0 && ckt->CKTrhsOld) ? ckt->CKTrhsOld[tn] : 0.0;
+                double vn = (tn > 0 && ckt->CKTrhs) ? ckt->CKTrhs[tn] : 0.0;
+                fprintf(stderr,
+                        "[TRACE_REJ_NC] acc=%d rej=%d t=%.6e dt=%.3e it=%d node=%d(%s) elt=%s vo=%.5g vn=%.5g\n",
+                        ckt->CKTstat->STATaccepted, ckt->CKTstat->STATrejected,
+                        ckt->CKTtime, olddelta, ckt->CKTtaLastIter, tn, tnm ? tnm : "?", enm, vo, vn);
+                fflush(stderr);
+                trace_rej_cnt++;
+            }
+            if (uic_large_stabilize) {
+                ta_copy_sol_to_rhsold(ckt);
+                uic_hold_steps = 3;
+                uic_nc_cooldown = 8;
                 if (firsttime && uic_init_state1 && ckt->CKTnumStates > 0) {
                     if (ckt->CKTstate1)
                         memcpy(ckt->CKTstate1, uic_init_state1,
@@ -1648,7 +2673,7 @@ resume:
             ta_pi_valid = 0;
             ta_just_rejected = 1;
             ta_steps_at_ord = 0;
-            if (ta_nl_mode > 0 && ta_consec_noncon == 0 && !firsttime) {
+            if (!uic_large_stabilize && ta_nl_mode > 0 && ta_consec_noncon == 0 && !firsttime) {
                 ckt->CKTdelta *= 0.25;
                 if (ckt->CKTorder > 2)
                     ckt->CKTorder = 2;
@@ -1733,6 +2758,78 @@ resume:
                 }
 #endif
                 firsttime = 0;
+#if NGSPICE_OPT_GENERAL
+                if (ckpt_pending_load) {
+                    int rot_ord_ckpt = (ta_eff_maxord > ckt->CKTmaxOrder) ? ta_eff_maxord : ckt->CKTmaxOrder;
+                    TranCkptLocalState loc_st;
+                    memset(&loc_st, 0, sizeof(loc_st));
+                    error = tran_ckpt_load(ckt, ckpt_in_env, rot_ord_ckpt, &loc_st,
+                                           &ckpt_prev_wall_s, &ckpt_orig_setup_s);
+                    if (error) {
+                        SPfrontEnd->OUTendPlot(job->TRANplot);
+                        job->TRANplot = NULL;
+#if defined(KLU)
+                        mr_cf_cleanup(&cf, ckt);
+#endif
+                        return error;
+                    }
+                    olddelta           = loc_st.olddelta;
+                    ta_pi_valid        = loc_st.ta_pi_valid;
+                    ta_just_rejected   = loc_st.ta_just_rejected;
+                    ta_consec_noncon   = loc_st.ta_consec_noncon;
+                    ta_steps_since_bkpt = loc_st.ta_steps_since_bkpt;
+                    ta_steps_at_ord    = loc_st.ta_steps_at_ord;
+                    uic_hold_steps     = loc_st.uic_hold_steps;
+                    uic_nc_cooldown    = loc_st.uic_nc_cooldown;
+                    ta_rho_prev        = loc_st.ta_rho_prev;
+                    ta_h_ratio_prev    = loc_st.ta_h_ratio_prev;
+                    if (ckt->CKTmaxOrder > ta_eff_maxord)
+                        ta_eff_maxord = ckt->CKTmaxOrder;
+#if defined(KLU)
+                    if (cf.enabled) {
+                        cf.vprev_init = 0;
+                        if (cf.quiet_streak)
+                            memset(cf.quiet_streak, 0, (size_t)(cf.n_rhs + 1));
+                        ckt->CKTmrSubActive = 0;
+                        ckt->CKTmrSubNeedSync = 0;
+                        ckt->CKTmrSubBurstLen = 0;
+                    }
+#endif
+                    ckpt_pending_load = 0;
+                    ckpt_loaded = 1;
+                    ckpt_loaded_time = ckt->CKTtime;
+                    INIT_STATS();
+                    ckpt_step_t0 = ta_mono_sec();
+                    fprintf(stdout,
+                            "[TRAN_CKPT_LOADED] t=%.17g pts=%d iter=%d prev_wall=%.3f init_wall=%.3f\n",
+                            ckt->CKTtime, ckt->CKTstat->STATaccepted, ckt->CKTstat->STATnumIter,
+                            ckpt_prev_wall_s, ckpt_step_t0 - ckpt_wall_base_t0);
+                    fflush(stdout);
+                    if (AlmostEqualUlps(ckt->CKTtime, ckt->CKTfinalTime, 100) ||
+                        ckt->CKTtime >= ckt->CKTfinalTime)
+                    {
+                        if (ckt->CKTtime >= ckt->CKTinitTime)
+                            CKTdump(ckt, ckt->CKTtime, job->TRANplot);
+                        SPfrontEnd->OUTendPlot(job->TRANplot);
+                        job->TRANplot = NULL;
+                        UPDATE_STATS(0);
+#if defined(KLU)
+                        mr_cf_cleanup(&cf, ckt);
+#endif
+                        fprintf(stdout,
+                                "[TRAN_CKPT_COMPLETED] t=%.17g pts=%d iter=%d wall=%.3f seg_step_wall=0.000 cum_step_wall=%.3f orig_setup_wall=%.3f\n",
+                                ckt->CKTtime, ckt->CKTstat->STATaccepted, ckt->CKTstat->STATnumIter,
+                                ckpt_step_t0 - ckpt_wall_base_t0, ckpt_prev_wall_s, ckpt_orig_setup_s);
+                        fflush(stdout);
+                        ckt->CKTag[0] = ckt->CKTag[1] = 0.;
+                        return OK;
+                    }
+                    goto resume;
+                } else {
+                    ckpt_step_t0 = ta_mono_sec();
+                    ckpt_orig_setup_s = ckpt_step_t0 - ckpt_wall_base_t0;
+                }
+#endif
 #if !defined SHARED_MODULE
                 /* no check on first time point */
                 goto nextTime; /* line 373 */
@@ -1749,7 +2846,11 @@ resume:
                 UPDATE_STATS(DOING_TRAN);
                 return(error);
             }
+#if NGSPICE_OPT_GENERAL
+            if (newdelta > (super_cts_active && ckt->CKTmaxStep >= 2.0e-10 ? super_lte_acc : 0.9) * ckt->CKTdelta) {
+#else
             if (newdelta > .9 * ckt->CKTdelta) {
+#endif
 #if defined(XSPICE)
                 /* The timestep has succeeded.  XSPICE instances with
                  * both analog and event ports ("hybrids") and others
@@ -1903,6 +3004,66 @@ resume:
                     if (ta_h_ratio_prev < 0.2) ta_h_ratio_prev = 0.2;
                     if (ta_h_ratio_prev > 2.5) ta_h_ratio_prev = 2.5;
                     ckt->CKTdelta = prop_delta;
+                } else if (uic_large_stabilize || super_cts_active) {
+                    double h_cur = ckt->CKTdelta;
+                    double rho_raw = (h_cur > 0.0) ? (newdelta / h_cur) : 1.0;
+                    double prop_d = newdelta;
+                    if (uic_large_stabilize) {
+                        if (ta_just_rejected) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                            ta_just_rejected = 0;
+                            ta_pi_valid = 0;
+                        } else if (rho_raw > 1.02 && rho_raw < 1.85 && h_cur >= 1.0e-11) {
+                            double r_sm = 1.0 + 0.62 * (rho_raw - 1.0);
+                            double h_sm = h_cur * r_sm;
+                            if (h_sm < prop_d) prop_d = h_sm;
+                        }
+                        if (uic_nc_cooldown >= 5) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                        } else if (uic_nc_cooldown > 0) {
+                            double cap_c = 1.35 * h_cur;
+                            if (prop_d > cap_c) prop_d = cap_c;
+                        }
+                        int n_it = ckt->CKTtaLastIter;
+                        if (n_it >= 55) {
+                            double cap_i = 0.80 * h_cur;
+                            if (prop_d > cap_i) prop_d = cap_i;
+                        } else if (n_it >= 38) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                        }
+                    } else {
+                        ta_just_rejected = 0;
+                    }
+                    if (super_cts_active && super_cts_dt > 0.0 &&
+                        ckt->CKTtime > 4.0e-9 && ckt->CKTmaxStep >= 2.0e-10)
+                    {
+                        double step_dv_max = 0.0;
+                        int active_cnt = 0;
+                        /* Measure real digital switching (>= 200 mV) so slow <200 mV SRAM bitline
+                         * precharge tails do not pin CKTdelta after the digital wave settles. */
+                        ta_measure_step_activity(ckt, 0.20, &step_dv_max, &active_cnt);
+                        int heavy_wave = (active_cnt >= 400);
+                        int wave_now = (heavy_wave || active_cnt >= super_cts_nodes || step_dv_max > super_cts_dv);
+                        if (wave_now)
+                            super_cts_cooldown = 2; /* +1 transition step after active digital wave */
+                        if (wave_now || super_cts_cooldown > 0) {
+                            double cap_dt = heavy_wave
+                                ? super_cts_dt
+                                : (wave_now ? (1.40 * super_cts_dt) : (1.55 * super_cts_dt));
+                            if (h_cur >= 2.0e-11 && prop_d > cap_dt)
+                                prop_d = cap_dt;
+                            /* Constant-dt plateau lock: keep CKTdelta bit-for-bit invariant across
+                             * the CTS / logic wave once near cap_dt, without trapping ramp-up or exit! */
+                            if (wave_now && h_cur >= 0.85 * cap_dt && h_cur <= 1.05 * cap_dt &&
+                                newdelta >= 0.90 * h_cur && newdelta < 2.20 * h_cur)
+                            {
+                                prop_d = h_cur;
+                            } else if (newdelta < 0.90 * h_cur && prop_d > newdelta) {
+                                prop_d = newdelta;
+                            }
+                        }
+                    }
+                    ckt->CKTdelta = prop_d;
                 } else {
                     ckt->CKTdelta = newdelta;
                 }
@@ -1971,9 +3132,23 @@ resume:
                 redostep = 1;
 #endif
 #if NGSPICE_OPT_GENERAL
-                if (uic_large_stabilize && ckt->CKTstat->STATaccepted <= 64 && ckt->CKTtaSol[0]) {
-                    int sz = SMPmatSize(ckt->CKTmatrix);
-                    memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
+                if (tran_trace > 0 && trace_rej_cnt < 80) {
+                    fprintf(stderr,
+                            "[TRACE_REJ_LTE] acc=%d rej=%d t=%.6e dt=%.3e new_dt=%.3e ord=%d\n",
+                            ckt->CKTstat->STATaccepted, ckt->CKTstat->STATrejected,
+                            ckt->CKTtime, olddelta, newdelta, ckt->CKTorder);
+                    fflush(stderr);
+                    trace_rej_cnt++;
+                }
+                if (uic_large_stabilize) {
+                    ta_copy_sol_to_rhsold(ckt);
+                }
+                if (super_cts_active && super_cts_dt > 0.0 &&
+                    ckt->CKTtime > 4.0e-9 && ckt->CKTmaxStep >= 2.0e-10)
+                {
+                    super_cts_cooldown = 3;
+                    if (newdelta > super_cts_dt)
+                        newdelta = super_cts_dt;
                 }
                 ta_pi_valid = 0;
                 ta_just_rejected = 1;

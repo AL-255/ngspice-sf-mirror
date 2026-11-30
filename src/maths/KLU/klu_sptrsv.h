@@ -20,12 +20,15 @@ typedef struct
     Int k1 ;
     Int lnz ;
     Int unz ;
+    Int wide_rows ;
 
     /* CSR format for L (entries within narrow rows partitioned + level-sorted) */
     Int *L_rp ;
     Int *L_cj ;
     Int *L_sync_start ;
     uint32_t *L_val_off ;
+    uint32_t *L_col_ptr ;
+    uint32_t *L_csc2csr ;
     double *Lx_csr ;
 
     /* CSR format for U (entries within narrow rows partitioned + level-sorted) */
@@ -33,6 +36,8 @@ typedef struct
     Int *U_cj ;
     Int *U_sync_start ;
     uint32_t *U_val_off ;
+    uint32_t *U_col_ptr ;
+    uint32_t *U_csc2csr ;
     double *Ux_csr ;
 
     /* Row levels & cumulative NNZ for L */
@@ -64,6 +69,7 @@ typedef struct
     Int *Off_rp ;
     Int *Off_cj ;
     Int *Off_csc_pos ;
+    Int *Off_csc2csr ;
     double *Offx_csr ;
 
     /* Block DAG Level Sets */
@@ -82,6 +88,8 @@ typedef struct
 void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_common *Common) ;
 void klu_solve_sched_update (klu_numeric *Numeric) ;
 void klu_solve_sched_update_omp (KLUSolveSched *sched, klu_numeric *Numeric) ;
+void klu_solve_sched_update_inc_omp (KLUSolveSched *sched, klu_numeric *Numeric,
+                                     const unsigned char *col_dirty, Int total_dirty_cols) ;
 void klu_solve_sched_free (klu_numeric *Numeric) ;
 KLUSolveSched *klu_solve_sched_get (klu_numeric *Numeric) ;
 Int klu_solve_parallel_exec (KLU_symbolic *Symbolic, KLU_numeric *Numeric,
