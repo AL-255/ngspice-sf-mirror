@@ -860,6 +860,8 @@ B4P(avxBypassTol)(const CKTcircuit *ckt)
     if (mode == 1) return -1.0;
     if (mode == 2) return override_tol;
     double vt = ckt->CKTvoltTol;
+    if (ckt->CKTbypass)
+        return vt;
     return (vt < 1.0e-6) ? vt : 1.0e-6;
 }
 
@@ -1946,7 +1948,9 @@ B4P(evalAppleGroupList)(
             /* Level-1 per-instance stationary check: zero s1/s2 loads via base_cq + ag0*dq! */
             if (do_l1 && c->stamp_valid) {
                 int exact_zero = 0;
-                if (B4P(instCacheMatch)(c, vds, vgs, vbs, vtol, reltol, abstol, &exact_zero)) {
+                double br = ckt->CKTbypass ? (10.0 * reltol) : reltol;
+                double ba = ckt->CKTbypass ? (10.0 * abstol) : abstol;
+                if (B4P(instCacheMatch)(c, vds, vgs, vbs, vtol, br, ba, &exact_zero)) {
                     if (!exact_zero) {
                         bsim4_apple_l1_sync_one(c, &l2s[i], vds, vgs, vbs, ag0, s0);
                         c->last_active_step = acc;
@@ -2015,7 +2019,9 @@ B4P(evalAppleGroupList)(
         /* Level-2 per-instance cross-timestep stationary check */
         if (do_l2 && !icheck && c->phys_valid) {
             int exact_zero = 0;
-            if (B4P(instCacheMatch)(c, vds, vgs, vbs, vtol, reltol, abstol, &exact_zero)) {
+            double br = ckt->CKTbypass ? (10.0 * reltol) : reltol;
+            double ba = ckt->CKTbypass ? (10.0 * abstol) : abstol;
+            if (B4P(instCacheMatch)(c, vds, vgs, vbs, vtol, br, ba, &exact_zero)) {
                 bsim4_apple_l2_assemble_one(c, &l2s[i], sp, vds, vgs, vbs, !exact_zero,
                                             ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2,
                                             s0, s1, s2, s3);
