@@ -19,6 +19,7 @@
 #include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
 #include "ngspice/suffix.h"
+#include <limits.h>
 #ifdef USE_OMP
 #include <omp.h>
 extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
@@ -176,17 +177,7 @@ CKTcircuit *ckt)
 #endif
 #if NGSPICE_OPT_ZEN4
     {
-#ifdef USE_OMP
-        int avx_eff = ngspice_get_circuit_omp_threads(ckt, InstCount, 4096);
-        int need_restore = (max_t != avx_eff && !omp_in_parallel());
-        if (need_restore)
-            omp_set_num_threads(avx_eff);
-#endif
         int avx_rc = BSIM4v5convTestAvx(inModel, ckt);
-#ifdef USE_OMP
-        if (need_restore)
-            omp_set_num_threads(max_t);
-#endif
         if (avx_rc >= 0) {
             if (avx_rc > 0)
                 ckt->CKTnoncon++;
@@ -197,32 +188,40 @@ CKTcircuit *ckt)
 #ifdef USE_OMP
     BSIM4v5instance **InstArray = model->BSIM4v5InstanceArray;
     if (InstCount > 0 && InstArray != NULL) {
-        int noncon = 0;
+        int cap = (InstCount < 65536) ? 8 : ((InstCount < 262144) ? 16 : 32);
+        int eff = (max_t < cap) ? max_t : cap;
         int idx;
-        int eff = ngspice_get_circuit_omp_threads(ckt, InstCount, 2500);
-        if (eff > 1) {
-            int any_noncon = 0;
-#pragma omp parallel for schedule(static) num_threads(eff) reduction(|:noncon)
-            for (idx = 0; idx < InstCount; idx++) {
-                if (noncon)
-                    continue;
-                if ((idx & 63) == 0 && __atomic_load_n(&any_noncon, __ATOMIC_RELAXED))
-                    continue;
-                if (BSIM4v5convTestInst(InstArray[idx], ckt)) {
-                    noncon = 1;
-                    __atomic_store_n(&any_noncon, 1, __ATOMIC_RELAXED);
+        if (eff > 1 && InstCount >= 4096) {
+            int first_fail_idx = INT_MAX;
+#pragma omp parallel num_threads(eff)
+            {
+                #pragma omp for schedule(static, 256)
+                for (idx = 0; idx < InstCount; idx++) {
+                    if (idx >= __atomic_load_n(&first_fail_idx, __ATOMIC_RELAXED))
+                        continue;
+                    if (BSIM4v5convTestInst(InstArray[idx], ckt)) {
+                        int cur = __atomic_load_n(&first_fail_idx, __ATOMIC_RELAXED);
+                        while (idx < cur) {
+                            if (__atomic_compare_exchange_n(&first_fail_idx, &cur, idx, 1,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                                break;
+                        }
+                    }
                 }
+            }
+            if (first_fail_idx < InstCount) {
+                ckt->CKTnoncon++;
+                ckt->CKTtroubleElt = (GENinstance *)InstArray[first_fail_idx];
             }
         } else {
             for (idx = 0; idx < InstCount; idx++) {
                 if (BSIM4v5convTestInst(InstArray[idx], ckt)) {
-                    noncon = 1;
+                    ckt->CKTnoncon++;
+                    ckt->CKTtroubleElt = (GENinstance *)InstArray[idx];
                     break;
                 }
             }
         }
-        if (noncon)
-            ckt->CKTnoncon++;
         return(OK);
     }
 #endif
@@ -233,6 +232,7 @@ CKTcircuit *ckt)
                  here = BSIM4v5nextInstance(here)) {
                 if (BSIM4v5convTestInst(here, ckt)) {
                     ckt->CKTnoncon++;
+                    ckt->CKTtroubleElt = (GENinstance *)here;
                     return(OK);
                 }
             }

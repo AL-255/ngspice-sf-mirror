@@ -54,15 +54,36 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
             double minStep = *timeStep;
 
             Dv[0] = 0.0;
-            if (ord == 3) {
-                for (int i = 1; i < N; i++)
-                    Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i] + w4 * v4[i];
-            } else if (ord == 2) {
-                for (int i = 1; i < N; i++)
-                    Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i];
-            } else {
-                for (int i = 1; i < N; i++)
-                    Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i];
+#ifdef USE_OMP
+            int max_t_cap = omp_get_max_threads();
+            int eff_n = (max_t_cap < 16) ? max_t_cap : 16;
+            if (eff_n > 1 && N >= 16384) {
+                if (ord == 3) {
+                    #pragma omp parallel for schedule(static) num_threads(eff_n)
+                    for (int i = 1; i < N; i++)
+                        Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i] + w4 * v4[i];
+                } else if (ord == 2) {
+                    #pragma omp parallel for schedule(static) num_threads(eff_n)
+                    for (int i = 1; i < N; i++)
+                        Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i];
+                } else {
+                    #pragma omp parallel for schedule(static) num_threads(eff_n)
+                    for (int i = 1; i < N; i++)
+                        Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i];
+                }
+            } else
+#endif
+            {
+                if (ord == 3) {
+                    for (int i = 1; i < N; i++)
+                        Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i] + w4 * v4[i];
+                } else if (ord == 2) {
+                    for (int i = 1; i < N; i++)
+                        Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i] + w3 * v3[i];
+                } else {
+                    for (int i = 1; i < N; i++)
+                        Dv[i] = w0 * v0[i] + w1 * v1[i] + w2 * v2[i];
+                }
             }
 
             const double cap_bound = (minStep < 2.0 * ckt->CKTdelta) ? minStep : (2.0 * ckt->CKTdelta);
@@ -161,49 +182,103 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
             }
 
             /* Full-sweep nodal CAPtrunc (used when NGSPICE_MR_DEFCAP=1 without NGSPICE_MR_TRUNC) */
-            for (int k = 0; k < count; k++) {
-                int pn = arr[k].posNode;
-                int nn = arr[k].negNode;
-                double C = arr[k].capac;
-                double d0 = C * (Dv[pn] - Dv[nn]);
-                double tf = tfac * fabs(d0);
-                double den = (abstol > tf) ? abstol : tf;
-                double v0d = v0[pn] - v0[nn];
-                double v1d = v1[pn] - v1[nn];
-                double q0 = C * v0d;
-                double q1 = C * v1d;
-                double dvdt0;
-                if (!is_trap) {
-                    dvdt0 = ag0 * v0d + ag1 * v1d
-                          + (ag2 != 0.0 ? ag2 * (v2[pn] - v2[nn]) : 0.0)
-                          + (ag3 != 0.0 ? ag3 * (v3[pn] - v3[nn]) : 0.0);
-                } else if (is_trap2_solved) {
-                    dvdt0 = -ag1 * (dvdt1[pn] - dvdt1[nn]) + ag0 * (v0d - v1d);
-                } else {
-                    dvdt0 = ag0 * v0d + ag1 * v1d;
+#ifdef USE_OMP
+            int eff_cap = (max_t_cap < 32) ? max_t_cap : 32;
+            if (eff_cap > 1 && count >= 8192) {
+                #pragma omp parallel for schedule(static, 256) num_threads(eff_cap) reduction(min:minStep)
+                for (int k = 0; k < count; k++) {
+                    int pn = arr[k].posNode;
+                    int nn = arr[k].negNode;
+                    double C = arr[k].capac;
+                    double d0 = C * (Dv[pn] - Dv[nn]);
+                    double tf = tfac * fabs(d0);
+                    double den = (abstol > tf) ? abstol : tf;
+                    double v0d = v0[pn] - v0[nn];
+                    double v1d = v1[pn] - v1[nn];
+                    double q0 = C * v0d;
+                    double q1 = C * v1d;
+                    double dvdt0;
+                    if (!is_trap) {
+                        dvdt0 = ag0 * v0d + ag1 * v1d
+                              + (ag2 != 0.0 ? ag2 * (v2[pn] - v2[nn]) : 0.0)
+                              + (ag3 != 0.0 ? ag3 * (v3[pn] - v3[nn]) : 0.0);
+                    } else if (is_trap2_solved) {
+                        dvdt0 = -ag1 * (dvdt1[pn] - dvdt1[nn]) + ag0 * (v0d - v1d);
+                    } else {
+                        dvdt0 = ag0 * v0d + ag1 * v1d;
+                    }
+                    double c0 = fabs(C * dvdt0);
+                    double c1 = fabs(C * (dvdt1[pn] - dvdt1[nn]));
+                    double aq0 = fabs(q0), aq1 = fabs(q1);
+                    double qmax = (aq0 > aq1) ? aq0 : aq1;
+                    double volttol = abstol + reltol * ((c0 > c1) ? c0 : c1);
+                    double chargetol = relInvD * ((qmax > chgtol) ? qmax : chgtol);
+                    double tol = (volttol > chargetol) ? volttol : chargetol;
+                    double num = trtol * tol;
+                    if (ord == 3) {
+                        if (minStep >= 1e150 || num < (minStep * minStep * minStep) * den) {
+                            double del = cbrt(num / den);
+                            if (del < minStep) minStep = del;
+                        }
+                    } else if (ord == 2) {
+                        if (minStep >= 1e150 || num < (minStep * minStep) * den) {
+                            double del = sqrt(num / den);
+                            if (del < minStep) minStep = del;
+                        }
+                    } else {
+                        if (minStep >= 1e150 || num < minStep * den) {
+                            double del = num / den;
+                            if (del < minStep) minStep = del;
+                        }
+                    }
                 }
-                double c0 = fabs(C * dvdt0);
-                double c1 = fabs(C * (dvdt1[pn] - dvdt1[nn]));
-                double aq0 = fabs(q0), aq1 = fabs(q1);
-                double qmax = (aq0 > aq1) ? aq0 : aq1;
-                double volttol = abstol + reltol * ((c0 > c1) ? c0 : c1);
-                double chargetol = relInvD * ((qmax > chgtol) ? qmax : chgtol);
-                double tol = (volttol > chargetol) ? volttol : chargetol;
-                double num = trtol * tol;
-                if (ord == 3) {
-                    if (minStep >= 1e150 || num < (minStep * minStep * minStep) * den) {
-                        double del = cbrt(num / den);
-                        if (del < minStep) minStep = del;
+            } else
+#endif
+            {
+                for (int k = 0; k < count; k++) {
+                    int pn = arr[k].posNode;
+                    int nn = arr[k].negNode;
+                    double C = arr[k].capac;
+                    double d0 = C * (Dv[pn] - Dv[nn]);
+                    double tf = tfac * fabs(d0);
+                    double den = (abstol > tf) ? abstol : tf;
+                    double v0d = v0[pn] - v0[nn];
+                    double v1d = v1[pn] - v1[nn];
+                    double q0 = C * v0d;
+                    double q1 = C * v1d;
+                    double dvdt0;
+                    if (!is_trap) {
+                        dvdt0 = ag0 * v0d + ag1 * v1d
+                              + (ag2 != 0.0 ? ag2 * (v2[pn] - v2[nn]) : 0.0)
+                              + (ag3 != 0.0 ? ag3 * (v3[pn] - v3[nn]) : 0.0);
+                    } else if (is_trap2_solved) {
+                        dvdt0 = -ag1 * (dvdt1[pn] - dvdt1[nn]) + ag0 * (v0d - v1d);
+                    } else {
+                        dvdt0 = ag0 * v0d + ag1 * v1d;
                     }
-                } else if (ord == 2) {
-                    if (minStep >= 1e150 || num < (minStep * minStep) * den) {
-                        double del = sqrt(num / den);
-                        if (del < minStep) minStep = del;
-                    }
-                } else {
-                    if (minStep >= 1e150 || num < minStep * den) {
-                        double del = num / den;
-                        if (del < minStep) minStep = del;
+                    double c0 = fabs(C * dvdt0);
+                    double c1 = fabs(C * (dvdt1[pn] - dvdt1[nn]));
+                    double aq0 = fabs(q0), aq1 = fabs(q1);
+                    double qmax = (aq0 > aq1) ? aq0 : aq1;
+                    double volttol = abstol + reltol * ((c0 > c1) ? c0 : c1);
+                    double chargetol = relInvD * ((qmax > chgtol) ? qmax : chgtol);
+                    double tol = (volttol > chargetol) ? volttol : chargetol;
+                    double num = trtol * tol;
+                    if (ord == 3) {
+                        if (minStep >= 1e150 || num < (minStep * minStep * minStep) * den) {
+                            double del = cbrt(num / den);
+                            if (del < minStep) minStep = del;
+                        }
+                    } else if (ord == 2) {
+                        if (minStep >= 1e150 || num < (minStep * minStep) * den) {
+                            double del = sqrt(num / den);
+                            if (del < minStep) minStep = del;
+                        }
+                    } else {
+                        if (minStep >= 1e150 || num < minStep * den) {
+                            double del = num / den;
+                            if (del < minStep) minStep = del;
+                        }
                     }
                 }
             }

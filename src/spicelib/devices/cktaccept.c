@@ -9,6 +9,9 @@ Author: 1985 Thomas L. Quarles
  * functions provided for the circuit elements in the given circuit */
 
 #include <string.h>
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 
 #include "ngspice/config.h"
 #include "ngspice/devdefs.h"
@@ -46,6 +49,17 @@ CKTaccept(CKTcircuit *ckt)
     }
     ckt->CKTsols[0]=temp;
     size = SMPmatSize(ckt->CKTmatrix);
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    int eff = (max_t < 16) ? max_t : 16;
+    if (eff > 1 && size >= 65536) {
+        double * restrict d = ckt->CKTsols[0];
+        const double * restrict s = ckt->CKTrhs;
+        #pragma omp parallel for schedule(static) num_threads(eff)
+        for (i = 0; i <= size; i++)
+            d[i] = s[i];
+    } else
+#endif
     memcpy(ckt->CKTsols[0], ckt->CKTrhs, (size + 1)*sizeof(double));
 #endif /* PREDICTOR */
     return(OK);

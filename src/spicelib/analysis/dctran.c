@@ -133,6 +133,16 @@ ta_sol_save(CKTcircuit *ckt, const double *sol, double dt_accepted)
     ckt->CKTtaSol[2] = ckt->CKTtaSol[1];
     ckt->CKTtaSol[1] = ckt->CKTtaSol[0];
     ckt->CKTtaSol[0] = tmp;
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    int eff = (max_t < 16) ? max_t : 16;
+    if (eff > 1 && size >= 65536) {
+        double * restrict d = ckt->CKTtaSol[0];
+        #pragma omp parallel for schedule(static) num_threads(eff)
+        for (int i = 0; i <= size; i++)
+            d[i] = sol[i];
+    } else
+#endif
     memcpy(ckt->CKTtaSol[0], sol, (size_t)(size + 1) * sizeof(double));
     ckt->CKTtaSol[0][0] = 0.0;
     if (ckt->CKTtaSolCount > 0 && dt_accepted > 0.0) {
@@ -164,8 +174,24 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
 
     pred[0] = rhsOld[0] = 0.0;
 
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    int eff = (max_t < 16) ? max_t : 16;
+    int par = (eff > 1 && size >= 16384);
+#endif
+
     /* 0th-order hold at t=0 or right after a breakpoint discontinuity */
     if (ckt->CKTtaSolCount == 1 || h1 <= 0.0) {
+#ifdef USE_OMP
+        if (par) {
+            #pragma omp parallel for schedule(static) num_threads(eff)
+            for (int k = 0; k <= size; k++) {
+                pred[k] = x0[k];
+                rhsOld[k] = x0[k];
+            }
+            return;
+        }
+#endif
         memcpy(pred, x0, (size_t)(size + 1) * sizeof(double));
         memcpy(rhsOld, x0, (size_t)(size + 1) * sizeof(double));
         return;
@@ -177,6 +203,9 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
     /* 1st-order slope-limited linear predictor */
     if (pred_mode == 1 || ckt->CKTtaSolCount == 2 || ckt->CKTorder == 1 || h2 <= 0.0) {
         const double r_eff = (pred_mode == 3) ? r1 : ((r1 > 1.5) ? 1.5 : r1);
+#ifdef USE_OMP
+        #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
         for (int k = 1; k <= size; k++) {
             if (isFast && !isFast[k]) {
                 pred[k] = rhsOld[k] = x0[k];
@@ -202,6 +231,9 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
 
     if (pred_mode == 3) {
         /* Unclamped exact 2nd-order Lagrange (ablation control) */
+#ifdef USE_OMP
+        #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
         for (int k = 1; k <= size; k++) {
             if (isFast && !isFast[k]) {
                 pred[k] = rhsOld[k] = x0[k];
@@ -219,6 +251,9 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
     if (r1 > 2.0) {
         /* Large step jump: fall back to clamped linear to prevent quadratic amplification */
         const double r_eff = 1.5;
+#ifdef USE_OMP
+        #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
         for (int k = 1; k <= size; k++) {
             if (isFast && !isFast[k]) {
                 pred[k] = rhsOld[k] = x0[k];
@@ -237,6 +272,9 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
     }
 
     const double r_entry = (r1 > 1.0) ? 0.5 : (0.5 * r1);
+#ifdef USE_OMP
+    #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
     for (int k = 1; k <= size; k++) {
         if (isFast && !isFast[k]) {
             pred[k] = rhsOld[k] = x0[k];
@@ -353,6 +391,12 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
         int v = atoi(min_n_s);
         if (v >= 64) min_n = v;
     }
+    int max_n = 100000;
+    const char *max_n_s = getenv("NGSPICE_MR_CF_MAX_N");
+    if (max_n_s && max_n_s[0] != '\0') {
+        int v = atoi(max_n_s);
+        if (v > 0) max_n = v;
+    }
     const char *en_s = getenv("NGSPICE_MR_COMPFAST");
     if (en_s && en_s[0] != '\0') {
         if (en_s[0] == '0')
@@ -367,6 +411,7 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
     if (!ckt->CKTkluMODE || !ckt->CKTmatrix || !ckt->CKTmatrix->SMPkluMatrix ||
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixIsComplex != KLUmatrixReal ||
         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN < min_n ||
+        ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN > max_n ||
         nthreads != 1 || ckt->CKTsenInfo != NULL)
     {
         return;
@@ -879,6 +924,18 @@ DCtran(CKTcircuit *ckt,
         /* Reset the gear variable coefficient matrix. */
         ckt->CKTag[0]=ckt->CKTag[1]=0;
         if (ckt->CKTstate1 && ckt->CKTstate0) {
+#ifdef USE_OMP
+            int max_t = omp_get_max_threads();
+            int eff = (max_t < 16) ? max_t : 16;
+            if (eff > 1 && ckt->CKTnumStates >= 65536) {
+                double * restrict s1 = ckt->CKTstate1;
+                const double * restrict s0 = ckt->CKTstate0;
+                int ns = ckt->CKTnumStates;
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (int si = 0; si < ns; si++)
+                    s1[si] = s0[si];
+            } else
+#endif
             memcpy(ckt->CKTstate1, ckt->CKTstate0,
                   (size_t) ckt->CKTnumStates * sizeof(double));
         }
@@ -1515,16 +1572,36 @@ resume:
         ckt->CKTmode = (ckt->CKTmode&MODEUIC)|MODETRAN | MODEINITPRED;
         if(firsttime && (!uic_large_stabilize || converged == 0) &&
            ckt->CKTstate1 && ckt->CKTstate2 && ckt->CKTstate3) {
-            memcpy(ckt->CKTstate2, ckt->CKTstate1,
-                   (size_t) ckt->CKTnumStates * sizeof(double));
-            memcpy(ckt->CKTstate3, ckt->CKTstate1,
-                   (size_t) ckt->CKTnumStates * sizeof(double));
-#if NGSPICE_OPT_GENERAL
-            if (ta_eff_maxord >= 3 && ckt->CKTstate4) {
-                memcpy(ckt->CKTstate4, ckt->CKTstate1,
-                       (size_t) ckt->CKTnumStates * sizeof(double));
-            }
+#ifdef USE_OMP
+            int max_t = omp_get_max_threads();
+            int eff = (max_t < 16) ? max_t : 16;
+            if (eff > 1 && ckt->CKTnumStates >= 65536) {
+                double * restrict s2 = ckt->CKTstate2;
+                double * restrict s3 = ckt->CKTstate3;
+                double * restrict s4 = (ta_eff_maxord >= 3) ? ckt->CKTstate4 : NULL;
+                const double * restrict s1 = ckt->CKTstate1;
+                int ns = ckt->CKTnumStates;
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (int si = 0; si < ns; si++) {
+                    double v = s1[si];
+                    s2[si] = v;
+                    s3[si] = v;
+                    if (s4) s4[si] = v;
+                }
+            } else
 #endif
+            {
+                memcpy(ckt->CKTstate2, ckt->CKTstate1,
+                       (size_t) ckt->CKTnumStates * sizeof(double));
+                memcpy(ckt->CKTstate3, ckt->CKTstate1,
+                       (size_t) ckt->CKTnumStates * sizeof(double));
+#if NGSPICE_OPT_GENERAL
+                if (ta_eff_maxord >= 3 && ckt->CKTstate4) {
+                    memcpy(ckt->CKTstate4, ckt->CKTstate1,
+                           (size_t) ckt->CKTnumStates * sizeof(double));
+                }
+#endif
+            }
         }
         /* txl, cpl addition */
         if (converged == 1111) {

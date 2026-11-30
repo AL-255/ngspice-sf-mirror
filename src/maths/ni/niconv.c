@@ -13,6 +13,10 @@ Author: 1985 Thomas L. Quarles
 #include "ngspice/ngspice.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/smpdefs.h"
+#include <limits.h>
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 
 extern bool ft_ngdebug;
 
@@ -62,30 +66,85 @@ NIconvTest(CKTcircuit *ckt)
 
         int sub_only = (ckt->CKTmrSubActive && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0);
         int n_loop = sub_only ? ckt->CKTmrSubNFast : size;
-        for (int li = 0; li < n_loop; li++) {
-            i = sub_only ? ckt->CKTmrFastNodes[li] : (li + 1);
-            if (i <= 0 || i > size) continue;
-            new = rhs[i];
-            old = rhsOld[i];
-            double abs_tol = isVolt[i] ? voltTol : abstol;
-            double aold = fabs(old);
-            double anew = fabs(new);
-            tol = reltol * (aold > anew ? aold : anew) + abs_tol;
-            if (!(fabs(new - old) <= tol)) {
-                if (isnan(new)) {
+
+#ifdef USE_OMP
+        int max_t = omp_get_max_threads();
+        int eff_threads = 1;
+        if (!sub_only && size >= 16384 && max_t > 1) {
+            int cap = (size < 100000) ? 8 : ((size < 500000) ? 16 : 32);
+            eff_threads = (max_t < cap) ? max_t : cap;
+        }
+        if (eff_threads > 1) {
+            int first_fail = INT_MAX;
+            #pragma omp parallel num_threads(eff_threads)
+            {
+                #pragma omp for schedule(static, 256)
+                for (int li = 0; li < size; li++) {
+                    if (li >= __atomic_load_n(&first_fail, __ATOMIC_RELAXED))
+                        continue;
+                    int idx = li + 1;
+                    double n = rhs[idx];
+                    double o = rhsOld[idx];
+                    double abs_t = isVolt[idx] ? voltTol : abstol;
+                    double an = fabs(n);
+                    double ao = fabs(o);
+                    double t = reltol * (ao > an ? ao : an) + abs_t;
+                    if (!(fabs(n - o) <= t)) {
+                        int cur = __atomic_load_n(&first_fail, __ATOMIC_RELAXED);
+                        while (li < cur) {
+                            if (__atomic_compare_exchange_n(&first_fail, &cur, li, 1,
+                                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                                break;
+                        }
+                    }
+                }
+            }
+            if (first_fail < size) {
+                int fail_node = first_fail + 1;
+                double fail_val = rhs[fail_node];
+                if (isnan(fail_val)) {
                     if (ft_ngdebug && nancount < 10) {
-                        fprintf(stderr, "Warning: non-convergence, node %s is nan\n", CKTnodName(ckt, i));
+                        fprintf(stderr, "Warning: non-convergence, node %s is nan\n", CKTnodName(ckt, fail_node));
                         nancount++;
                     }
                     else if (ft_ngdebug && nancount == 10) {
-                        fprintf(stderr, "    non-convergence warnings (nan) limited to 10 node %s\n", CKTnodName(ckt, i));
+                        fprintf(stderr, "    non-convergence warnings (nan) limited to 10 node %s\n", CKTnodName(ckt, fail_node));
                         nancount++;
                     }
                     return 1;
                 }
-                ckt->CKTtroubleNode = i;
+                ckt->CKTtroubleNode = fail_node;
                 ckt->CKTtroubleElt = NULL;
-                return(1);
+                return 1;
+            }
+        } else
+#endif
+        {
+            for (int li = 0; li < n_loop; li++) {
+                i = sub_only ? ckt->CKTmrFastNodes[li] : (li + 1);
+                if (i <= 0 || i > size) continue;
+                new = rhs[i];
+                old = rhsOld[i];
+                double abs_tol = isVolt[i] ? voltTol : abstol;
+                double aold = fabs(old);
+                double anew = fabs(new);
+                tol = reltol * (aold > anew ? aold : anew) + abs_tol;
+                if (!(fabs(new - old) <= tol)) {
+                    if (isnan(new)) {
+                        if (ft_ngdebug && nancount < 10) {
+                            fprintf(stderr, "Warning: non-convergence, node %s is nan\n", CKTnodName(ckt, i));
+                            nancount++;
+                        }
+                        else if (ft_ngdebug && nancount == 10) {
+                            fprintf(stderr, "    non-convergence warnings (nan) limited to 10 node %s\n", CKTnodName(ckt, i));
+                            nancount++;
+                        }
+                        return 1;
+                    }
+                    ckt->CKTtroubleNode = i;
+                    ckt->CKTtroubleElt = NULL;
+                    return(1);
+                }
             }
         }
     }
