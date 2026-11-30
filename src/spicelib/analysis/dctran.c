@@ -440,6 +440,49 @@ ta_copy_sol_to_rhsold(CKTcircuit *ckt)
     memcpy(ckt->CKTrhsOld, ckt->CKTtaSol[0], (size_t)(sz + 1) * sizeof(double));
 }
 
+static void
+ta_measure_step_activity(const CKTcircuit *ckt, double active_v_thr,
+                         double *max_dv_out, int *active_cnt_out)
+{
+    *max_dv_out = 0.0;
+    *active_cnt_out = 0;
+    if (!ckt->CKTmatrix || !ckt->CKTrhs || !ckt->CKTtaSol[0] || ckt->CKTtaSolCount <= 0)
+        return;
+    int sz = SMPmatSize(ckt->CKTmatrix);
+    if (sz <= 0 || ckt->CKTtaSolSize < sz + 1)
+        return;
+    const double * restrict xn = ckt->CKTrhs;
+    const double * restrict xp = ckt->CKTtaSol[0];
+    const unsigned char * restrict isVolt =
+        (ckt->CKTnodeIsVolt && ckt->CKTnodeIsVoltSize >= sz) ? ckt->CKTnodeIsVolt : NULL;
+    double mx = 0.0;
+    int cnt = 0;
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads();
+    int eff = (max_t < 16) ? max_t : 16;
+    if (eff > 1 && sz >= 16384 && !omp_in_parallel()) {
+        #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(+:cnt)
+        for (int k = 1; k <= sz; k++) {
+            if (isVolt && !isVolt[k]) continue;
+            double d = fabs(xn[k] - xp[k]);
+            if (d > mx) mx = d;
+            if (d > active_v_thr) cnt++;
+        }
+        *max_dv_out = mx;
+        *active_cnt_out = cnt;
+        return;
+    }
+#endif
+    for (int k = 1; k <= sz; k++) {
+        if (isVolt && !isVolt[k]) continue;
+        double d = fabs(xn[k] - xp[k]);
+        if (d > mx) mx = d;
+        if (d > active_v_thr) cnt++;
+    }
+    *max_dv_out = mx;
+    *active_cnt_out = cnt;
+}
+
 static double g_tran_proc_t0 = 0.0;
 
 static double
@@ -1482,6 +1525,15 @@ DCtran(CKTcircuit *ckt,
     int uic_hold_steps = 0;
     int uic_nc_cooldown = 0;
     double *uic_init_state1 = NULL;
+    /* Super-VLSI (N >= 100k) CTS / clock-edge plateau & zero-rejection step control */
+    int super_cts_ctrl  = ta_get_env_int("NGSPICE_SUPER_CTS_CTRL", 1);
+    int super_cts_active = 0;
+    int super_cts_cooldown = 0;
+    double super_bkpt_dt = ta_get_env_double("NGSPICE_SUPER_BKPT_DT", 2.4e-11);
+    double super_cts_dt  = ta_get_env_double("NGSPICE_SUPER_CTS_DT", 2.10e-10);
+    double super_cts_dv  = ta_get_env_double("NGSPICE_SUPER_CTS_DV", 0.45);
+    int super_cts_nodes  = ta_get_env_int("NGSPICE_SUPER_CTS_NODES", 48);
+    double super_lte_acc = ta_get_env_double("NGSPICE_SUPER_LTE_ACC", 0.82);
     int tran_trace = ta_get_env_int("NGSPICE_TRAN_TRACE", 0);
     int trace_rej_cnt = 0;
     /* Optional binary transient checkpoint / resume state */
@@ -1804,8 +1856,8 @@ DCtran(CKTcircuit *ckt,
 #if NGSPICE_OPT_GENERAL
         {
             int uic_min_n = ta_get_env_int("NGSPICE_UIC_INIT_MIN_N", 100000);
-            if ((ckt->CKTmode & MODEUIC) && uic_min_n > 0 &&
-                SMPmatSize(ckt->CKTmatrix) >= uic_min_n)
+            int mat_sz_init = SMPmatSize(ckt->CKTmatrix);
+            if ((ckt->CKTmode & MODEUIC) && uic_min_n > 0 && mat_sz_init >= uic_min_n)
             {
                 uic_large_stabilize = 1;
                 if (ckt->CKTstate1 && ckt->CKTnumStates > 0) {
@@ -1814,6 +1866,8 @@ DCtran(CKTcircuit *ckt,
                            (size_t)ckt->CKTnumStates * sizeof(double));
                 }
             }
+            if (super_cts_ctrl > 0 && mat_sz_init >= 100000)
+                super_cts_active = 1;
         }
 #endif
 
@@ -1825,6 +1879,10 @@ DCtran(CKTcircuit *ckt,
         INIT_STATS();
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_init(&cf, ckt);
+#endif
+#if NGSPICE_OPT_GENERAL
+        if (super_cts_ctrl > 0 && SMPmatSize(ckt->CKTmatrix) >= 100000)
+            super_cts_active = 1;
 #endif
         if(ckt->CKTminBreak == 0)
             ckt->CKTminBreak = ckt->CKTmaxStep * 5e-5;
@@ -1912,7 +1970,7 @@ DCtran(CKTcircuit *ckt,
     }
 #endif
 #if NGSPICE_OPT_GENERAL
-    if (ta_pred_mode > 0 || uic_large_stabilize) {
+    if (ta_pred_mode > 0 || uic_large_stabilize || super_cts_active) {
         const double *acc_sol = (ckt->CKTtime == 0.0 || ckt->CKTmrSubActive) ? ckt->CKTrhsOld : ckt->CKTrhs;
         ta_sol_save(ckt, acc_sol, (ckt->CKTtime == 0.0) ? 0.0 : olddelta);
     }
@@ -1920,6 +1978,8 @@ DCtran(CKTcircuit *ckt,
         uic_hold_steps--;
     if (uic_nc_cooldown > 0 && ckt->CKTtime > 0.0)
         uic_nc_cooldown--;
+    if (super_cts_cooldown > 0 && ckt->CKTtime > 0.0)
+        super_cts_cooldown--;
     if (tran_trace > 0 &&
         (ckt->CKTstat->STATaccepted <= 5 || (ckt->CKTstat->STATaccepted % 10 == 0) || ta_consec_noncon > 0))
     {
@@ -2148,6 +2208,17 @@ resume:
 #endif
         ckt->CKTdelta = MIN(ckt->CKTdelta, .1 * MIN(ckt->CKTsaveDelta,
             ckt->CKTbreaks[1] - ckt->CKTbreaks[0]));
+#if NGSPICE_OPT_GENERAL
+        if (super_cts_active && !firsttime && super_bkpt_dt > 0.0 &&
+            ckt->CKTmaxStep >= 2.0e-10)
+        {
+            /* Distinguish ramp-start (coming off >= 1 ns quiet plateau: 75 ps gives 4 smooth
+             * steps across a 1 ns ramp with 0 rejections) vs ramp-end slew corner (< 1 ns:
+             * 24 ps avoids the guaranteed ord=1 corner rejection). */
+            double bk_cap = (ckt->CKTsaveDelta >= 1.0e-9) ? MAX(super_bkpt_dt, 7.5e-11) : super_bkpt_dt;
+            ckt->CKTdelta = MIN(ckt->CKTdelta, bk_cap);
+        }
+#endif
 
         if(firsttime) {
             /* set a breakpoint to reduce ringing of current in devices */
@@ -2775,7 +2846,11 @@ resume:
                 UPDATE_STATS(DOING_TRAN);
                 return(error);
             }
+#if NGSPICE_OPT_GENERAL
+            if (newdelta > (super_cts_active && ckt->CKTmaxStep >= 2.0e-10 ? super_lte_acc : 0.9) * ckt->CKTdelta) {
+#else
             if (newdelta > .9 * ckt->CKTdelta) {
+#endif
 #if defined(XSPICE)
                 /* The timestep has succeeded.  XSPICE instances with
                  * both analog and event ports ("hybrids") and others
@@ -2929,31 +3004,64 @@ resume:
                     if (ta_h_ratio_prev < 0.2) ta_h_ratio_prev = 0.2;
                     if (ta_h_ratio_prev > 2.5) ta_h_ratio_prev = 2.5;
                     ckt->CKTdelta = prop_delta;
-                } else if (uic_large_stabilize) {
+                } else if (uic_large_stabilize || super_cts_active) {
                     double h_cur = ckt->CKTdelta;
                     double rho_raw = (h_cur > 0.0) ? (newdelta / h_cur) : 1.0;
                     double prop_d = newdelta;
-                    if (ta_just_rejected) {
-                        if (prop_d > h_cur) prop_d = h_cur;
+                    if (uic_large_stabilize) {
+                        if (ta_just_rejected) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                            ta_just_rejected = 0;
+                            ta_pi_valid = 0;
+                        } else if (rho_raw > 1.02 && rho_raw < 1.85 && h_cur >= 1.0e-11) {
+                            double r_sm = 1.0 + 0.62 * (rho_raw - 1.0);
+                            double h_sm = h_cur * r_sm;
+                            if (h_sm < prop_d) prop_d = h_sm;
+                        }
+                        if (uic_nc_cooldown >= 5) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                        } else if (uic_nc_cooldown > 0) {
+                            double cap_c = 1.35 * h_cur;
+                            if (prop_d > cap_c) prop_d = cap_c;
+                        }
+                        int n_it = ckt->CKTtaLastIter;
+                        if (n_it >= 55) {
+                            double cap_i = 0.80 * h_cur;
+                            if (prop_d > cap_i) prop_d = cap_i;
+                        } else if (n_it >= 38) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                        }
+                    } else {
                         ta_just_rejected = 0;
-                        ta_pi_valid = 0;
-                    } else if (rho_raw > 1.02 && rho_raw < 1.85 && h_cur >= 1.0e-11) {
-                        double r_sm = 1.0 + 0.62 * (rho_raw - 1.0);
-                        double h_sm = h_cur * r_sm;
-                        if (h_sm < prop_d) prop_d = h_sm;
                     }
-                    if (uic_nc_cooldown >= 5) {
-                        if (prop_d > h_cur) prop_d = h_cur;
-                    } else if (uic_nc_cooldown > 0) {
-                        double cap_c = 1.35 * h_cur;
-                        if (prop_d > cap_c) prop_d = cap_c;
-                    }
-                    int n_it = ckt->CKTtaLastIter;
-                    if (n_it >= 55) {
-                        double cap_i = 0.80 * h_cur;
-                        if (prop_d > cap_i) prop_d = cap_i;
-                    } else if (n_it >= 38) {
-                        if (prop_d > h_cur) prop_d = h_cur;
+                    if (super_cts_active && super_cts_dt > 0.0 &&
+                        ckt->CKTtime > 4.0e-9 && ckt->CKTmaxStep >= 2.0e-10)
+                    {
+                        double step_dv_max = 0.0;
+                        int active_cnt = 0;
+                        /* Measure real digital switching (>= 200 mV) so slow <200 mV SRAM bitline
+                         * precharge tails do not pin CKTdelta after the digital wave settles. */
+                        ta_measure_step_activity(ckt, 0.20, &step_dv_max, &active_cnt);
+                        int heavy_wave = (active_cnt >= 400);
+                        int wave_now = (heavy_wave || active_cnt >= super_cts_nodes || step_dv_max > super_cts_dv);
+                        if (wave_now)
+                            super_cts_cooldown = 2; /* +1 transition step after active digital wave */
+                        if (wave_now || super_cts_cooldown > 0) {
+                            double cap_dt = heavy_wave
+                                ? super_cts_dt
+                                : (wave_now ? (1.40 * super_cts_dt) : (1.55 * super_cts_dt));
+                            if (h_cur >= 2.0e-11 && prop_d > cap_dt)
+                                prop_d = cap_dt;
+                            /* Constant-dt plateau lock: keep CKTdelta bit-for-bit invariant across
+                             * the CTS / logic wave once near cap_dt, without trapping ramp-up or exit! */
+                            if (wave_now && h_cur >= 0.85 * cap_dt && h_cur <= 1.05 * cap_dt &&
+                                newdelta >= 0.90 * h_cur && newdelta < 2.20 * h_cur)
+                            {
+                                prop_d = h_cur;
+                            } else if (newdelta < 0.90 * h_cur && prop_d > newdelta) {
+                                prop_d = newdelta;
+                            }
+                        }
                     }
                     ckt->CKTdelta = prop_d;
                 } else {
@@ -3034,6 +3142,13 @@ resume:
                 }
                 if (uic_large_stabilize) {
                     ta_copy_sol_to_rhsold(ckt);
+                }
+                if (super_cts_active && super_cts_dt > 0.0 &&
+                    ckt->CKTtime > 4.0e-9 && ckt->CKTmaxStep >= 2.0e-10)
+                {
+                    super_cts_cooldown = 3;
+                    if (newdelta > super_cts_dt)
+                        newdelta = super_cts_dt;
                 }
                 ta_pi_valid = 0;
                 ta_just_rejected = 1;
