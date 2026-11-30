@@ -14,39 +14,35 @@
 #if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
 #include <omp.h>
 #endif
+#include "klu_sptrsv.h"
 
-#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
-
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
+#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
 static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict Lir,
-                                   const double * restrict Lxr, double ujk, Int llen)
+                                    const double * restrict Lxr, double ujk, Int llen)
 {
     Int p = 0 ;
-#if defined(__AVX512F__)
-    if (llen >= 16)
+    for ( ; p + 7 < llen ; p += 8)
     {
-        __m512d v_ujk = _mm512_set1_pd (ujk) ;
-        for ( ; p + 7 < llen ; p += 8)
-        {
-            __m256i idx = _mm256_loadu_si256 ((const __m256i *) (Lir + p)) ;
-            __m512d lx = _mm512_loadu_pd (Lxr + p) ;
-            __m512d x_val = _mm512_i32gather_pd (idx, Xr, 8) ;
-            x_val = _mm512_fnmadd_pd (lx, v_ujk, x_val) ;
-            _mm512_i32scatter_pd (Xr, idx, x_val, 8) ;
-        }
+        Int i0 = Lir [p],     i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+        Int i4 = Lir [p + 4], i5 = Lir [p + 5], i6 = Lir [p + 6], i7 = Lir [p + 7] ;
+        double x0 = Xr [i0] - Lxr [p]     * ujk ;
+        double x1 = Xr [i1] - Lxr [p + 1] * ujk ;
+        double x2 = Xr [i2] - Lxr [p + 2] * ujk ;
+        double x3 = Xr [i3] - Lxr [p + 3] * ujk ;
+        double x4 = Xr [i4] - Lxr [p + 4] * ujk ;
+        double x5 = Xr [i5] - Lxr [p + 5] * ujk ;
+        double x6 = Xr [i6] - Lxr [p + 6] * ujk ;
+        double x7 = Xr [i7] - Lxr [p + 7] * ujk ;
+        Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
+        Xr [i4] = x4 ; Xr [i5] = x5 ; Xr [i6] = x6 ; Xr [i7] = x7 ;
     }
-#endif
     for ( ; p + 3 < llen ; p += 4)
     {
         Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
-        double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;
-        x0 -= Lxr [p]     * ujk ;
-        x1 -= Lxr [p + 1] * ujk ;
-        x2 -= Lxr [p + 2] * ujk ;
-        x3 -= Lxr [p + 3] * ujk ;
+        double x0 = Xr [i0] - Lxr [p]     * ujk ;
+        double x1 = Xr [i1] - Lxr [p + 1] * ujk ;
+        double x2 = Xr [i2] - Lxr [p + 2] * ujk ;
+        double x3 = Xr [i3] - Lxr [p + 3] * ujk ;
         Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
     }
     for ( ; p < llen ; p++)
@@ -54,6 +50,9 @@ static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict L
         Xr [Lir [p]] -= Lxr [p] * ujk ;
     }
 }
+#endif
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
 
 /* ========================================================================== */
 /* === Three-Tier Bit-Exact Multi-Core KLU_refactor Engine ================== */
@@ -765,6 +764,7 @@ static Int klu_refactor_parallel_exec
 
     Int min_sing_col = n ;
     volatile int abort_sing = 0 ;
+    KLUSolveSched *solve_sched = klu_solve_sched_get (Numeric) ;
 
     #pragma omp parallel num_threads(eff_threads) reduction(min:min_sing_col)
     {
@@ -1013,6 +1013,12 @@ static Int klu_refactor_parallel_exec
                 for (Int k = 0 ; k < n ; k++) Rs [k] = Xwork [k] ;
             }
         }
+
+        /* 7. Zero-fork CSR gather for parallel KLU_solve inside existing team */
+        if (solve_sched != NULL && !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+        {
+            klu_solve_sched_update_omp (solve_sched, Numeric) ;
+        }
     }
 
     if (min_sing_col < n)
@@ -1038,11 +1044,6 @@ static Int klu_refactor_parallel_exec
         Numeric->ref_inv_udiag_valid = 1 ;
     else
         Numeric->ref_inv_udiag_valid = 0 ;
-
-    if (Common->status == KLU_OK)
-    {
-        klu_solve_sched_update (Numeric) ;
-    }
 
     return (TRUE) ;
 }
@@ -1310,13 +1311,8 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                 int eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
                 if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
                 else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
-                Int ok = klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
+                return klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
                     Common, ps, eff_t, use_partial, partial_disabled) ;
-                if (ok && Common->status == KLU_OK)
-                {
-                    klu_solve_sched_update (Numeric) ;
-                }
-                return ok ;
             }
         }
     }

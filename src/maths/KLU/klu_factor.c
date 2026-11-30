@@ -177,6 +177,269 @@ static void factor2
     /* factor each block using klu */
     /* ---------------------------------------------------------------------- */
 
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    int fac_max_t = omp_get_max_threads () ;
+    if (n >= 16384 && nblocks >= 64 && fac_max_t > 1 && !omp_in_parallel () &&
+        !Common->halt_if_singular)
+    {
+        /* handled below only when halt_if_singular is FALSE or via safe check */
+    }
+    if (n >= 16384 && nblocks >= 64 && fac_max_t > 1 && !omp_in_parallel ())
+    {
+        int fac_t = (fac_max_t > 32) ? 32 : fac_max_t ;
+
+        /* 1. Precompute Offp[0..n] in parallel across blocks */
+        #pragma omp parallel for num_threads(fac_t) schedule(dynamic, 256)
+        for (Int b = 0 ; b < nblocks ; b++)
+        {
+            Int bk1 = R [b], bk2 = R [b + 1] ;
+            for (Int kk = bk1 ; kk < bk2 ; kk++)
+            {
+                Int oc = Q [kk], pe = Ap [oc + 1], cnt = 0 ;
+                for (Int q = Ap [oc] ; q < pe ; q++)
+                {
+                    if (Pinv [Ai [q]] < bk1) cnt++ ;
+                }
+                Offp [kk + 1] = cnt ;
+            }
+        }
+        Offp [0] = 0 ;
+        for (Int kk = 0 ; kk < n ; kk++)
+        {
+            Offp [kk + 1] += Offp [kk] ;
+        }
+
+        Int min_sing_blk = nblocks ;
+        Int *sing_k1_arr = (Int *) malloc ((size_t) nblocks * sizeof (Int)) ;
+        Int *sing_oc_arr = (Int *) malloc ((size_t) nblocks * sizeof (Int)) ;
+        Int *lnz_arr     = (Int *) calloc ((size_t) nblocks, sizeof (Int)) ;
+        Int *unz_arr     = (Int *) calloc ((size_t) nblocks, sizeof (Int)) ;
+
+        if (sing_k1_arr && sing_oc_arr && lnz_arr && unz_arr)
+        {
+            volatile int oom_err = 0 ;
+
+            #pragma omp parallel num_threads(fac_t) reduction(min:min_sing_blk)
+            {
+                Entry *X_tls    = (Entry *) calloc (4096, sizeof (Entry)) ;
+                Int *Iw_tls     = (Int *) malloc (6 * 4096 * sizeof (Int)) ;
+                KLU_common C_tls = *Common ;
+                C_tls.status   = KLU_OK ;
+                C_tls.memusage = 0 ;
+                C_tls.mempeak  = 0 ;
+                C_tls.noffdiag = 0 ;
+                C_tls.nrealloc = 0 ;
+
+                if (!X_tls || !Iw_tls)
+                    __atomic_store_n (&oom_err, 1, __ATOMIC_RELAXED) ;
+
+                /* Pass A: all nk == 1 singletons in parallel */
+                #pragma omp for schedule(static, 256)
+                for (Int b = 0 ; b < nblocks ; b++)
+                {
+                    Int bk1 = R [b], bk2 = R [b + 1] ;
+                    if (bk2 - bk1 != 1) continue ;
+
+                    Int pf = Offp [bk1] ;
+                    Int oc = Q [bk1], pe = Ap [oc + 1] ;
+                    double sv = 0.0 ;
+                    if (scale <= 0)
+                    {
+                        for (Int q = Ap [oc] ; q < pe ; q++)
+                        {
+                            Int orow = Ai [q] ;
+                            if (Pinv [orow] < bk1)
+                            {
+                                Offi [pf] = orow ;
+                                Offx [pf] = Ax [q] ;
+                                pf++ ;
+                            }
+                            else
+                            {
+                                sv = Ax [q] ;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (Int q = Ap [oc] ; q < pe ; q++)
+                        {
+                            Int orow = Ai [q] ;
+                            if (Pinv [orow] < bk1)
+                            {
+                                Offi [pf] = orow ;
+                                Offx [pf] = Ax [q] / Rs [orow] ;
+                                pf++ ;
+                            }
+                            else
+                            {
+                                sv = Ax [q] / Rs [orow] ;
+                            }
+                        }
+                    }
+                    Udiag [bk1] = sv ;
+                    Pnum [bk1]  = P [bk1] ;
+                    lnz_arr [b] = 1 ;
+                    unz_arr [b] = 1 ;
+                    if (sv == 0.0)
+                    {
+                        sing_k1_arr [b] = bk1 ;
+                        sing_oc_arr [b] = oc ;
+                        if (b < min_sing_blk) min_sing_blk = b ;
+                    }
+                }
+
+                /* Pass B: 2 <= nk <= 4096 blocks in even/odd parity so Offp[k1..k2] never touch */
+                for (int parity = 0 ; parity < 2 ; parity++)
+                {
+                    #pragma omp for schedule(dynamic, 16)
+                    for (Int idx = 0 ; idx < (nblocks + 1 - parity) / 2 ; idx++)
+                    {
+                        Int b = idx * 2 + parity ;
+                        if (b >= nblocks) continue ;
+                        Int bk1 = R [b], bk2 = R [b + 1], bnk = bk2 - bk1 ;
+                        if (bnk <= 1 || bnk > 4096) continue ;
+                        if (__atomic_load_n (&oom_err, __ATOMIC_RELAXED)) continue ;
+                        if (Common->halt_if_singular && b > min_sing_blk) continue ;
+
+                        double blsize = (Lnz [b] < 0)
+                                        ? (-(Common->initmem))
+                                        : (Common->initmem_amd * Lnz [b] + bnk) ;
+                        Int *Pb_tls = Iw_tls ;
+                        Int *Kw_tls = Iw_tls + bnk ;
+                        Int lnz_b = 0, unz_b = 0 ;
+                        C_tls.status = KLU_OK ;
+
+                        Numeric->LUsize [b] = KLU_kernel_factor (bnk, Ap, Ai, Ax, Q,
+                            blsize, &LUbx [b], Udiag + bk1, Llen + bk1, Ulen + bk1,
+                            Lip + bk1, Uip + bk1, Pb_tls, &lnz_b, &unz_b,
+                            X_tls, Kw_tls, bk1, Pinv, Rs, Offp, Offi, Offx, &C_tls) ;
+
+                        if (C_tls.status < KLU_OK)
+                        {
+                            __atomic_store_n (&oom_err, 1, __ATOMIC_RELAXED) ;
+                            continue ;
+                        }
+                        if (C_tls.status == KLU_SINGULAR)
+                        {
+                            sing_k1_arr [b] = C_tls.numerical_rank ;
+                            sing_oc_arr [b] = C_tls.singular_col ;
+                            if (b < min_sing_blk) min_sing_blk = b ;
+                            if (Common->halt_if_singular) continue ;
+                        }
+
+                        lnz_arr [b] = lnz_b ;
+                        unz_arr [b] = unz_b ;
+                        if (Lnz [b] == EMPTY)
+                            Lnz [b] = MAX (lnz_b, unz_b) ;
+                        for (Int kk = 0 ; kk < bnk ; kk++)
+                            Pnum [kk + bk1] = P [Pb_tls [kk] + bk1] ;
+                    }
+                }
+
+                #pragma omp critical
+                {
+                    Common->memusage += C_tls.memusage ;
+                    if (Common->memusage + C_tls.mempeak > Common->mempeak)
+                        Common->mempeak = Common->memusage + C_tls.mempeak ;
+                    Common->noffdiag += C_tls.noffdiag ;
+                    Common->nrealloc += C_tls.nrealloc ;
+                }
+
+                free (X_tls) ;
+                free (Iw_tls) ;
+            }
+
+            if (oom_err)
+            {
+                Common->status = KLU_OUT_OF_MEMORY ;
+                free (sing_k1_arr) ; free (sing_oc_arr) ;
+                free (lnz_arr) ;     free (unz_arr) ;
+                return ;
+            }
+
+            /* Pass C: factor any giant blocks (nk > 4096) sequentially */
+            for (Int b = 0 ; b < nblocks ; b++)
+            {
+                if (Common->halt_if_singular && b >= min_sing_blk)
+                {
+                    if (b == min_sing_blk)
+                    {
+                        Common->status = KLU_SINGULAR ;
+                        Common->numerical_rank = sing_k1_arr [b] ;
+                        Common->singular_col   = sing_oc_arr [b] ;
+                        free (sing_k1_arr) ; free (sing_oc_arr) ;
+                        free (lnz_arr) ;     free (unz_arr) ;
+                        return ;
+                    }
+                    break ;
+                }
+                Int bk1 = R [b], bk2 = R [b + 1], bnk = bk2 - bk1 ;
+                if (bnk <= 4096) continue ;
+
+                double blsize = (Lnz [b] < 0)
+                                ? (-(Common->initmem))
+                                : (Common->initmem_amd * Lnz [b] + bnk) ;
+                Numeric->LUsize [b] = KLU_kernel_factor (bnk, Ap, Ai, Ax, Q,
+                    blsize, &LUbx [b], Udiag + bk1, Llen + bk1, Ulen + bk1,
+                    Lip + bk1, Uip + bk1, Pblock, &lnz_block, &unz_block,
+                    X, Iwork, bk1, Pinv, Rs, Offp, Offi, Offx, Common) ;
+
+                if (Common->status < KLU_OK ||
+                   (Common->status == KLU_SINGULAR && Common->halt_if_singular))
+                {
+                    free (sing_k1_arr) ; free (sing_oc_arr) ;
+                    free (lnz_arr) ;     free (unz_arr) ;
+                    return ;
+                }
+                if (Common->status == KLU_SINGULAR && b < min_sing_blk)
+                {
+                    min_sing_blk    = b ;
+                    sing_k1_arr [b] = Common->numerical_rank ;
+                    sing_oc_arr [b] = Common->singular_col ;
+                }
+                lnz_arr [b] = lnz_block ;
+                unz_arr [b] = unz_block ;
+                if (Lnz [b] == EMPTY)
+                    Lnz [b] = MAX (lnz_block, unz_block) ;
+                for (Int kk = 0 ; kk < bnk ; kk++)
+                    Pnum [kk + bk1] = P [Pblock [kk] + bk1] ;
+            }
+
+            if (min_sing_blk < nblocks)
+            {
+                Common->status = KLU_SINGULAR ;
+                Common->numerical_rank = sing_k1_arr [min_sing_blk] ;
+                Common->singular_col   = sing_oc_arr [min_sing_blk] ;
+                if (Common->halt_if_singular)
+                {
+                    free (sing_k1_arr) ; free (sing_oc_arr) ;
+                    free (lnz_arr) ;     free (unz_arr) ;
+                    return ;
+                }
+            }
+
+            for (Int b = 0 ; b < nblocks ; b++)
+            {
+                lnz += lnz_arr [b] ;
+                unz += unz_arr [b] ;
+                if (R [b + 1] - R [b] > 1)
+                {
+                    max_lnz_block = MAX (max_lnz_block, lnz_arr [b]) ;
+                    max_unz_block = MAX (max_unz_block, unz_arr [b]) ;
+                }
+            }
+
+            free (sing_k1_arr) ; free (sing_oc_arr) ;
+            free (lnz_arr) ;     free (unz_arr) ;
+            goto factor_blocks_done ;
+        }
+        free (sing_k1_arr) ; free (sing_oc_arr) ;
+        free (lnz_arr) ;     free (unz_arr) ;
+        Offp [0] = 0 ;
+    }
+#endif
+
     for (block = 0 ; block < nblocks ; block++)
     {
 
@@ -339,6 +602,9 @@ static void factor2
             /* the local pivot row permutation Pblock is no longer needed */
         }
     }
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+factor_blocks_done: ;
+#endif
     ASSERT (nzoff == Offp [n]) ;
     PRINTF (("\n------------------- Off diagonal entries:\n")) ;
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
@@ -355,6 +621,9 @@ static void factor2
         Pinv [k] = EMPTY ;
     }
 #endif
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+    #pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
     for (k = 0 ; k < n ; k++)
     {
         ASSERT (Pnum [k] >= 0 && Pnum [k] < n) ;
@@ -367,10 +636,16 @@ static void factor2
     /* permute scale factors Rs according to pivotal row order */
     if (scale > 0)
     {
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+        #pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
         for (k = 0 ; k < n ; k++)
         {
             REAL (X [k]) = Rs [Pnum [k]] ;
         }
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+        #pragma omp parallel for schedule(static) if(n >= 16384)
+#endif
         for (k = 0 ; k < n ; k++)
         {
             Rs [k] = REAL (X [k]) ;
@@ -381,6 +656,9 @@ static void factor2
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
 
     /* apply the pivot row permutations to the off-diagonal entries */
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+    #pragma omp parallel for schedule(static) if(nzoff >= 16384)
+#endif
     for (p = 0 ; p < nzoff ; p++)
     {
         ASSERT (Offi [p] >= 0 && Offi [p] < n) ;

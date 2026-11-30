@@ -82,6 +82,202 @@ static Int analyze_worker       /* returns KLU_OK or < 0 if error */
     /* order each block */
     /* ---------------------------------------------------------------------- */
 
+#if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
+    if (n >= 16384 && nblocks >= 64 && ordering == 0 && !omp_in_parallel () &&
+        omp_get_max_threads () > 1)
+    {
+        int ana_t = omp_get_max_threads () ;
+        if (ana_t > 32) ana_t = 32 ;
+
+        Int *blk_nzoff   = (Int *) calloc ((size_t) nblocks, sizeof (Int)) ;
+        Int *blk_pc      = (Int *) calloc ((size_t) nblocks, sizeof (Int)) ;
+        double *blk_flp  = (double *) calloc ((size_t) nblocks, sizeof (double)) ;
+        double *blk_sym  = (double *) malloc ((size_t) nblocks * sizeof (double)) ;
+        double *blk_mem  = (double *) calloc ((size_t) nblocks, sizeof (double)) ;
+
+        if (blk_nzoff && blk_pc && blk_flp && blk_sym && blk_mem)
+        {
+            volatile int par_fail = 0 ;
+
+            #pragma omp parallel num_threads(ana_t)
+            {
+                Int Cp_tls [4097] ;
+                Int Pblk_tls [4097] ;
+                size_t ci_cap = 16384 ;
+                Int *Ci_tls = (Int *) malloc (ci_cap * sizeof (Int)) ;
+                if (!Ci_tls) __atomic_store_n (&par_fail, 1, __ATOMIC_RELAXED) ;
+
+                #pragma omp for schedule(dynamic, 256)
+                for (Int b = 0 ; b < nblocks ; b++)
+                {
+                    if (__atomic_load_n (&par_fail, __ATOMIC_RELAXED)) continue ;
+                    Int bk1 = R [b], bk2 = R [b + 1], bnk = bk2 - bk1 ;
+                    blk_sym [b] = EMPTY ;
+                    if (bnk > 4096) continue ; /* handled after parallel loop */
+
+                    if (bnk == 1)
+                    {
+                        Int oc = Qbtf [bk1] ;
+                        Int pe = Ap [oc + 1] ;
+                        Int noff = 0 ;
+                        for (Int q = Ap [oc] ; q < pe ; q++)
+                        {
+                            if (Pinv [Ai [q]] < bk1) noff++ ;
+                        }
+                        Q [bk1] = oc ;
+                        P [bk1] = Pbtf [bk1] ;
+                        Lnz [b] = 1 ;
+                        blk_nzoff [b] = noff ;
+                        blk_pc [b] = 0 ;
+                        blk_flp [b] = 0.0 ;
+                        continue ;
+                    }
+
+                    size_t max_blk_nz = 0 ;
+                    for (Int kk = bk1 ; kk < bk2 ; kk++)
+                    {
+                        Int oc = Qbtf [kk] ;
+                        max_blk_nz += (size_t) (Ap [oc + 1] - Ap [oc]) ;
+                    }
+                    if (max_blk_nz + 1 > ci_cap)
+                    {
+                        size_t ncap = (max_blk_nz + 1) * 2 ;
+                        Int *nci = (Int *) realloc (Ci_tls, ncap * sizeof (Int)) ;
+                        if (!nci)
+                        {
+                            __atomic_store_n (&par_fail, 1, __ATOMIC_RELAXED) ;
+                            continue ;
+                        }
+                        Ci_tls = nci ;
+                        ci_cap = ncap ;
+                    }
+
+                    Int bpc = 0, noff = 0 ;
+                    for (Int kk = bk1 ; kk < bk2 ; kk++)
+                    {
+                        Cp_tls [kk - bk1] = bpc ;
+                        Int oc = Qbtf [kk] ;
+                        Int pe = Ap [oc + 1] ;
+                        for (Int q = Ap [oc] ; q < pe ; q++)
+                        {
+                            Int nr = Pinv [Ai [q]] ;
+                            if (nr < bk1) noff++ ;
+                            else Ci_tls [bpc++] = nr - bk1 ;
+                        }
+                    }
+                    Cp_tls [bnk] = bpc ;
+                    blk_nzoff [b] = noff ;
+                    blk_pc [b]    = bpc ;
+
+                    if (bnk <= 3)
+                    {
+                        for (Int kk = 0 ; kk < bnk ; kk++) Pblk_tls [kk] = kk ;
+                        Lnz [b]     = (double) (bnk * (bnk + 1) / 2) ;
+                        blk_flp [b] = (double) (bnk * (bnk - 1) / 2 + (bnk - 1) * bnk * (2 * bnk - 1) / 6) ;
+                    }
+                    else
+                    {
+                        double ainfo [AMD_INFO] ;
+                        Int r_amd = AMD_order (bnk, Cp_tls, Ci_tls, Pblk_tls, NULL, ainfo) ;
+                        if (r_amd < AMD_OK)
+                        {
+                            __atomic_store_n (&par_fail, 1, __ATOMIC_RELAXED) ;
+                            continue ;
+                        }
+                        Lnz [b]     = (double) ((Int) (ainfo [AMD_LNZ]) + bnk) ;
+                        blk_flp [b] = 2.0 * ainfo [AMD_NMULTSUBS_LU] + ainfo [AMD_NDIV] ;
+                        blk_sym [b] = ainfo [AMD_SYMMETRY] ;
+                        blk_mem [b] = ainfo [AMD_MEMORY] ;
+                    }
+
+                    for (Int kk = 0 ; kk < bnk ; kk++)
+                    {
+                        Q [kk + bk1] = Qbtf [Pblk_tls [kk] + bk1] ;
+                        P [kk + bk1] = Pbtf [Pblk_tls [kk] + bk1] ;
+                    }
+                }
+
+                free (Ci_tls) ;
+            }
+
+            /* Process any giant blocks (nk > 4096) with main workspace */
+            for (Int b = 0 ; b < nblocks && !par_fail ; b++)
+            {
+                Int bk1 = R [b], bk2 = R [b + 1], bnk = bk2 - bk1 ;
+                if (bnk <= 4096) continue ;
+
+                Int bpc = 0, noff = 0 ;
+                for (Int kk = bk1 ; kk < bk2 ; kk++)
+                {
+                    Cp [kk - bk1] = bpc ;
+                    Int oc = Qbtf [kk] ;
+                    Int pe = Ap [oc + 1] ;
+                    for (Int q = Ap [oc] ; q < pe ; q++)
+                    {
+                        Int nr = Pinv [Ai [q]] ;
+                        if (nr < bk1) noff++ ;
+                        else Ci [bpc++] = nr - bk1 ;
+                    }
+                }
+                Cp [bnk] = bpc ;
+                blk_nzoff [b] = noff ;
+                blk_pc [b]    = bpc ;
+
+                double ainfo [AMD_INFO] ;
+                Int r_amd = AMD_order (bnk, Cp, Ci, Pblk, NULL, ainfo) ;
+                if (r_amd < AMD_OK)
+                {
+                    par_fail = 1 ;
+                    break ;
+                }
+                Lnz [b]     = (double) ((Int) (ainfo [AMD_LNZ]) + bnk) ;
+                blk_flp [b] = 2.0 * ainfo [AMD_NMULTSUBS_LU] + ainfo [AMD_NDIV] ;
+                blk_sym [b] = ainfo [AMD_SYMMETRY] ;
+                blk_mem [b] = ainfo [AMD_MEMORY] ;
+
+                for (Int kk = 0 ; kk < bnk ; kk++)
+                {
+                    Q [kk + bk1] = Qbtf [Pblk [kk] + bk1] ;
+                    P [kk + bk1] = Pbtf [Pblk [kk] + bk1] ;
+                }
+            }
+
+            if (!par_fail)
+            {
+                for (Int b = 0 ; b < nblocks ; b++)
+                {
+                    Int bnk = R [b + 1] - R [b] ;
+                    nzoff += blk_nzoff [b] ;
+                    lnz   += (Int) Lnz [b] ;
+                    flops += blk_flp [b] ;
+                    if (bnk > 1)
+                    {
+                        maxnz = MAX (maxnz, blk_pc [b]) ;
+                        if (bnk > 3)
+                        {
+                            Common->mempeak = MAX (Common->mempeak,
+                                Common->memusage + (size_t) blk_mem [b]) ;
+                            if (blk_pc [b] == maxnz)
+                                Symbolic->symmetry = blk_sym [b] ;
+                        }
+                    }
+                }
+                free (blk_nzoff) ; free (blk_pc) ; free (blk_flp) ;
+                free (blk_sym) ;   free (blk_mem) ;
+                Symbolic->lnz = lnz ;
+                Symbolic->unz = lnz ;
+                Symbolic->nzoff = nzoff ;
+                Symbolic->est_flops = flops ;
+                return (KLU_OK) ;
+            }
+        }
+        free (blk_nzoff) ; free (blk_pc) ; free (blk_flp) ;
+        free (blk_sym) ;   free (blk_mem) ;
+        nzoff = 0 ; lnz = 0 ; maxnz = 0 ; flops = 0 ;
+        Symbolic->symmetry = EMPTY ;
+    }
+#endif
+
     for (block = 0 ; block < nblocks ; block++)
     {
 
