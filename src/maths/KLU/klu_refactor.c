@@ -145,6 +145,63 @@ static inline void klu_scatter_sub_sorted (double * restrict Xr, const Int * res
     }
 }
 
+static inline void klu_scatter_delta_sorted
+(
+    double * restrict DX, const Int * restrict Lir,
+    const double * restrict Lx_new, const double * restrict Lx_old,
+    double u_new, double u_old, Int llen
+)
+{
+    Int p = 0 ;
+    while (p + 7 < llen)
+    {
+        Int i0 = Lir [p] ;
+        if (Lir [p + 7] - i0 == 7)
+        {
+            while (p + 31 < llen && Lir [p + 31] - Lir [p] == 31)
+            {
+                double * restrict xp = DX + Lir [p] ;
+                const double * restrict ln = Lx_new + p ;
+                const double * restrict lo = Lx_old + p ;
+                for (Int m = 0 ; m < 32 ; m++)
+                {
+                    xp [m] -= (ln [m] * u_new - lo [m] * u_old) ;
+                }
+                p += 32 ;
+            }
+            while (p + 7 < llen && Lir [p + 7] - Lir [p] == 7)
+            {
+                double * restrict xp = DX + Lir [p] ;
+                const double * restrict ln = Lx_new + p ;
+                const double * restrict lo = Lx_old + p ;
+                for (Int m = 0 ; m < 8 ; m++)
+                {
+                    xp [m] -= (ln [m] * u_new - lo [m] * u_old) ;
+                }
+                p += 8 ;
+            }
+            continue ;
+        }
+        Int i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+        Int i4 = Lir [p + 4], i5 = Lir [p + 5], i6 = Lir [p + 6], i7 = Lir [p + 7] ;
+        double x0 = DX [i0] - (Lx_new [p]     * u_new - Lx_old [p]     * u_old) ;
+        double x1 = DX [i1] - (Lx_new [p + 1] * u_new - Lx_old [p + 1] * u_old) ;
+        double x2 = DX [i2] - (Lx_new [p + 2] * u_new - Lx_old [p + 2] * u_old) ;
+        double x3 = DX [i3] - (Lx_new [p + 3] * u_new - Lx_old [p + 3] * u_old) ;
+        double x4 = DX [i4] - (Lx_new [p + 4] * u_new - Lx_old [p + 4] * u_old) ;
+        double x5 = DX [i5] - (Lx_new [p + 5] * u_new - Lx_old [p + 5] * u_old) ;
+        double x6 = DX [i6] - (Lx_new [p + 6] * u_new - Lx_old [p + 6] * u_old) ;
+        double x7 = DX [i7] - (Lx_new [p + 7] * u_new - Lx_old [p + 7] * u_old) ;
+        DX [i0] = x0 ; DX [i1] = x1 ; DX [i2] = x2 ; DX [i3] = x3 ;
+        DX [i4] = x4 ; DX [i5] = x5 ; DX [i6] = x6 ; DX [i7] = x7 ;
+        p += 8 ;
+    }
+    for ( ; p < llen ; p++)
+    {
+        DX [Lir [p]] -= (Lx_new [p] * u_new - Lx_old [p] * u_old) ;
+    }
+}
+
 /* ========================================================================== */
 /* === Three-Tier Bit-Exact Multi-Core + Incremental KLU_refactor Engine ==== */
 /* ========================================================================== */
@@ -185,6 +242,8 @@ typedef struct
     uint8_t *sep_cand ;         /* [n_sep] transient tpar dirty candidate mark (maintained 0) */
     Int *active_seps ;          /* [n_sep] compact active separator indices */
     uint32_t *sep_done ;        /* [n_sep * 16] 64B cache-line isolated epochs */
+    size_t *sep_ux_off ;        /* [n_sep + 1] offset of Ux(:, sep_cols[si]) in sep_Ux_prev */
+    double *sep_Ux_prev ;       /* last-scattered Ux snapshot on separator columns */
     Int n_active_seps ;
     Int pad_cursor [15] ;
     Int next_sep_cursor ;       /* 64B-isolated dynamic wavefront cursor */
@@ -205,10 +264,17 @@ typedef struct
     double *thr_X ;             /* [max_threads * thr_stride], maintained zeroed */
     Int *Qinv ;                 /* [n] oldcol -> k_global */
     uint8_t *is_singleton ;     /* [n] 1 iff k_global is a 1x1 singleton block */
+    uint32_t *col_block ;       /* [n] block index containing k_global */
     uint8_t *col_a_dirty ;      /* [n] maintained zeroed; 1 iff non-singleton col changed in Ax */
-    unsigned char *col_dirty_buf ; /* [n] maintained zeroed; bit0: Lx changed, bit1: Ux changed */
+    unsigned char *col_dirty_buf ; /* [n] maintained zeroed; bit0: Lx prop, bit1: Ux, bit2: Lx lubx */
     Int *L_max_row ;            /* [n] max block-local row index in L(:, k), or -1 */
     Int *L_first_dirty_row ;    /* [n] first block-local row where Lx changed, or > nk */
+    size_t *L_prev_off ;        /* [n + 1] offset of L(:, kg) in Lx_prev (n >= 100k) */
+    double *Lx_prev ;           /* [total_lnz_prev] propagated Lx snapshot for delta-update */
+    double *L_max_abs ;         /* [n + 1] max(1.0, max_p |Lx_prev_kg[p]|) stale-pivot guard */
+    size_t total_lnz_prev ;
+    int lx_prev_valid ;
+    int approx_dirty ;
     Int n_single ;
     Int *single_k1 ;            /* [n_single] */
     Int n_tasks ;
@@ -230,6 +296,9 @@ typedef struct
     unsigned long long prof_rcut_cols ;
     unsigned long long prof_val_cut_cols ;
     unsigned long long prof_sep_skip_cols ;
+    unsigned long long prof_delta_cols ;
+    unsigned long long prof_delta_up_used ;
+    unsigned long long prof_delta_up_tot ;
     double prof_t_scan ;
     double prof_t_t1 ;
     double prof_t_t2 ;
@@ -264,7 +333,7 @@ static void klu_par_sched_destroy (KLUParSched *ps)
         fprintf (stderr,
             "[KLU_PROF] n=%d nblk=%d sing=%d tasks=%d subs=%d seps=%d(nk0=%d,nsep0=%d) work=%lld "
             "calls=%llu inc=%llu zero_dirty=%llu cols_fac=%llu/%llu (%.2f%%) "
-            "rcut=%llu valcut=%llu sepskip=%llu | "
+            "rcut=%llu valcut=%llu sepskip=%llu delta=%llu(up=%llu/%llu,%.2f%%) | "
             "scan=%.3fs t1=%.3fs t2=%.3fs csr=%.3fs\n",
             (int) ps->owner_n, (int) ps->owner_nblocks, (int) ps->n_single,
             (int) ps->n_tasks, (int) ps->n_subtrees, (int) ps->n_seps,
@@ -275,6 +344,8 @@ static void klu_par_sched_destroy (KLUParSched *ps)
             ps->prof_cols_fac, ps->prof_cols_tot,
             ps->prof_cols_tot ? (100.0 * (double) ps->prof_cols_fac / (double) ps->prof_cols_tot) : 0.0,
             ps->prof_rcut_cols, ps->prof_val_cut_cols, ps->prof_sep_skip_cols,
+            ps->prof_delta_cols, ps->prof_delta_up_used, ps->prof_delta_up_tot,
+            ps->prof_delta_up_tot ? (100.0 * (double) ps->prof_delta_up_used / (double) ps->prof_delta_up_tot) : 0.0,
             ps->prof_t_scan, ps->prof_t_t1, ps->prof_t_t2, ps->prof_t_csr) ;
     }
     if (ps->seps != NULL)
@@ -288,21 +359,60 @@ static void klu_par_sched_destroy (KLUParSched *ps)
             free (ps->seps [i].sep_cand) ;
             free (ps->seps [i].active_seps) ;
             free (ps->seps [i].sep_done) ;
+            free (ps->seps [i].sep_ux_off) ;
+            free (ps->seps [i].sep_Ux_prev) ;
         }
         free (ps->seps) ;
     }
     free (ps->thr_X) ;
     free (ps->Qinv) ;
     free (ps->is_singleton) ;
+    free (ps->col_block) ;
     free (ps->col_a_dirty) ;
     free (ps->col_dirty_buf) ;
     free (ps->L_max_row) ;
     free (ps->L_first_dirty_row) ;
+    free (ps->L_prev_off) ;
+    free (ps->Lx_prev) ;
+    free (ps->L_max_abs) ;
     free (ps->single_k1) ;
     free (ps->tasks) ;
     free (ps->task_cols) ;
     free (ps->subtrees) ;
     free (ps) ;
+}
+
+static void klu_par_invalidate_lx_prev (klu_numeric *Numeric)
+{
+    if (Numeric == NULL) return ;
+    klu_par_spin_lock () ;
+    for (int i = 0 ; i < g_klu_par_len ; i++)
+    {
+        if (g_klu_par_table [i]->owner == Numeric)
+        {
+            g_klu_par_table [i]->lx_prev_valid = 0 ;
+            g_klu_par_table [i]->approx_dirty = 0 ;
+            break ;
+        }
+    }
+    klu_par_spin_unlock () ;
+}
+
+int klu_par_refactor_is_approx (klu_numeric *Numeric)
+{
+    if (Numeric == NULL) return 0 ;
+    int res = 0 ;
+    klu_par_spin_lock () ;
+    for (int i = 0 ; i < g_klu_par_len ; i++)
+    {
+        if (g_klu_par_table [i]->owner == Numeric)
+        {
+            res = g_klu_par_table [i]->approx_dirty ;
+            break ;
+        }
+    }
+    klu_par_spin_unlock () ;
+    return res ;
 }
 
 void klu_par_refactor_free (klu_numeric *Numeric)
@@ -366,6 +476,7 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
 
     ps->Qinv              = (Int *) malloc ((size_t) (n + 1) * sizeof (Int)) ;
     ps->is_singleton      = (uint8_t *) calloc ((size_t) (n + 1), sizeof (uint8_t)) ;
+    ps->col_block         = (uint32_t *) malloc ((size_t) (n + 1) * sizeof (uint32_t)) ;
     ps->col_a_dirty       = (uint8_t *) calloc ((size_t) (n + 1), sizeof (uint8_t)) ;
     ps->col_dirty_buf     = (unsigned char *) calloc ((size_t) (n + 1), sizeof (unsigned char)) ;
     ps->L_max_row         = (Int *) malloc ((size_t) (n + 1) * sizeof (Int)) ;
@@ -380,7 +491,7 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
     ps->seps              = (KLUSepSched *) calloc ((size_t) (nblocks + 1), sizeof (KLUSepSched)) ;
 
     if (ps->thr_X == NULL || ps->Qinv == NULL || ps->is_singleton == NULL ||
-        ps->col_a_dirty == NULL || ps->col_dirty_buf == NULL ||
+        ps->col_block == NULL || ps->col_a_dirty == NULL || ps->col_dirty_buf == NULL ||
         ps->L_max_row == NULL || ps->L_first_dirty_row == NULL ||
         ps->single_k1 == NULL || ps->tasks == NULL || ps->task_cols == NULL ||
         ps->subtrees == NULL || ps->seps == NULL)
@@ -405,6 +516,7 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
     for (Int b = 0 ; b < nblocks ; b++)
     {
         Int k1 = R [b], nk = R [b + 1] - k1 ;
+        for (Int k = 0 ; k < nk ; k++) ps->col_block [k1 + k] = (uint32_t) b ;
         if (nk == 1)
         {
             ps->is_singleton [k1] = 1 ;
@@ -694,6 +806,74 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
     }
     ps->li_sorted = all_sorted ;
     ps->total_work = total_work ;
+
+    int want_lx_prev = ((n >= 100000 && total_work >= 500000000LL) ||
+                        getenv ("NGSPICE_KLU_INC_REL_FORCE") != NULL) ? 1 : 0 ;
+    if (want_lx_prev)
+    {
+        ps->L_prev_off = (size_t *) malloc ((size_t) (n + 1) * sizeof (size_t)) ;
+        if (ps->L_prev_off != NULL)
+        {
+            size_t loff = 0 ;
+            for (Int b = 0 ; b < nblocks ; b++)
+            {
+                Int k1 = R [b], nk = R [b + 1] - k1 ;
+                if (nk == 1)
+                {
+                    ps->L_prev_off [k1] = loff ;
+                }
+                else
+                {
+                    for (Int k = 0 ; k < nk ; k++)
+                    {
+                        ps->L_prev_off [k1 + k] = loff ;
+                        Int llen_k = Numeric->Llen [k1 + k] ;
+                        if (llen_k > 0) loff += (size_t) llen_k ;
+                    }
+                }
+            }
+            ps->L_prev_off [n] = loff ;
+            ps->total_lnz_prev = loff ;
+            ps->Lx_prev = klu_alloc_zeroed_huge (loff > 0 ? loff : 1u) ;
+            ps->L_max_abs = (double *) malloc ((size_t) (n + 1) * sizeof (double)) ;
+            if (ps->Lx_prev == NULL || ps->L_max_abs == NULL)
+            {
+                free (ps->L_prev_off) ;
+                free (ps->Lx_prev) ;
+                free (ps->L_max_abs) ;
+                ps->L_prev_off = NULL ;
+                ps->Lx_prev = NULL ;
+                ps->L_max_abs = NULL ;
+                ps->total_lnz_prev = 0 ;
+            }
+            else
+            {
+                for (Int k = 0 ; k <= n ; k++) ps->L_max_abs [k] = 1.0 ;
+                for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+                {
+                    KLUSepSched *ss = &ps->seps [gi] ;
+                    Int k1_s = ss->k1, n_sep = ss->n_sep ;
+                    ss->sep_ux_off = (size_t *) malloc ((size_t) (n_sep + 1) * sizeof (size_t)) ;
+                    if (ss->sep_ux_off == NULL) continue ;
+                    size_t uoff = 0 ;
+                    for (Int si = 0 ; si < n_sep ; si++)
+                    {
+                        ss->sep_ux_off [si] = uoff ;
+                        Int ulen_s = Numeric->Ulen [k1_s + ss->sep_cols [si]] ;
+                        if (ulen_s > 0) uoff += (size_t) ulen_s ;
+                    }
+                    ss->sep_ux_off [n_sep] = uoff ;
+                    ss->sep_Ux_prev = klu_alloc_zeroed_huge (uoff > 0 ? uoff : 1u) ;
+                    if (ss->sep_Ux_prev == NULL)
+                    {
+                        free (ss->sep_ux_off) ;
+                        ss->sep_ux_off = NULL ;
+                    }
+                }
+            }
+        }
+    }
+
     return ps ;
 }
 
@@ -773,7 +953,9 @@ static inline int klu_par_refactor_col
     int scale_pos, int li_sorted, const Int * restrict L_max_row_blk,
     Int * restrict L_first_dirty_row_blk,
     double * restrict Udiag, double * restrict ref_inv_udiag,
-    int use_inc, const uint8_t * restrict col_a_dirty_blk, unsigned char * restrict col_dirty,
+    int use_inc, int force_full_col, int use_rel, double lx_rel, double lx_abs,
+    const double * restrict Lx_prev, const size_t * restrict L_prev_off,
+    const uint8_t * restrict col_a_dirty_blk, unsigned char * restrict col_dirty,
     double * restrict Xr,
     const Int * restrict sep_slot_1b, uint32_t * restrict sep_done,
     Int sep_up_start, uint32_t cur_epoch, Int my_sep_idx,
@@ -790,7 +972,7 @@ static inline int klu_par_refactor_col
 
     if (use_inc)
     {
-        uint8_t a_dirty = col_a_dirty_blk [k] ;
+        uint8_t a_dirty = force_full_col ? 1u : col_a_dirty_blk [k] ;
         Int t0 = ref_blk_col [k + k1], t1 = ref_blk_col [k + k1 + 1] ;
 
         if (!a_dirty && li_sorted)
@@ -878,6 +1060,8 @@ static inline int klu_par_refactor_col
                     if (L_max_row_blk [j] >= r_cut)
                     {
                         GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
+                        const double *Lx_eff = (!use_rel || Lx_prev == NULL || (col_dirty [j] & 1u) != 0)
+                            ? Lx : (Lx_prev + L_prev_off [k1 + j]) ;
                         Int lo = 0, hi = llen ;
                         while (lo < hi)
                         {
@@ -885,7 +1069,7 @@ static inline int klu_par_refactor_col
                             if (Li [mid] < r_cut) lo = mid + 1 ;
                             else hi = mid ;
                         }
-                        klu_scatter_sub_sorted (Xr, Li + lo, Lx + lo, ujk, llen - lo) ;
+                        klu_scatter_sub_sorted (Xr, Li + lo, Lx_eff + lo, ujk, llen - lo) ;
                     }
                 }
             }
@@ -965,9 +1149,10 @@ static inline int klu_par_refactor_col
         }
     }
 
-    uint64_t ux_diff = 0, lx_diff = 0 ;
+    uint64_t ux_diff = 0, lx_diff = 0, lx_lubx_diff = 0 ;
     Int fdr = nk + 1 ;
     Int fast_end = (sep_slot_1b == NULL) ? ulen : ((sep_up_start > start_up) ? sep_up_start : start_up) ;
+    int use_lx_eff = (use_inc && use_rel && Lx_prev != NULL) ? 1 : 0 ;
     if (li_sorted)
     {
         for (up = start_up ; up < fast_end ; up++)
@@ -980,7 +1165,9 @@ static inline int klu_par_refactor_col
             if (ujk != 0.0)
             {
                 GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-                klu_scatter_sub_sorted (Xr, Li, Lx, ujk, llen) ;
+                const double *Lx_s = (!use_lx_eff || (col_dirty [j] & 1u) != 0)
+                    ? Lx : (Lx_prev + L_prev_off [k1 + j]) ;
+                klu_scatter_sub_sorted (Xr, Li, Lx_s, ujk, llen) ;
             }
         }
         for (up = fast_end ; up < ulen ; up++)
@@ -1008,7 +1195,9 @@ static inline int klu_par_refactor_col
             if (ujk != 0.0)
             {
                 GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-                klu_scatter_sub_sorted (Xr, Li, Lx, ujk, llen) ;
+                const double *Lx_s = (!use_lx_eff || (col_dirty [j] & 1u) != 0)
+                    ? Lx : (Lx_prev + L_prev_off [k1 + j]) ;
+                klu_scatter_sub_sorted (Xr, Li, Lx_s, ujk, llen) ;
             }
         }
     }
@@ -1024,7 +1213,9 @@ static inline int klu_par_refactor_col
             if (ujk != 0.0)
             {
                 GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-                klu_scatter_sub (Xr, Li, Lx, ujk, llen) ;
+                const double *Lx_s = (!use_lx_eff || (col_dirty [j] & 1u) != 0)
+                    ? Lx : (Lx_prev + L_prev_off [k1 + j]) ;
+                klu_scatter_sub (Xr, Li, Lx_s, ujk, llen) ;
             }
         }
         for (up = fast_end ; up < ulen ; up++)
@@ -1052,7 +1243,9 @@ static inline int klu_par_refactor_col
             if (ujk != 0.0)
             {
                 GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-                klu_scatter_sub (Xr, Li, Lx, ujk, llen) ;
+                const double *Lx_s = (!use_lx_eff || (col_dirty [j] & 1u) != 0)
+                    ? Lx : (Lx_prev + L_prev_off [k1 + j]) ;
+                klu_scatter_sub (Xr, Li, Lx_s, ujk, llen) ;
             }
         }
     }
@@ -1079,7 +1272,31 @@ static inline int klu_par_refactor_col
         {
             const Int * restrict Lir = Li ;
             double * restrict Lxr = Lx ;
-            if (use_inc)
+            if (use_lx_eff)
+            {
+                const double * restrict lprev_k = Lx_prev + L_prev_off [k1 + k] ;
+                for (p = 0 ; p < llen ; p++)
+                {
+                    Int i = Lir [p] ;
+                    double nl = Xr [i] * inv_ukk ;
+                    Xr [i] = 0.0 ;
+                    double old_lubx = Lxr [p] ;
+                    Lxr [p] = nl ;
+                    lx_lubx_diff |= (klu_dbl_bits (nl) ^ klu_dbl_bits (old_lubx)) ;
+                    double pl = lprev_k [p] ;
+                    uint64_t dp = klu_dbl_bits (nl) ^ klu_dbl_bits (pl) ;
+                    if (dp != 0)
+                    {
+                        if (fdr > nk) fdr = i ;
+                        if (!(fabs (nl - pl) <= lx_rel * fabs (pl) + lx_abs))
+                        {
+                            lx_diff = 1u ;
+                        }
+                    }
+                }
+                if (lx_diff == 0) fdr = nk + 1 ;
+            }
+            else if (use_inc)
             {
                 for (p = 0 ; p + 3 < llen ; p += 4)
                 {
@@ -1162,11 +1379,13 @@ static inline int klu_par_refactor_col
     int ret_changed = 1 ;
     if (use_inc)
     {
-        /* Theorem 5 (Exact Value-Change Cutoff):
-         * Downstream columns m > k ONLY read L(:, k) (never Ux or Udiag), so bit 0
-         * propagates iff lx_diff != 0; bit 1 triggers Ux_csr copy iff ux_diff != 0! */
+        /* Theorem 5 (Value-Change Cutoff):
+         * Downstream columns m > k ONLY read L(:, k): bit 0 propagates + syncs Lx_prev + Lx_csr;
+         * bit 1 triggers Ux_csr copy; bit 2 triggers Lx_csr copy on sub-threshold LUbx update. */
         L_first_dirty_row_blk [k] = fdr ;
-        unsigned char dflags = ((lx_diff != 0) ? 1u : 0u) | ((ux_diff != 0) ? 2u : 0u) ;
+        unsigned char dflags = ((lx_diff != 0) ? 1u : 0u)
+                             | ((ux_diff != 0) ? 2u : 0u)
+                             | ((lx_diff == 0 && lx_lubx_diff != 0) ? 4u : 0u) ;
         col_dirty [k] = dflags ;
         if (lx_diff == 0 && val_cut_p != NULL) (*val_cut_p)++ ;
         ret_changed = (dflags != 0) ? 1 : 0 ;
@@ -1177,6 +1396,295 @@ static inline int klu_par_refactor_col
         __atomic_store_n (&sep_done [(size_t) my_sep_idx * 16u], cur_epoch, __ATOMIC_RELEASE) ;
     }
     return ret_changed ;
+}
+
+/* Sparse Schur-Complement Delta-Update for Tier-2 Separator Columns (!a_dirty_b[k] && li_sorted):
+ * Accumulates DX = X_new - X_old in Xr with zero-drift Ux_prev_k domino cutoff! */
+static inline int klu_par_refactor_col_delta
+(
+    Int k, Int nk, Int k1, Unit *LU,
+    const Int *Lip, const Int *Llen, const Int *Uip, const Int *Ulen,
+    const Int * restrict ref_blk_col, const Int * restrict ref_blk_p, const Int * restrict ref_blk_row,
+    const Int * restrict Ai, const double * restrict Az_eff, const double * restrict invRs,
+    int scale_pos, const Int * restrict L_max_row_blk, Int * restrict L_first_dirty_row_blk,
+    double * restrict Udiag, double * restrict ref_inv_udiag,
+    double lx_rel, double lx_abs,
+    const double * restrict Lx_prev, const size_t * restrict L_prev_off,
+    const double * restrict L_max_abs_blk, double * restrict Ux_prev_k,
+    const uint8_t * restrict col_a_dirty_blk, unsigned char * restrict col_dirty,
+    double * restrict Xr,
+    const Int * restrict sep_slot_1b, uint32_t * restrict sep_done,
+    Int sep_up_start, uint32_t cur_epoch, Int my_sep_idx,
+    int halt_if_sing, volatile int *abort_sing_p, Int *min_sing_col, int *has_nan_p,
+    unsigned long long *rcut_cnt_p, unsigned long long *val_cut_p, unsigned long long *sep_skip_p,
+    unsigned long long *delta_cols_p, unsigned long long *delta_up_used_p, unsigned long long *delta_up_tot_p
+)
+{
+    Int *Ui, *Li ;
+    double *Ux, *Lx ;
+    Int ulen, llen, p, up ;
+    (void) L_max_abs_blk ;
+    GET_POINTER (LU, Uip, Ulen, Ui, Ux, k, ulen) ;
+
+    double ukk_old = Udiag [k + k1] ;
+    if (ukk_old == 0.0 || SCALAR_IS_NAN (ukk_old))
+    {
+        int rc_fb = klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
+            ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+            scale_pos, 1, L_max_row_blk, L_first_dirty_row_blk, Udiag, ref_inv_udiag,
+            1, 1, 1, lx_rel, lx_abs, Lx_prev, L_prev_off, col_a_dirty_blk, col_dirty, Xr,
+            sep_slot_1b, sep_done, sep_up_start, cur_epoch, my_sep_idx,
+            halt_if_sing, abort_sing_p, min_sing_col, has_nan_p,
+            rcut_cnt_p, val_cut_p, sep_skip_p) ;
+        if (ulen > 0) memcpy (Ux_prev_k, Ux, (size_t) ulen * sizeof (double)) ;
+        return rc_fb ;
+    }
+
+    Int fast_end = (sep_up_start < ulen) ? sep_up_start : ulen ;
+    int any_scatter = 0 ;
+    unsigned char ux_changed = 0 ;
+    unsigned long long up_used = 0 ;
+    double abs_ukk_old = fabs (ukk_old) ;
+    double ux_zero_tol = 1.0e-10 * abs_ukk_old ;
+
+    for (up = 0 ; up < fast_end ; up++)
+    {
+        Int j = Ui [up] ;
+        double du = Xr [j] ;
+        unsigned char dj = col_dirty [j] & 1u ;
+        if ((dj == 0) & (du == 0.0)) continue ;
+        Xr [j] = 0.0 ;
+        double u_true = Ux [up] + du ;
+        if (du != 0.0)
+        {
+            Ux [up] = u_true ;
+            ux_changed = 2u ;
+        }
+        double u_scat_old = Ux_prev_k [up] ;
+        if (dj == 0)
+        {
+            double du_scat = u_true - u_scat_old ;
+            if (fabs (du_scat) <= lx_rel * fabs (u_scat_old) + ux_zero_tol)
+            {
+                continue ;
+            }
+            Ux_prev_k [up] = u_true ;
+            Int *Li_j, llen_j ;
+            double *Lx_dummy ;
+            GET_POINTER (LU, Lip, Llen, Li_j, Lx_dummy, j, llen_j) ;
+            (void) Lx_dummy ;
+            if (llen_j > 0)
+            {
+                klu_scatter_sub_sorted (Xr, Li_j, Lx_prev + L_prev_off [k1 + j], du_scat, llen_j) ;
+                any_scatter = 1 ;
+                up_used++ ;
+            }
+        }
+        else
+        {
+            Ux_prev_k [up] = u_true ;
+            if (u_true != 0.0 || u_scat_old != 0.0)
+            {
+                Int *Li_j, llen_j ;
+                double *Lx_j ;
+                GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, llen_j) ;
+                if (llen_j > 0)
+                {
+                    klu_scatter_delta_sorted (Xr, Li_j, Lx_j, Lx_prev + L_prev_off [k1 + j],
+                                              u_true, u_scat_old, llen_j) ;
+                    any_scatter = 1 ;
+                    up_used++ ;
+                }
+            }
+        }
+    }
+
+    for (up = fast_end ; up < ulen ; up++)
+    {
+        Int j = Ui [up] ;
+        Int sl = sep_slot_1b [j] ;
+        if (sl > 0)
+        {
+            const uint32_t *flagp = &sep_done [(size_t) (sl - 1) * 16u] ;
+            uint32_t sp_cnt = 0 ;
+            while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
+            {
+#if defined(__x86_64__)
+                __builtin_ia32_pause () ;
+#endif
+#if defined(__linux__)
+                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
+#endif
+            }
+        }
+        double du = Xr [j] ;
+        unsigned char dj = col_dirty [j] & 1u ;
+        if ((dj == 0) & (du == 0.0)) continue ;
+        Xr [j] = 0.0 ;
+        double u_true = Ux [up] + du ;
+        if (du != 0.0)
+        {
+            Ux [up] = u_true ;
+            ux_changed = 2u ;
+        }
+        double u_scat_old = Ux_prev_k [up] ;
+        if (dj == 0)
+        {
+            double du_scat = u_true - u_scat_old ;
+            if (fabs (du_scat) <= lx_rel * fabs (u_scat_old) + ux_zero_tol)
+            {
+                continue ;
+            }
+            Ux_prev_k [up] = u_true ;
+            Int *Li_j, llen_j ;
+            double *Lx_dummy ;
+            GET_POINTER (LU, Lip, Llen, Li_j, Lx_dummy, j, llen_j) ;
+            (void) Lx_dummy ;
+            if (llen_j > 0)
+            {
+                klu_scatter_sub_sorted (Xr, Li_j, Lx_prev + L_prev_off [k1 + j], du_scat, llen_j) ;
+                any_scatter = 1 ;
+                up_used++ ;
+            }
+        }
+        else
+        {
+            Ux_prev_k [up] = u_true ;
+            if (u_true != 0.0 || u_scat_old != 0.0)
+            {
+                Int *Li_j, llen_j ;
+                double *Lx_j ;
+                GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, llen_j) ;
+                if (llen_j > 0)
+                {
+                    klu_scatter_delta_sorted (Xr, Li_j, Lx_j, Lx_prev + L_prev_off [k1 + j],
+                                              u_true, u_scat_old, llen_j) ;
+                    any_scatter = 1 ;
+                    up_used++ ;
+                }
+            }
+        }
+    }
+
+    if (!any_scatter)
+    {
+        L_first_dirty_row_blk [k] = nk + 1 ;
+        col_dirty [k] = ux_changed ;
+        if (ux_changed == 0 && sep_skip_p != NULL) (*sep_skip_p)++ ;
+        if (my_sep_idx >= 0)
+        {
+            __atomic_store_n (&sep_done [(size_t) my_sep_idx * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+        }
+        return (ux_changed != 0) ? 1 : 0 ;
+    }
+
+    if (delta_cols_p != NULL)
+    {
+        (*delta_cols_p)++ ;
+        (*delta_up_used_p) += up_used ;
+        (*delta_up_tot_p) += (unsigned long long) ulen ;
+    }
+
+    double dukk = Xr [k] ;
+    Xr [k] = 0.0 ;
+    double ukk_new = ukk_old + dukk ;
+    GET_POINTER (LU, Lip, Llen, Li, Lx, k, llen) ;
+
+    /* Guard against near-singular pivot cancellation: recompute single column directly */
+    if (ukk_new == 0.0 || SCALAR_IS_NAN (ukk_new) || fabs (ukk_new) < 1.0e-2 * abs_ukk_old)
+    {
+        for (p = 0 ; p < llen ; p++) Xr [Li [p]] = 0.0 ;
+        int rc_fb = klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
+            ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+            scale_pos, 1, L_max_row_blk, L_first_dirty_row_blk, Udiag, ref_inv_udiag,
+            1, 1, 1, lx_rel, lx_abs, Lx_prev, L_prev_off, col_a_dirty_blk, col_dirty, Xr,
+            sep_slot_1b, sep_done, ulen, cur_epoch, my_sep_idx,
+            halt_if_sing, abort_sing_p, min_sing_col, has_nan_p,
+            rcut_cnt_p, val_cut_p, sep_skip_p) ;
+        if (ulen > 0) memcpy (Ux_prev_k, Ux, (size_t) ulen * sizeof (double)) ;
+        return rc_fb ;
+    }
+
+    unsigned char lx_prop_changed = 0 ;
+    unsigned char lx_lubx_changed = 0 ;
+    Int fdr = nk + 1 ;
+    const Int * restrict Lir = Li ;
+    double * restrict Lxr = Lx ;
+    const double * restrict lprev_k = Lx_prev + L_prev_off [k1 + k] ;
+
+    if (dukk == 0.0)
+    {
+        double inv_ukk = (ref_inv_udiag != NULL && ref_inv_udiag [k + k1] != 0.0)
+            ? ref_inv_udiag [k + k1] : (1.0 / ukk_old) ;
+        Int first_mod_p = llen ;
+        for (p = 0 ; p < llen ; p++)
+        {
+            Int i = Lir [p] ;
+            double dx = Xr [i] ;
+            if (dx == 0.0) continue ;
+            if (first_mod_p == llen) first_mod_p = p ;
+            Xr [i] = 0.0 ;
+            double nl = Lxr [p] + dx * inv_ukk ;
+            Lxr [p] = nl ;
+            lx_lubx_changed = 4u ;
+            double pl = lprev_k [p] ;
+            if (fdr > nk && klu_dbl_bits (nl) != klu_dbl_bits (pl)) fdr = i ;
+            if (!(fabs (nl - pl) <= lx_rel * fabs (pl) + lx_abs))
+            {
+                lx_prop_changed = 1u ;
+            }
+        }
+        if (lx_prop_changed)
+        {
+            for (Int q = 0 ; q < first_mod_p ; q++)
+            {
+                if (klu_dbl_bits (Lxr [q]) != klu_dbl_bits (lprev_k [q]))
+                {
+                    fdr = Lir [q] ;
+                    break ;
+                }
+            }
+        }
+        else
+        {
+            fdr = nk + 1 ;
+        }
+    }
+    else
+    {
+        Udiag [k + k1] = ukk_new ;
+        double inv_ukk = 1.0 / ukk_new ;
+        if (ref_inv_udiag != NULL) ref_inv_udiag [k + k1] = inv_ukk ;
+        for (p = 0 ; p < llen ; p++)
+        {
+            Int i = Lir [p] ;
+            double dx = Xr [i] ;
+            Xr [i] = 0.0 ;
+            double old_lubx = Lxr [p] ;
+            double nl = (old_lubx * ukk_old + dx) * inv_ukk ;
+            Lxr [p] = nl ;
+            if (klu_dbl_bits (nl) != klu_dbl_bits (old_lubx)) lx_lubx_changed = 4u ;
+            double pl = lprev_k [p] ;
+            if (fdr > nk && klu_dbl_bits (nl) != klu_dbl_bits (pl)) fdr = i ;
+            if (!(fabs (nl - pl) <= lx_rel * fabs (pl) + lx_abs))
+            {
+                lx_prop_changed = 1u ;
+            }
+        }
+        if (!lx_prop_changed) fdr = nk + 1 ;
+    }
+
+    L_first_dirty_row_blk [k] = fdr ;
+    unsigned char dflags = lx_prop_changed | ux_changed
+                         | ((lx_prop_changed == 0) ? lx_lubx_changed : 0u) ;
+    col_dirty [k] = dflags ;
+    if (lx_prop_changed == 0 && val_cut_p != NULL) (*val_cut_p)++ ;
+
+    if (my_sep_idx >= 0)
+    {
+        __atomic_store_n (&sep_done [(size_t) my_sep_idx * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+    }
+    return (dflags != 0) ? 1 : 0 ;
 }
 
 static Int klu_refactor_parallel_exec
@@ -1193,6 +1701,35 @@ static Int klu_refactor_parallel_exec
     int halt_if_sing = Common->halt_if_singular ? 1 : 0 ;
     int use_inc = (use_partial && !inc_disabled && ps->can_fast_off &&
                    Numeric->ref_az_prev != NULL && Numeric->ref_dirty != NULL) ? 1 : 0 ;
+
+    double rel_tol = 0.0 ;
+    if ((n >= 100000 && ps->total_work >= 500000000LL) ||
+        getenv ("NGSPICE_KLU_INC_REL_FORCE") != NULL)
+    {
+        const char *rel_env = getenv ("NGSPICE_KLU_INC_REL") ;
+        rel_tol = (rel_env != NULL) ? strtod (rel_env, NULL) : 2.0e-4 ;
+        if (rel_tol < 0.0) rel_tol = 0.0 ;
+    }
+    int want_rel = (rel_tol > 0.0 && ps->Lx_prev != NULL && ps->L_prev_off != NULL &&
+                    ps->L_max_abs != NULL) ? 1 : 0 ;
+    if (use_inc && want_rel && !ps->lx_prev_valid)
+    {
+        /* Populate Lx_prev & sep_Ux_prev cleanly via one full parallel refactor */
+        use_inc = 0 ;
+    }
+    int use_rel = (use_inc && want_rel) ? 1 : 0 ;
+    double az_rel = 0.25 * rel_tol ;
+    double lx_rel = rel_tol ;
+    double lx_abs = 1.0e-13 ;
+    if (use_rel)
+    {
+        const char *azr_env = getenv ("NGSPICE_KLU_INC_AZ_REL") ;
+        const char *lxr_env = getenv ("NGSPICE_KLU_INC_LX_REL") ;
+        const char *lxa_env = getenv ("NGSPICE_KLU_INC_LX_ABS") ;
+        if (azr_env != NULL) az_rel = strtod (azr_env, NULL) ;
+        if (lxr_env != NULL) lx_rel = strtod (lxr_env, NULL) ;
+        if (lxa_env != NULL) lx_abs = strtod (lxa_env, NULL) ;
+    }
 
     double *Rs = Numeric->Rs ;
     double *Xwork = (double *) Numeric->Xwork ;
@@ -1229,6 +1766,9 @@ static Int klu_refactor_parallel_exec
     unsigned long long rcut_cols = 0 ;
     unsigned long long valcut_cols = 0 ;
     unsigned long long sepskip_cols = 0 ;
+    unsigned long long delta_cols = 0 ;
+    unsigned long long delta_up_used = 0 ;
+    unsigned long long delta_up_tot = 0 ;
     volatile int abort_sing = 0 ;
     KLUSolveSched *solve_sched = klu_solve_sched_get (Numeric) ;
 
@@ -1238,7 +1778,7 @@ static Int klu_refactor_parallel_exec
 
     #pragma omp parallel num_threads(eff_threads) \
         reduction(min:min_sing_col) \
-        reduction(+:rcut_cols, valcut_cols, sepskip_cols)
+        reduction(+:rcut_cols, valcut_cols, sepskip_cols, delta_cols, delta_up_used, delta_up_tot)
     {
         int tid = omp_get_thread_num () ;
         double * restrict Xr = ps->thr_X + (size_t) tid * ps->thr_stride ;
@@ -1246,10 +1786,11 @@ static Int klu_refactor_parallel_exec
         if (use_inc)
         {
             /* Fast streaming 64-bit IEEE-754 dirty scan over contiguous CSC columns of Az,
-             * fused with Offx (+ Offx_csr) and 1x1 singleton updates!
+             * fused with bounded-drift row-scaled tolerance, Offx (+ Offx_csr), and singletons!
              * Invariant: col_a_dirty[0..n-1] and col_dirty_buf[0..n-1] are all zero on entry! */
             const uint64_t * restrict Az_u64 = (const uint64_t *) Az ;
             uint64_t * restrict prev_u64 = (uint64_t *) Numeric->ref_az_prev ;
+            const double * restrict prev_dbl = Numeric->ref_az_prev ;
             const Int * restrict Qinv = ps->Qinv ;
             const uint8_t * restrict is_sing = ps->is_singleton ;
             uint8_t * restrict col_a_dirty = ps->col_a_dirty ;
@@ -1269,6 +1810,23 @@ static Int klu_refactor_parallel_exec
                 if (diff == 0)
                 {
                     continue ;
+                }
+
+                if (use_rel)
+                {
+                    int sig_dirty = 0 ;
+                    for (Int p = p0 ; p < p1 ; p++)
+                    {
+                        if (Az_u64 [p] == prev_u64 [p]) continue ;
+                        double a = Az [p], b = prev_dbl [p] ;
+                        double da = fabs (a - b), pa = fabs (b) ;
+                        if (!(da <= az_rel * pa))
+                        {
+                            sig_dirty = 1 ;
+                            break ;
+                        }
+                    }
+                    if (!sig_dirty) continue ;
                 }
 
                 for (Int p = p0 ; p < p1 ; p++)
@@ -1334,58 +1892,249 @@ static Int klu_refactor_parallel_exec
 
             if (prof && tid == 0) t_p1 = omp_get_wtime () ;
 
-            /* Zero non-singleton columns changed -> LUbx, Lx_csr, Ux_csr 100% bit-identical! */
+            /* Zero non-singleton columns changed -> LUbx, Lx_prev, Lx_csr, Ux_csr unchanged! */
             if (shared_block_dirty > 0)
             {
-                unsigned char * restrict all_dirty = ps->col_dirty_buf ;
-                const Int * restrict L_max_row = ps->L_max_row ;
-                Int * restrict L_fdr = ps->L_first_dirty_row ;
-                Int my_ft1 = 0 ;
-                Int my_ft2 = 0 ;
-
-                /* Tier 1: LPT-scheduled independent blocks & subtrees with O(cnt) clean-skip */
-                #pragma omp for schedule(dynamic, 1) nowait
-                for (Int ti = 0 ; ti < ps->n_tasks ; ti++)
+                if (use_rel && (long long) shared_block_dirty * 32LL > (long long) n)
                 {
-                    if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
-                        continue ;
-                    KLUParTask wt = ps->tasks [ti] ;
-                    if (wt.kind == 0)
+                    /* Global ramp / dt change (>3.125% dirty): refresh exact LU + Lx_prev + sep_Ux_prev + CSR */
+                    #pragma omp for schedule(static) nowait
+                    for (Int p = 0 ; p < nz ; p++) Numeric->ref_az_prev [p] = Az [p] ;
+
+                    if (scale_pos)
                     {
-                        Int k1 = wt.k1, nk = wt.col_len ;
-                        if (memchr (col_a_dirty + k1, 1, (size_t) nk) == NULL)
-                            continue ;
-                        Unit *LU = LUbx [wt.block] ;
-                        const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
-                        const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
-                        unsigned char * restrict col_dirty = all_dirty + k1 ;
-                        const uint8_t * restrict a_dirty_b = col_a_dirty + k1 ;
-                        const Int * restrict lmax_b = L_max_row + k1 ;
-                        Int * restrict lfdr_b = L_fdr + k1 ;
-                        for (Int k = 0 ; k < nk ; k++)
+                        #pragma omp for schedule(static) nowait
+                        for (Int p = 0 ; p < npoff ; p++)
                         {
-                            if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
-                            my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
-                                ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
-                                scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
-                                1, a_dirty_b, col_dirty, Xr,
-                                NULL, NULL, 0, cur_epoch, -1,
-                                halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
-                                prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, NULL) ;
+                            Int idx = ref_off_p [p] ;
+                            Offx [p] = Az [idx] * invRs [Ai [idx]] ;
                         }
                     }
-                    else if (wt.kind == 1)
+                    else
                     {
-                        Int k_lo = R [wt.block], k_hi = R [wt.k1] ;
-                        if (k_hi <= k_lo || memchr (col_a_dirty + k_lo, 1, (size_t) (k_hi - k_lo)) == NULL)
-                            continue ;
-                        for (Int b = wt.block ; b < wt.k1 ; b++)
+                        #pragma omp for schedule(static) nowait
+                        for (Int p = 0 ; p < npoff ; p++) Offx [p] = Az [ref_off_p [p]] ;
+                    }
+
+                    #pragma omp for schedule(static) nowait
+                    for (Int s = 0 ; s < ps->n_single ; s++)
+                    {
+                        Int k1 = ps->single_k1 [s] ;
+                        Int t0 = ref_blk_col [k1], t1 = ref_blk_col [k1 + 1] ;
+                        double sv = 0.0 ;
+                        if (scale_pos)
                         {
-                            Int k1 = R [b], nk = R [b + 1] - k1 ;
-                            if (nk <= 1) continue ;
-                            if (memchr (col_a_dirty + k1, 1, (size_t) nk) == NULL) continue ;
-                            if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
-                            Unit *LU = LUbx [b] ;
+                            for (Int p = t0 ; p < t1 ; p++)
+                            {
+                                Int idx = ref_blk_p [p] ;
+                                sv = Az [idx] * invRs [Ai [idx]] ;
+                            }
+                        }
+                        else
+                        {
+                            for (Int p = t0 ; p < t1 ; p++) sv = Az [ref_blk_p [p]] ;
+                        }
+                        Udiag [k1] = sv ;
+                        if (ref_inv_udiag != NULL)
+                            ref_inv_udiag [k1] = (sv != 0.0) ? (1.0 / sv) : 0.0 ;
+                        if (SCALAR_IS_NAN (sv)) __atomic_store_n (&shared_bad, 1, __ATOMIC_RELAXED) ;
+                    }
+
+                    #pragma omp for schedule(static)
+                    for (Int k = 0 ; k < n ; k++) col_a_dirty [k] = 0 ;
+
+                    const Int * restrict L_max_row = ps->L_max_row ;
+                    Int my_ft1 = 0 ;
+                    #pragma omp for schedule(dynamic, 1)
+                    for (Int ti = 0 ; ti < ps->n_tasks ; ti++)
+                    {
+                        if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) continue ;
+                        KLUParTask wt = ps->tasks [ti] ;
+                        if (wt.kind == 0)
+                        {
+                            Int k1 = wt.k1, nk = wt.col_len ;
+                            Unit *LU = LUbx [wt.block] ;
+                            const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
+                            const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
+                            const Int * restrict lmax_b = L_max_row + k1 ;
+                            for (Int k = 0 ; k < nk ; k++)
+                            {
+                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                                    scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
+                                    0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
+                                    NULL, NULL, 0, cur_epoch, -1,
+                                    halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                    NULL, NULL, NULL) ;
+                            }
+                        }
+                        else if (wt.kind == 1)
+                        {
+                            for (Int b = wt.block ; b < wt.k1 ; b++)
+                            {
+                                Int k1 = R [b], nk = R [b + 1] - k1 ;
+                                if (nk <= 1) continue ;
+                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                Unit *LU = LUbx [b] ;
+                                const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
+                                const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
+                                const Int * restrict lmax_b = L_max_row + k1 ;
+                                for (Int k = 0 ; k < nk ; k++)
+                                {
+                                    if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                    my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                        ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                                        scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
+                                        0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
+                                        NULL, NULL, 0, cur_epoch, -1,
+                                        halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                        NULL, NULL, NULL) ;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Int k1 = wt.k1, nk = R [wt.block + 1] - k1 ;
+                            Unit *LU = LUbx [wt.block] ;
+                            const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
+                            const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
+                            const Int * restrict lmax_b = L_max_row + k1 ;
+                            const Int *cols = ps->task_cols + wt.col_start ;
+                            for (Int ci = 0 ; ci < wt.col_len ; ci++)
+                            {
+                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                my_ft1 += klu_par_refactor_col (cols [ci], nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                                    scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
+                                    0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
+                                    NULL, NULL, 0, cur_epoch, -1,
+                                    halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                    NULL, NULL, NULL) ;
+                            }
+                        }
+                    }
+                    if (my_ft1 > 0)
+                        __atomic_fetch_add (&shared_factored_t1, my_ft1, __ATOMIC_RELAXED) ;
+                    if (prof && tid == 0) t_p2 = omp_get_wtime () ;
+
+                    Int my_ft2 = 0 ;
+                    for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+                    {
+                        KLUSepSched *ss = &ps->seps [gi] ;
+                        Int k1 = ss->k1, nk = ss->nk, n_sep = ss->n_sep ;
+                        Unit *LU = LUbx [ss->block] ;
+                        const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
+                        const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
+                        const Int * restrict lmax_b = L_max_row + k1 ;
+                        #pragma omp single
+                        {
+                            ss->next_sep_cursor = 0 ;
+                            ss->n_active_seps = n_sep ;
+                        }
+                        for (;;)
+                        {
+                            Int si = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
+                            if (si >= n_sep) break ;
+                            if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
+                            {
+                                __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+                                continue ;
+                            }
+                            my_ft2 += klu_par_refactor_col (ss->sep_cols [si], nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                                scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
+                                0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
+                                ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
+                                cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                NULL, NULL, NULL) ;
+                        }
+                        #pragma omp barrier
+                    }
+                    if (my_ft2 > 0)
+                        __atomic_fetch_add (&shared_factored_t2, my_ft2, __ATOMIC_RELAXED) ;
+                    if (prof && tid == 0) t_p3 = omp_get_wtime () ;
+
+                    if (!(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+                    {
+                        if (solve_sched != NULL) klu_solve_sched_update_omp (solve_sched, Numeric) ;
+                        if (ps->Lx_prev != NULL && !__atomic_load_n (&shared_bad, __ATOMIC_RELAXED))
+                        {
+                            const uint32_t * restrict col_blk = ps->col_block ;
+                            const size_t * restrict loff_arr = ps->L_prev_off ;
+                            double * restrict lx_prev_arr = ps->Lx_prev ;
+                            double * restrict lmax_abs_arr = ps->L_max_abs ;
+                            #pragma omp for schedule(static, 1024) nowait
+                            for (Int kg = 0 ; kg < n ; kg++)
+                            {
+                                if (is_sing [kg]) { lmax_abs_arr [kg] = 1.0 ; continue ; }
+                                Int b = (Int) col_blk [kg] ;
+                                Int k1 = R [b], kc = kg - k1 ;
+                                const Int *Lip_b = Numeric->Lip + k1, *Llen_b = Numeric->Llen + k1 ;
+                                Unit *LU_b = LUbx [b] ;
+                                Int *Li_c, llen_c ;
+                                double *Lx_c ;
+                                GET_POINTER (LU_b, Lip_b, Llen_b, Li_c, Lx_c, kc, llen_c) ;
+                                (void) Li_c ;
+                                double lmx = 1.0 ;
+                                if (llen_c > 0)
+                                {
+                                    memcpy (lx_prev_arr + loff_arr [kg], Lx_c, (size_t) llen_c * sizeof (double)) ;
+                                    for (Int pm = 0 ; pm < llen_c ; pm++)
+                                    {
+                                        double av = fabs (Lx_c [pm]) ;
+                                        if (av > lmx) lmx = av ;
+                                    }
+                                }
+                                lmax_abs_arr [kg] = lmx ;
+                            }
+                            for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+                            {
+                                KLUSepSched *ss = &ps->seps [gi] ;
+                                if (ss->sep_Ux_prev == NULL || ss->sep_ux_off == NULL) continue ;
+                                Int k1_s = ss->k1, n_sep_s = ss->n_sep ;
+                                const Int *Uip_s = Numeric->Uip + k1_s, *Ulen_s = Numeric->Ulen + k1_s ;
+                                Unit *LU_s = LUbx [ss->block] ;
+                                #pragma omp for schedule(static, 64) nowait
+                                for (Int si = 0 ; si < n_sep_s ; si++)
+                                {
+                                    Int sk = ss->sep_cols [si], ulen_s ;
+                                    Int *Ui_s ;
+                                    double *Ux_s ;
+                                    GET_POINTER (LU_s, Uip_s, Ulen_s, Ui_s, Ux_s, sk, ulen_s) ;
+                                    (void) Ui_s ;
+                                    if (ulen_s > 0)
+                                        memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
+                                                (size_t) ulen_s * sizeof (double)) ;
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    unsigned char * restrict all_dirty = ps->col_dirty_buf ;
+                    const Int * restrict L_max_row = ps->L_max_row ;
+                    Int * restrict L_fdr = ps->L_first_dirty_row ;
+                    const double * restrict Az_eff = use_rel ? Numeric->ref_az_prev : Az ;
+                    const double * restrict lx_prev_arr = use_rel ? ps->Lx_prev : NULL ;
+                    const size_t * restrict loff_arr = use_rel ? ps->L_prev_off : NULL ;
+                    Int my_ft1 = 0 ;
+                    Int my_ft2 = 0 ;
+
+                    /* Tier 1: LPT-scheduled independent blocks & subtrees with O(cnt) clean-skip */
+                    #pragma omp for schedule(dynamic, 1) nowait
+                    for (Int ti = 0 ; ti < ps->n_tasks ; ti++)
+                    {
+                        if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
+                            continue ;
+                        KLUParTask wt = ps->tasks [ti] ;
+                        if (wt.kind == 0)
+                        {
+                            Int k1 = wt.k1, nk = wt.col_len ;
+                            if (memchr (col_a_dirty + k1, 1, (size_t) nk) == NULL)
+                                continue ;
+                            Unit *LU = LUbx [wt.block] ;
                             const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
                             const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
                             unsigned char * restrict col_dirty = all_dirty + k1 ;
@@ -1396,182 +2145,281 @@ static Int klu_refactor_parallel_exec
                             {
                                 if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
                                 my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
-                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
                                     scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
-                                    1, a_dirty_b, col_dirty, Xr,
+                                    1, 0, use_rel, lx_rel, lx_abs, lx_prev_arr, loff_arr,
+                                    a_dirty_b, col_dirty, Xr,
                                     NULL, NULL, 0, cur_epoch, -1,
                                     halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
                                     prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, NULL) ;
                             }
                         }
+                        else if (wt.kind == 1)
+                        {
+                            Int k_lo = R [wt.block], k_hi = R [wt.k1] ;
+                            if (k_hi <= k_lo || memchr (col_a_dirty + k_lo, 1, (size_t) (k_hi - k_lo)) == NULL)
+                                continue ;
+                            for (Int b = wt.block ; b < wt.k1 ; b++)
+                            {
+                                Int k1 = R [b], nk = R [b + 1] - k1 ;
+                                if (nk <= 1) continue ;
+                                if (memchr (col_a_dirty + k1, 1, (size_t) nk) == NULL) continue ;
+                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                Unit *LU = LUbx [b] ;
+                                const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
+                                const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
+                                unsigned char * restrict col_dirty = all_dirty + k1 ;
+                                const uint8_t * restrict a_dirty_b = col_a_dirty + k1 ;
+                                const Int * restrict lmax_b = L_max_row + k1 ;
+                                Int * restrict lfdr_b = L_fdr + k1 ;
+                                for (Int k = 0 ; k < nk ; k++)
+                                {
+                                    if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                    my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                        ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+                                        scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
+                                        1, 0, use_rel, lx_rel, lx_abs, lx_prev_arr, loff_arr,
+                                        a_dirty_b, col_dirty, Xr,
+                                        NULL, NULL, 0, cur_epoch, -1,
+                                        halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                        prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, NULL) ;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Int k1 = wt.k1 ;
+                            Int nk = R [wt.block + 1] - k1 ;
+                            Unit *LU = LUbx [wt.block] ;
+                            const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
+                            const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
+                            unsigned char * restrict col_dirty = all_dirty + k1 ;
+                            const uint8_t * restrict a_dirty_b = col_a_dirty + k1 ;
+                            const Int * restrict lmax_b = L_max_row + k1 ;
+                            Int * restrict lfdr_b = L_fdr + k1 ;
+                            uint8_t *sep_cand = (wt.sep_idx >= 0) ? ps->seps [wt.sep_idx].sep_cand : NULL ;
+                            const KLUParSubtree *subs = ps->subtrees + wt.sub_start ;
+
+                            for (Int sb = 0 ; sb < wt.sub_cnt ; sb++)
+                            {
+                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                const Int *cols = ps->task_cols + subs [sb].col_start ;
+                                Int clen = subs [sb].col_len ;
+                                Int first_ci = -1 ;
+                                for (Int ci = 0 ; ci < clen ; ci++)
+                                {
+                                    if (a_dirty_b [cols [ci]]) { first_ci = ci ; break ; }
+                                }
+                                if (first_ci < 0) continue ;
+
+                                unsigned char sub_lx_dirty = 0 ;
+                                for (Int ci = first_ci ; ci < clen ; ci++)
+                                {
+                                    if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
+                                    Int col = cols [ci] ;
+                                    my_ft1 += klu_par_refactor_col (col, nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                        ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+                                        scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
+                                        1, 0, use_rel, lx_rel, lx_abs, lx_prev_arr, loff_arr,
+                                        a_dirty_b, col_dirty, Xr,
+                                        NULL, NULL, 0, cur_epoch, -1,
+                                        halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                        prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, NULL) ;
+                                    sub_lx_dirty |= (col_dirty [col] & 1u) ;
+                                }
+                                if (sub_lx_dirty != 0)
+                                {
+                                    Int pslot = subs [sb].sep_parent_slot_1b ;
+                                    if (pslot > 0 && sep_cand != NULL)
+                                    {
+                                        __atomic_store_n (&sep_cand [pslot - 1], 1, __ATOMIC_RELAXED) ;
+                                    }
+                                }
+                            }
+                        }
                     }
-                    else
+                    if (my_ft1 > 0)
+                        __atomic_fetch_add (&shared_factored_t1, my_ft1, __ATOMIC_RELAXED) ;
+                    #pragma omp barrier
+                    if (prof && tid == 0) t_p2 = omp_get_wtime () ;
+
+                    /* Tier 2: Candidate separator compaction + sparse delta-update / r_dirty wavefront */
+                    int use_inc_t2 = (use_rel || ((long long) shared_block_dirty * 8LL <= (long long) n)) ? 1 : 0 ;
+                    for (Int gi = 0 ; gi < ps->n_seps ; gi++)
                     {
-                        Int k1 = wt.k1 ;
-                        Int nk = R [wt.block + 1] - k1 ;
-                        Unit *LU = LUbx [wt.block] ;
+                        KLUSepSched *ss = &ps->seps [gi] ;
+                        Int k1 = ss->k1, nk = ss->nk, n_sep = ss->n_sep ;
+                        Unit *LU = LUbx [ss->block] ;
                         const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
                         const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
                         unsigned char * restrict col_dirty = all_dirty + k1 ;
                         const uint8_t * restrict a_dirty_b = col_a_dirty + k1 ;
                         const Int * restrict lmax_b = L_max_row + k1 ;
                         Int * restrict lfdr_b = L_fdr + k1 ;
-                        uint8_t *sep_cand = (wt.sep_idx >= 0) ? ps->seps [wt.sep_idx].sep_cand : NULL ;
-                        const KLUParSubtree *subs = ps->subtrees + wt.sub_start ;
 
-                        for (Int sb = 0 ; sb < wt.sub_cnt ; sb++)
+                        #pragma omp single
                         {
-                            if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
-                            const Int *cols = ps->task_cols + subs [sb].col_start ;
-                            Int clen = subs [sb].col_len ;
-                            Int first_ci = -1 ;
-                            for (Int ci = 0 ; ci < clen ; ci++)
-                            {
-                                if (a_dirty_b [cols [ci]]) { first_ci = ci ; break ; }
-                            }
-                            if (first_ci < 0) continue ;
+                            uint8_t * restrict sep_cand = ss->sep_cand ;
+                            const Int * restrict sep_cols = ss->sep_cols ;
+                            const Int * restrict sep_par = ss->sep_parent_slot_1b ;
+                            Int * restrict active_seps = ss->active_seps ;
+                            uint32_t * restrict sep_done = ss->sep_done ;
+                            Int n_act = 0 ;
 
-                            unsigned char sub_lx_dirty = 0 ;
-                            for (Int ci = first_ci ; ci < clen ; ci++)
+                            for (Int si = 0 ; si < n_sep ; si++)
                             {
-                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) break ;
-                                Int col = cols [ci] ;
-                                my_ft1 += klu_par_refactor_col (col, nk, k1, LU, Lip, Llen, Uip, Ulen,
-                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
-                                    scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
-                                    1, a_dirty_b, col_dirty, Xr,
-                                    NULL, NULL, 0, cur_epoch, -1,
-                                    halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
-                                    prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, NULL) ;
-                                sub_lx_dirty |= (col_dirty [col] & 1u) ;
-                            }
-                            if (sub_lx_dirty != 0)
-                            {
-                                Int pslot = subs [sb].sep_parent_slot_1b ;
-                                if (pslot > 0 && sep_cand != NULL)
+                                uint8_t cd = sep_cand [si] ;
+                                sep_cand [si] = 0 ;
+                                Int k = sep_cols [si] ;
+                                if (a_dirty_b [k]) cd = 1 ;
+                                if (!cd)
                                 {
-                                    __atomic_store_n (&sep_cand [pslot - 1], 1, __ATOMIC_RELAXED) ;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (my_ft1 > 0)
-                    __atomic_fetch_add (&shared_factored_t1, my_ft1, __ATOMIC_RELAXED) ;
-                #pragma omp barrier
-                if (prof && tid == 0) t_p2 = omp_get_wtime () ;
-
-                /* Tier 2: Candidate separator compaction + dynamic r_dirty/Theorem-5 wavefront
-                 * (automatically switches to zero-overhead full wavefront when >12.5% of Ax changed) */
-                int use_inc_t2 = ((long long) shared_block_dirty * 8LL <= (long long) n) ? 1 : 0 ;
-                for (Int gi = 0 ; gi < ps->n_seps ; gi++)
-                {
-                    KLUSepSched *ss = &ps->seps [gi] ;
-                    Int k1 = ss->k1, nk = ss->nk, n_sep = ss->n_sep ;
-                    Unit *LU = LUbx [ss->block] ;
-                    const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
-                    const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
-                    unsigned char * restrict col_dirty = all_dirty + k1 ;
-                    const uint8_t * restrict a_dirty_b = col_a_dirty + k1 ;
-                    const Int * restrict lmax_b = L_max_row + k1 ;
-                    Int * restrict lfdr_b = L_fdr + k1 ;
-
-                    #pragma omp single
-                    {
-                        uint8_t * restrict sep_cand = ss->sep_cand ;
-                        const Int * restrict sep_cols = ss->sep_cols ;
-                        const Int * restrict sep_par = ss->sep_parent_slot_1b ;
-                        Int * restrict active_seps = ss->active_seps ;
-                        uint32_t * restrict sep_done = ss->sep_done ;
-                        Int n_act = 0 ;
-
-                        for (Int si = 0 ; si < n_sep ; si++)
-                        {
-                            uint8_t cd = sep_cand [si] ;
-                            sep_cand [si] = 0 ;
-                            Int k = sep_cols [si] ;
-                            if (a_dirty_b [k]) cd = 1 ;
-                            if (!cd)
-                            {
-                                sep_done [(size_t) si * 16u] = cur_epoch ;
-                                continue ;
-                            }
-                            Int pslot = sep_par [si] ;
-                            if (pslot > 0) sep_cand [pslot - 1] = 1 ;
-                            active_seps [n_act++] = si ;
-                        }
-                        ss->n_active_seps = n_act ;
-                        ss->next_sep_cursor = 0 ;
-                    }
-                    /* Implicit barrier at end of omp single */
-
-                    Int n_act = ss->n_active_seps ;
-                    if (n_act > 0)
-                    {
-                        if (use_inc_t2)
-                        {
-                            for (;;)
-                            {
-                                Int idx = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                                if (idx >= n_act) break ;
-                                Int si = ss->active_seps [idx] ;
-                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
-                                {
-                                    __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+                                    sep_done [(size_t) si * 16u] = cur_epoch ;
                                     continue ;
                                 }
-                                my_ft2 += klu_par_refactor_col (ss->sep_cols [si], nk, k1, LU, Lip, Llen, Uip, Ulen,
-                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
-                                    scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
-                                    1, a_dirty_b, col_dirty, Xr,
-                                    ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
-                                    cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
-                                    prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, prof ? &sepskip_cols : NULL) ;
+                                Int pslot = sep_par [si] ;
+                                if (pslot > 0) sep_cand [pslot - 1] = 1 ;
+                                active_seps [n_act++] = si ;
                             }
+                            ss->n_active_seps = n_act ;
+                            ss->next_sep_cursor = 0 ;
                         }
-                        else
+                        /* Implicit barrier at end of omp single */
+
+                        Int n_act = ss->n_active_seps ;
+                        if (n_act > 0)
                         {
-                            for (;;)
+                            if (use_inc_t2)
                             {
-                                Int idx = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                                if (idx >= n_act) break ;
-                                Int si = ss->active_seps [idx] ;
-                                if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
+                                int can_delta = (use_rel && li_sorted && lx_prev_arr != NULL &&
+                                                 ps->L_max_abs != NULL &&
+                                                 ss->sep_Ux_prev != NULL && ss->sep_ux_off != NULL) ? 1 : 0 ;
+                                const double * restrict lmax_abs_b = can_delta ? (ps->L_max_abs + k1) : NULL ;
+                                for (;;)
                                 {
-                                    __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
-                                    continue ;
+                                    Int idx = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
+                                    if (idx >= n_act) break ;
+                                    Int si = ss->active_seps [idx] ;
+                                    if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
+                                    {
+                                        __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+                                        continue ;
+                                    }
+                                    Int sk = ss->sep_cols [si] ;
+                                    if (can_delta && !a_dirty_b [sk])
+                                    {
+                                        my_ft2 += klu_par_refactor_col_delta (sk, nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                            ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+                                            scale_pos, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
+                                            lx_rel, lx_abs, lx_prev_arr, loff_arr,
+                                            lmax_abs_b, ss->sep_Ux_prev + ss->sep_ux_off [si],
+                                            a_dirty_b, col_dirty, Xr,
+                                            ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
+                                            cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                            prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL,
+                                            prof ? &sepskip_cols : NULL, prof ? &delta_cols : NULL,
+                                            prof ? &delta_up_used : NULL, prof ? &delta_up_tot : NULL) ;
+                                    }
+                                    else
+                                    {
+                                        my_ft2 += klu_par_refactor_col (sk, nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                            ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+                                            scale_pos, li_sorted, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
+                                            1, 0, use_rel, lx_rel, lx_abs, lx_prev_arr, loff_arr,
+                                            a_dirty_b, col_dirty, Xr,
+                                            ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
+                                            cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                            prof ? &rcut_cols : NULL, prof ? &valcut_cols : NULL, prof ? &sepskip_cols : NULL) ;
+                                        if (can_delta)
+                                        {
+                                            Int *Ui_s, ulen_s ;
+                                            double *Ux_s ;
+                                            GET_POINTER (LU, Uip, Ulen, Ui_s, Ux_s, sk, ulen_s) ;
+                                            (void) Ui_s ;
+                                            if (ulen_s > 0)
+                                                memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
+                                                        (size_t) ulen_s * sizeof (double)) ;
+                                        }
+                                    }
                                 }
-                                my_ft2 += klu_par_refactor_col (ss->sep_cols [si], nk, k1, LU, Lip, Llen, Uip, Ulen,
-                                    ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
-                                    scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
-                                    0, NULL, NULL, Xr,
-                                    ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
-                                    cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
-                                    NULL, NULL, NULL) ;
+                            }
+                            else
+                            {
+                                for (;;)
+                                {
+                                    Int idx = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
+                                    if (idx >= n_act) break ;
+                                    Int si = ss->active_seps [idx] ;
+                                    if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
+                                    {
+                                        __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+                                        continue ;
+                                    }
+                                    my_ft2 += klu_par_refactor_col (ss->sep_cols [si], nk, k1, LU, Lip, Llen, Uip, Ulen,
+                                        ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+                                        scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
+                                        0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
+                                        ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
+                                        cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                        NULL, NULL, NULL) ;
+                                }
+                            }
+                            #pragma omp barrier
+                        }
+                    }
+                    if (my_ft2 > 0)
+                        __atomic_fetch_add (&shared_factored_t2, my_ft2, __ATOMIC_RELAXED) ;
+                    #pragma omp barrier
+                    if (prof && tid == 0) t_p3 = omp_get_wtime () ;
+
+                    /* Incremental CSR + Lx_prev sync for modified columns */
+                    if (!(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+                    {
+                        if (solve_sched != NULL)
+                        {
+                            Int eff_dirty_csr = use_inc_t2 ? (shared_factored_t1 + shared_factored_t2) : n ;
+                            klu_solve_sched_update_inc_omp (solve_sched, Numeric, all_dirty, eff_dirty_csr) ;
+                        }
+                        if (use_rel && lx_prev_arr != NULL && !__atomic_load_n (&shared_bad, __ATOMIC_RELAXED))
+                        {
+                            const uint32_t * restrict col_blk = ps->col_block ;
+                            double * restrict lx_prev_mut = ps->Lx_prev ;
+                            double * restrict lmax_abs_mut = ps->L_max_abs ;
+                            #pragma omp for schedule(dynamic, 1024) nowait
+                            for (Int kg = 0 ; kg < n ; kg++)
+                            {
+                                if ((all_dirty [kg] & 1u) == 0) continue ;
+                                Int b = (Int) col_blk [kg] ;
+                                Int k1 = R [b], kc = kg - k1 ;
+                                const Int *Lip_b = Numeric->Lip + k1, *Llen_b = Numeric->Llen + k1 ;
+                                Unit *LU_b = LUbx [b] ;
+                                Int *Li_c, llen_c ;
+                                double *Lx_c ;
+                                GET_POINTER (LU_b, Lip_b, Llen_b, Li_c, Lx_c, kc, llen_c) ;
+                                (void) Li_c ;
+                                double lmx = 1.0 ;
+                                if (llen_c > 0)
+                                {
+                                    memcpy (lx_prev_mut + loff_arr [kg], Lx_c, (size_t) llen_c * sizeof (double)) ;
+                                    for (Int pm = 0 ; pm < llen_c ; pm++)
+                                    {
+                                        double av = fabs (Lx_c [pm]) ;
+                                        if (av > lmx) lmx = av ;
+                                    }
+                                }
+                                lmax_abs_mut [kg] = lmx ;
                             }
                         }
-                        #pragma omp barrier
                     }
-                }
-                if (my_ft2 > 0)
-                    __atomic_fetch_add (&shared_factored_t2, my_ft2, __ATOMIC_RELAXED) ;
-                #pragma omp barrier
-                if (prof && tid == 0) t_p3 = omp_get_wtime () ;
+                    #pragma omp barrier
 
-                /* Incremental CSR sync for giant-block Lx_csr & Ux_csr */
-                if (solve_sched != NULL && !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
-                {
-                    Int eff_dirty_csr = use_inc_t2 ? (shared_factored_t1 + shared_factored_t2) : n ;
-                    klu_solve_sched_update_inc_omp (solve_sched, Numeric, all_dirty, eff_dirty_csr) ;
-                }
-                #pragma omp barrier
-
-                /* Restore zeroed-buffer invariant for next incremental call */
-                #pragma omp for schedule(static) nowait
-                for (Int k = 0 ; k < n ; k++)
-                {
-                    col_a_dirty [k] = 0 ;
-                    all_dirty [k] = 0 ;
+                    /* Restore zeroed-buffer invariant for next incremental call */
+                    #pragma omp for schedule(static) nowait
+                    for (Int k = 0 ; k < n ; k++)
+                    {
+                        col_a_dirty [k] = 0 ;
+                        all_dirty [k] = 0 ;
+                    }
                 }
             }
         }
@@ -1692,7 +2540,7 @@ static Int klu_refactor_parallel_exec
                         my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
                             ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
                             scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
-                            0, NULL, NULL, Xr,
+                            0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
                             NULL, NULL, 0, cur_epoch, -1,
                             halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
                             NULL, NULL, NULL) ;
@@ -1715,7 +2563,7 @@ static Int klu_refactor_parallel_exec
                             my_ft1 += klu_par_refactor_col (k, nk, k1, LU, Lip, Llen, Uip, Ulen,
                                 ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
                                 scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
-                                0, NULL, NULL, Xr,
+                                0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
                                 NULL, NULL, 0, cur_epoch, -1,
                                 halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
                                 NULL, NULL, NULL) ;
@@ -1737,7 +2585,7 @@ static Int klu_refactor_parallel_exec
                         my_ft1 += klu_par_refactor_col (cols [ci], nk, k1, LU, Lip, Llen, Uip, Ulen,
                             ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
                             scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
-                            0, NULL, NULL, Xr,
+                            0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
                             NULL, NULL, 0, cur_epoch, -1,
                             halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
                             NULL, NULL, NULL) ;
@@ -1776,7 +2624,7 @@ static Int klu_refactor_parallel_exec
                     klu_par_refactor_col (ss->sep_cols [si], nk, k1, LU, Lip, Llen, Uip, Ulen,
                         ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
                         scale_pos, li_sorted, lmax_b, NULL, Udiag, ref_inv_udiag,
-                        0, NULL, NULL, Xr,
+                        0, 0, 0, 0.0, 0.0, NULL, NULL, NULL, NULL, Xr,
                         ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
                         cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
                         NULL, NULL, NULL) ;
@@ -1823,17 +2671,73 @@ static Int klu_refactor_parallel_exec
                     for (Int p = 0 ; p < nz ; p++) Numeric->ref_az_prev [p] = Az [p] ;
                 }
             }
-            else if (use_partial && inc_disabled && !__atomic_load_n (&shared_bad, __ATOMIC_RELAXED) &&
+            else if (use_partial && !__atomic_load_n (&shared_bad, __ATOMIC_RELAXED) &&
+                     !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)) &&
                      Numeric->ref_az_prev != NULL)
             {
                 #pragma omp for schedule(static) nowait
                 for (Int p = 0 ; p < nz ; p++) Numeric->ref_az_prev [p] = Az [p] ;
             }
 
-            /* Zero-fork CSR gather for parallel KLU_solve inside existing team */
-            if (solve_sched != NULL && !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+            /* Sync Lx_prev snapshot & CSR gather inside existing OpenMP team */
+            if (!(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
             {
-                klu_solve_sched_update_omp (solve_sched, Numeric) ;
+                if (ps->Lx_prev != NULL && !__atomic_load_n (&shared_bad, __ATOMIC_RELAXED))
+                {
+                    const uint8_t * restrict is_sing = ps->is_singleton ;
+                    const uint32_t * restrict col_blk = ps->col_block ;
+                    const size_t * restrict loff_arr = ps->L_prev_off ;
+                    double * restrict lx_prev_arr = ps->Lx_prev ;
+                    double * restrict lmax_abs_arr = ps->L_max_abs ;
+                    #pragma omp for schedule(static, 1024) nowait
+                    for (Int kg = 0 ; kg < n ; kg++)
+                    {
+                        if (is_sing [kg]) { lmax_abs_arr [kg] = 1.0 ; continue ; }
+                        Int b = (Int) col_blk [kg] ;
+                        Int k1 = R [b], kc = kg - k1 ;
+                        const Int *Lip_b = Numeric->Lip + k1, *Llen_b = Numeric->Llen + k1 ;
+                        Unit *LU_b = LUbx [b] ;
+                        Int *Li_c, llen_c ;
+                        double *Lx_c ;
+                        GET_POINTER (LU_b, Lip_b, Llen_b, Li_c, Lx_c, kc, llen_c) ;
+                        (void) Li_c ;
+                        double lmx = 1.0 ;
+                        if (llen_c > 0)
+                        {
+                            memcpy (lx_prev_arr + loff_arr [kg], Lx_c, (size_t) llen_c * sizeof (double)) ;
+                            for (Int pm = 0 ; pm < llen_c ; pm++)
+                            {
+                                double av = fabs (Lx_c [pm]) ;
+                                if (av > lmx) lmx = av ;
+                            }
+                        }
+                        lmax_abs_arr [kg] = lmx ;
+                    }
+                    for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+                    {
+                        KLUSepSched *ss = &ps->seps [gi] ;
+                        if (ss->sep_Ux_prev == NULL || ss->sep_ux_off == NULL) continue ;
+                        Int k1_s = ss->k1, n_sep_s = ss->n_sep ;
+                        const Int *Uip_s = Numeric->Uip + k1_s, *Ulen_s = Numeric->Ulen + k1_s ;
+                        Unit *LU_s = LUbx [ss->block] ;
+                        #pragma omp for schedule(static, 64) nowait
+                        for (Int si = 0 ; si < n_sep_s ; si++)
+                        {
+                            Int sk = ss->sep_cols [si], ulen_s ;
+                            Int *Ui_s ;
+                            double *Ux_s ;
+                            GET_POINTER (LU_s, Uip_s, Ulen_s, Ui_s, Ux_s, sk, ulen_s) ;
+                            (void) Ui_s ;
+                            if (ulen_s > 0)
+                                memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
+                                        (size_t) ulen_s * sizeof (double)) ;
+                        }
+                    }
+                }
+                if (solve_sched != NULL)
+                {
+                    klu_solve_sched_update_omp (solve_sched, Numeric) ;
+                }
             }
         }
     }
@@ -1846,6 +2750,9 @@ static Int klu_refactor_parallel_exec
         ps->prof_rcut_cols += rcut_cols ;
         ps->prof_val_cut_cols += valcut_cols ;
         ps->prof_sep_skip_cols += sepskip_cols ;
+        ps->prof_delta_cols += delta_cols ;
+        ps->prof_delta_up_used += delta_up_used ;
+        ps->prof_delta_up_tot += delta_up_tot ;
         if (use_inc)
         {
             ps->prof_inc_calls++ ;
@@ -1881,6 +2788,8 @@ static Int klu_refactor_parallel_exec
         Common->numerical_rank = min_sing_col ;
         Common->singular_col = Symbolic->Q [min_sing_col] ;
         Numeric->ref_prev_valid = 0 ;
+        ps->lx_prev_valid = 0 ;
+        ps->approx_dirty = 0 ;
         if (halt_if_sing)
         {
             Numeric->ref_inv_udiag_valid = 0 ;
@@ -1890,12 +2799,28 @@ static Int klu_refactor_parallel_exec
     else if (shared_bad)
     {
         Numeric->ref_prev_valid = 0 ;
+        ps->lx_prev_valid = 0 ;
+        ps->approx_dirty = 0 ;
     }
-    else if (!use_partial && !partial_disabled &&
-             Numeric->ref_az_prev != NULL && Numeric->ref_dirty != NULL &&
-             (!scale_pos || (Numeric->ref_inv_rs != NULL && Numeric->ref_inv_rs_perm != NULL)))
+    else
     {
-        Numeric->ref_prev_valid = 1 ;
+        if (!use_partial && !partial_disabled &&
+            Numeric->ref_az_prev != NULL && Numeric->ref_dirty != NULL &&
+            (!scale_pos || (Numeric->ref_inv_rs != NULL && Numeric->ref_inv_rs_perm != NULL)))
+        {
+            Numeric->ref_prev_valid = 1 ;
+        }
+        if (ps->Lx_prev != NULL)
+        {
+            if (!use_inc || use_rel)
+                ps->lx_prev_valid = 1 ;
+            else if (shared_block_dirty > 0)
+                ps->lx_prev_valid = 0 ;
+        }
+        if (!use_inc || !use_rel || (long long) shared_block_dirty * 32LL > (long long) n)
+            ps->approx_dirty = 0 ;
+        else
+            ps->approx_dirty = 1 ;
     }
 
     if (Common->status == KLU_OK && !shared_bad && scale_pos && Numeric->ref_inv_udiag != NULL)
@@ -2182,6 +3107,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
             }
         }
     }
+    klu_par_invalidate_lx_prev (Numeric) ;
 #endif
 
     /* do no scale, or check the input matrix, if scale < 0 */

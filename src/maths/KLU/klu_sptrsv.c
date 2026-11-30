@@ -912,7 +912,7 @@ void klu_solve_sched_update_inc_omp (KLUSolveSched *sched, klu_numeric *Numeric,
                 if (!d) continue ;
                 Int *Idx, len ;
                 double *Val ;
-                if (d & 1u)
+                if (d & 5u)
                 {
                     GET_POINTER (LU, Lip_k1, Llen_k1, Idx, Val, k, len) ;
                     (void) Idx ;

@@ -1150,6 +1150,11 @@ SMPcSolve (SMPmatrix *Matrix, double RHS[], double iRHS[], double Spare[], doubl
  * SMPsolve()
  */
 
+#if NGSPICE_OPT_GENERAL && defined(USE_OMP)
+extern int klu_par_refactor_is_approx (klu_numeric *Numeric) ;
+static int klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext) ;
+#endif
+
 void
 SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 {
@@ -1181,8 +1186,12 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
                 km->KLUmatrixIdentityMap = is_id ;
             }
             if (km->KLUmatrixIdentityMap == 1) {
+#if defined(USE_OMP)
+                ret = klu_ir_solve_compressed (km, RHS + 1, km->KLUmatrixIntermediate) ;
+#else
                 ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int)n, 1,
                                  RHS + 1, km->KLUmatrixCommon) ;
+#endif
                 if (ret == 0) {
                     if (km->KLUmatrixCommon == NULL)
                         fprintf (stderr, "Error (Solve): KLUcommon object is NULL. A problem occurred\n") ;
@@ -1215,8 +1224,12 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
                 }
             }
 
+#if NGSPICE_OPT_GENERAL && defined(USE_OMP)
+            ret = klu_ir_solve_compressed (km, inter, NULL) ;
+#else
             ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                              inter, km->KLUmatrixCommon) ;
+#endif
 
             if (ret == 0)
             {
@@ -1296,10 +1309,15 @@ typedef struct sKLUChordCache {
     int *b_row ;
     int *b_ax_pos ;
     double *x_comp ;
+    double *b_save ;
     int prof_enabled ;
     unsigned long long prof_calls ;
     double prof_t_res ;
     double prof_t_slv ;
+    unsigned long long ir_calls ;
+    unsigned long long ir_applied ;
+    double ir_t_res ;
+    double ir_t_slv ;
 } KLUChordCache ;
 
 static KLUChordCache **g_chord_table = NULL ;
@@ -1310,20 +1328,20 @@ static void
 klu_chord_cache_free_entry (KLUChordCache *c)
 {
     if (!c) return ;
-    if (c->prof_enabled && c->prof_calls > 0)
+    if (c->prof_enabled && (c->prof_calls > 0 || c->ir_calls > 0))
     {
         fprintf (stderr,
-            "[KLU_CHORD_PROF] n=%u nz=%u bands=%d calls=%llu | res=%.3fs (%.2f ms/call) slv=%.3fs (%.2f ms/call) tot=%.2f ms/call\n",
+            "[KLU_CHORD_PROF] n=%u nz=%u bands=%d calls=%llu | res=%.3fs slv=%.3fs | ir=%llu/%llu ir_res=%.3fs ir_slv=%.3fs\n",
             c->n, c->nz, c->n_bands, c->prof_calls,
-            c->prof_t_res, 1000.0 * c->prof_t_res / (double) c->prof_calls,
-            c->prof_t_slv, 1000.0 * c->prof_t_slv / (double) c->prof_calls,
-            1000.0 * (c->prof_t_res + c->prof_t_slv) / (double) c->prof_calls) ;
+            c->prof_t_res, c->prof_t_slv,
+            c->ir_applied, c->ir_calls, c->ir_t_res, c->ir_t_slv) ;
     }
     free (c->col_id) ;
     free (c->col_ptr) ;
     free (c->b_row) ;
     free (c->b_ax_pos) ;
     free (c->x_comp) ;
+    free (c->b_save) ;
     free (c) ;
 }
 
@@ -1432,7 +1450,8 @@ klu_chord_cache_get (KLUmatrix *km)
     c->b_row    = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
     c->b_ax_pos = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
     c->x_comp   = (double *) malloc ((size_t) n * sizeof (double)) ;
-    if (!c->col_id || !c->col_ptr || !c->b_row || !c->b_ax_pos || !c->x_comp)
+    c->b_save   = (double *) malloc ((size_t) n * sizeof (double)) ;
+    if (!c->col_id || !c->col_ptr || !c->b_row || !c->b_ax_pos || !c->x_comp || !c->b_save)
     {
         free (band_of_row) ;
         klu_chord_cache_free_entry (c) ;
@@ -1494,6 +1513,125 @@ klu_chord_cache_get (KLUmatrix *km)
     g_chord_table [g_chord_len++] = c ;
     return c ;
 }
+
+#if defined(USE_OMP)
+static int
+klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
+{
+    unsigned int n = km->KLUmatrixN ;
+    static int ir_env_checked = 0 ;
+    static int ir_disabled = 0 ;
+    if (!ir_env_checked)
+    {
+        ir_disabled = (getenv ("NGSPICE_NO_KLU_IR") != NULL) ? 1 : 0 ;
+        ir_env_checked = 1 ;
+    }
+
+    if (ir_disabled || km->KLUmatrixIsComplex || n < 100000u || omp_in_parallel () ||
+        !klu_par_refactor_is_approx (km->KLUmatrixNumeric))
+    {
+        return klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                          x_vec, km->KLUmatrixCommon) ;
+    }
+
+    KLUChordCache *cc = klu_chord_cache_get (km) ;
+    if (cc == NULL || cc->b_save == NULL)
+    {
+        return klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                          x_vec, km->KLUmatrixCommon) ;
+    }
+
+    int ir_t = omp_get_max_threads () ;
+    if (ir_t > 32) ir_t = 32 ;
+    if (ir_t < 1) ir_t = 1 ;
+
+    double * restrict b_sv = cc->b_save ;
+    double * restrict r_buf = (r_ext != NULL) ? r_ext : cc->x_comp ;
+    memcpy (b_sv, x_vec, (size_t) n * sizeof (double)) ;
+
+    int ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                         x_vec, km->KLUmatrixCommon) ;
+    if (ret == 0)
+        return 0 ;
+
+    double t_ir0 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
+    const double * restrict Ax = km->KLUmatrixAx ;
+    const int * restrict col_id   = cc->col_id ;
+    const int * restrict col_ptr  = cc->col_ptr ;
+    const int * restrict b_row    = cc->b_row ;
+    const int * restrict b_ax_pos = cc->b_ax_pos ;
+    int nbands = cc->n_bands ;
+
+    #pragma omp parallel for num_threads(ir_t) schedule(dynamic, 1)
+    for (int b = 0 ; b < nbands ; b++)
+    {
+        unsigned int r_lo = cc->b_row_lo [b] ;
+        unsigned int r_hi = cc->b_row_lo [b + 1] ;
+        if (r_lo >= r_hi) continue ;
+        memcpy (r_buf + r_lo, b_sv + r_lo, (size_t) (r_hi - r_lo) * sizeof (double)) ;
+        int cs_start = cc->b_col_base [b] ;
+        int cs_end   = cc->b_col_base [b + 1] ;
+        for (int cs = cs_start ; cs < cs_end ; cs++)
+        {
+            double xj = x_vec [col_id [cs]] ;
+            if (xj == 0.0) continue ;
+            int q = col_ptr [cs], qend = col_ptr [cs + 1] ;
+            for ( ; q + 3 < qend ; q += 4)
+            {
+                int i0 = b_row [q],     i1 = b_row [q + 1] ;
+                int i2 = b_row [q + 2], i3 = b_row [q + 3] ;
+                double r0 = r_buf [i0] - Ax [b_ax_pos [q]]     * xj ;
+                double r1 = r_buf [i1] - Ax [b_ax_pos [q + 1]] * xj ;
+                double r2 = r_buf [i2] - Ax [b_ax_pos [q + 2]] * xj ;
+                double r3 = r_buf [i3] - Ax [b_ax_pos [q + 3]] * xj ;
+                r_buf [i0] = r0 ; r_buf [i1] = r1 ;
+                r_buf [i2] = r2 ; r_buf [i3] = r3 ;
+            }
+            for ( ; q < qend ; q++)
+            {
+                r_buf [b_row [q]] -= Ax [b_ax_pos [q]] * xj ;
+            }
+        }
+    }
+
+    double t_ir1 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
+    int ret2 = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                          r_buf, km->KLUmatrixCommon) ;
+    if (ret2 != 0)
+    {
+        double max_x0 = 0.0, max_dx = 0.0 ;
+        int bad_ir = 0 ;
+        #pragma omp parallel for num_threads(ir_t) schedule(static) \
+            reduction(max:max_x0, max_dx) reduction(|:bad_ir)
+        for (unsigned int k = 0 ; k < n ; k++)
+        {
+            double ax0 = fabs (x_vec [k]) ;
+            double adx = fabs (r_buf [k]) ;
+            if (!(adx < 1.0e50)) bad_ir = 1 ;
+            else
+            {
+                if (ax0 > max_x0) max_x0 = ax0 ;
+                if (adx > max_dx) max_dx = adx ;
+            }
+        }
+        if (!bad_ir && max_dx <= 0.5 * max_x0 + 1.0e-3)
+        {
+            #pragma omp parallel for num_threads(ir_t) schedule(static)
+            for (unsigned int k = 0 ; k < n ; k++)
+                x_vec [k] += r_buf [k] ;
+            if (cc->prof_enabled) cc->ir_applied++ ;
+        }
+    }
+    if (cc->prof_enabled)
+    {
+        double t_ir2 = omp_get_wtime () ;
+        cc->ir_calls++ ;
+        cc->ir_t_res += (t_ir1 - t_ir0) ;
+        cc->ir_t_slv += (t_ir2 - t_ir1) ;
+    }
+    return ret ;
+}
+#endif
 
 /*
  * Shamanskii / Modified Chord Newton step for KLU:
