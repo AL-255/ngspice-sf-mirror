@@ -24,6 +24,10 @@ extern double logb(double);
 
 #include "ngspice/mif.h"
 #include "ngspice/evt.h"
+#include <stdint.h>
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 
 static int
 CircuitIsDigital (void)
@@ -106,6 +110,103 @@ BindCompare (const void *a, const void *b)
         (A->COO > B->COO) ?  1 :
         (A->COO < B->COO) ? -1 :
         0 ;
+}
+
+static void
+klu_sort_bind_range (BindElement * restrict arr, BindElement * restrict tmp, size_t n)
+{
+    if (n <= 24)
+    {
+        for (size_t i = 1 ; i < n ; i++)
+        {
+            BindElement v = arr [i] ;
+            uintptr_t kv = (uintptr_t) v.COO ;
+            size_t j = i ;
+            while (j > 0 && (uintptr_t) arr [j - 1].COO > kv)
+            {
+                arr [j] = arr [j - 1] ;
+                j-- ;
+            }
+            arr [j] = v ;
+        }
+        return ;
+    }
+    size_t mid = n >> 1 ;
+    klu_sort_bind_range (arr, tmp, mid) ;
+    klu_sort_bind_range (arr + mid, tmp + mid, n - mid) ;
+    if ((uintptr_t) arr [mid - 1].COO <= (uintptr_t) arr [mid].COO)
+        return ;
+    size_t i = 0, j = mid, k = 0 ;
+    while (i < mid && j < n)
+    {
+        if ((uintptr_t) arr [i].COO <= (uintptr_t) arr [j].COO)
+            tmp [k++] = arr [i++] ;
+        else
+            tmp [k++] = arr [j++] ;
+    }
+    while (i < mid) tmp [k++] = arr [i++] ;
+    while (j < n)   tmp [k++] = arr [j++] ;
+    memcpy (arr, tmp, n * sizeof (BindElement)) ;
+}
+
+static void
+klu_sort_bind_fast (BindElement *arr, size_t n)
+{
+    if (n <= 1) return ;
+    BindElement *tmp = (BindElement *) malloc (n * sizeof (BindElement)) ;
+    if (!tmp)
+    {
+        qsort (arr, n, sizeof (BindElement), BindCompare) ;
+        return ;
+    }
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads () ;
+    if (n >= 65536 && max_t > 1 && !omp_in_parallel ())
+    {
+        int P = 1 ;
+        while (P * 2 <= max_t && P < 16) P *= 2 ;
+        size_t bounds [17] ;
+        for (int p = 0 ; p <= P ; p++)
+            bounds [p] = (n * (size_t) p) / (size_t) P ;
+
+        #pragma omp parallel for num_threads(P) schedule(static, 1)
+        for (int p = 0 ; p < P ; p++)
+        {
+            size_t s = bounds [p], e = bounds [p + 1] ;
+            klu_sort_bind_range (arr + s, tmp + s, e - s) ;
+        }
+
+        for (int step = 1 ; step < P ; step *= 2)
+        {
+            int pairs = P / (2 * step) ;
+            #pragma omp parallel for num_threads(pairs) schedule(static, 1) if(pairs > 1)
+            for (int pr = 0 ; pr < pairs ; pr++)
+            {
+                size_t s = bounds [pr * 2 * step] ;
+                size_t m = bounds [pr * 2 * step + step] ;
+                size_t e = bounds [pr * 2 * step + 2 * step] ;
+                if (m > s && e > m && (uintptr_t) arr [m - 1].COO > (uintptr_t) arr [m].COO)
+                {
+                    size_t i = s, j = m, k = s ;
+                    while (i < m && j < e)
+                    {
+                        if ((uintptr_t) arr [i].COO <= (uintptr_t) arr [j].COO)
+                            tmp [k++] = arr [i++] ;
+                        else
+                            tmp [k++] = arr [j++] ;
+                    }
+                    while (i < m) tmp [k++] = arr [i++] ;
+                    while (j < e) tmp [k++] = arr [j++] ;
+                    memcpy (arr + s, tmp + s, (e - s) * sizeof (BindElement)) ;
+                }
+            }
+        }
+        free (tmp) ;
+        return ;
+    }
+#endif
+    klu_sort_bind_range (arr, tmp, n) ;
+    free (tmp) ;
 }
 
 #ifdef CIDER
@@ -196,98 +297,169 @@ void SMPconvertCOOtoCSC (SMPmatrix *Matrix)
     }
 
     /* Allocate the compressed COO elements */
-    MatrixCOO = (Element *) malloc (Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ * sizeof (Element)) ;
+    unsigned int nz_coo = Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ;
+    Element *raw_coo = (Element *) malloc ((size_t) nz_coo * sizeof (Element)) ;
+    MatrixCOO = (Element *) malloc ((size_t) nz_coo * sizeof (Element)) ;
 
-    /* Populate the compressed COO elements and COO value of Binding Table */
-    /* Delete the Linked List in the meantime */
+    /* Populate the compressed COO elements and delete Linked List */
+    unsigned int max_col = 0 ;
     i = 0 ;
     temp = Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO ;
-    while (temp != NULL) {
-        MatrixCOO [i].row = temp->row ;
-        MatrixCOO [i].col = temp->col ;
-        MatrixCOO [i].pointer = temp->pointer ;
-        MatrixCOO [i].group = 0 ;
-        current = temp ;
-        temp = temp->next ;
-        free (current->pointer) ; // We need only the memory address, we don't need to access it
-        free (current) ;
-        current = NULL ;
-        i++ ;
-    }
-
-    /* Order the MatrixCOO along the columns */
-    qsort (MatrixCOO, Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ, sizeof (Element), CompareColumn) ;
-
-    /* Order the MatrixCOO along the rows */
-    i = 0 ;
-    while (i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ)
+    if (raw_coo != NULL)
     {
-        /* Look for the next column */
-        for (j = i + 1 ; j < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; j++)
-        {
-            if (MatrixCOO [j].col != MatrixCOO [i].col)
-            {
-                break ;
-            }
+        while (temp != NULL) {
+            raw_coo [i].row = temp->row ;
+            raw_coo [i].col = temp->col ;
+            raw_coo [i].pointer = temp->pointer ;
+            raw_coo [i].group = 0 ;
+            if (temp->col > max_col) max_col = temp->col ;
+            current = temp ;
+            temp = temp->next ;
+            free (current->pointer) ;
+            free (current) ;
+            i++ ;
         }
 
-        qsort (MatrixCOO + i, j - i, sizeof (Element), CompareRow) ;
+        /* O(NZ + max_col) bucket sort by column + parallel per-column row sort */
+        unsigned int n_cols_orig = max_col + 1 ;
+        unsigned int *col_off = (unsigned int *) calloc ((size_t) (n_cols_orig + 1), sizeof (unsigned int)) ;
+        unsigned int *col_cur = (unsigned int *) malloc ((size_t) n_cols_orig * sizeof (unsigned int)) ;
+        if (col_off != NULL && col_cur != NULL)
+        {
+            for (i = 0 ; i < nz_coo ; i++)
+                col_off [raw_coo [i].col + 1]++ ;
+            for (unsigned int c = 0 ; c < n_cols_orig ; c++)
+                col_off [c + 1] += col_off [c] ;
+            memcpy (col_cur, col_off, (size_t) n_cols_orig * sizeof (unsigned int)) ;
+            for (i = 0 ; i < nz_coo ; i++)
+                MatrixCOO [col_cur [raw_coo [i].col]++] = raw_coo [i] ;
+            free (raw_coo) ;
+            free (col_cur) ;
 
-        i = j ;
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(dynamic, 1024) if(nz_coo >= 32768)
+#endif
+            for (int c = 0 ; c < (int) n_cols_orig ; c++)
+            {
+                unsigned int s = col_off [c], e = col_off [c + 1] ;
+                unsigned int len = e - s ;
+                if (len <= 1) continue ;
+                if (len <= 32)
+                {
+                    Element *base = MatrixCOO + s ;
+                    for (unsigned int a = 1 ; a < len ; a++)
+                    {
+                        Element v = base [a] ;
+                        unsigned int b = a ;
+                        while (b > 0 && base [b - 1].row > v.row)
+                        {
+                            base [b] = base [b - 1] ;
+                            b-- ;
+                        }
+                        base [b] = v ;
+                    }
+                }
+                else
+                {
+                    qsort (MatrixCOO + s, len, sizeof (Element), CompareRow) ;
+                }
+            }
+            free (col_off) ;
+        }
+        else
+        {
+            memcpy (MatrixCOO, raw_coo, (size_t) nz_coo * sizeof (Element)) ;
+            free (raw_coo) ;
+            free (col_off) ;
+            free (col_cur) ;
+            qsort (MatrixCOO, nz_coo, sizeof (Element), CompareColumn) ;
+            i = 0 ;
+            while (i < nz_coo)
+            {
+                for (j = i + 1 ; j < nz_coo && MatrixCOO [j].col == MatrixCOO [i].col ; j++) ;
+                qsort (MatrixCOO + i, j - i, sizeof (Element), CompareRow) ;
+                i = j ;
+            }
+        }
+    }
+    else
+    {
+        while (temp != NULL) {
+            MatrixCOO [i].row = temp->row ;
+            MatrixCOO [i].col = temp->col ;
+            MatrixCOO [i].pointer = temp->pointer ;
+            MatrixCOO [i].group = 0 ;
+            current = temp ;
+            temp = temp->next ;
+            free (current->pointer) ;
+            free (current) ;
+            i++ ;
+        }
+        qsort (MatrixCOO, nz_coo, sizeof (Element), CompareColumn) ;
+        i = 0 ;
+        while (i < nz_coo)
+        {
+            for (j = i + 1 ; j < nz_coo && MatrixCOO [j].col == MatrixCOO [i].col ; j++) ;
+            qsort (MatrixCOO + i, j - i, sizeof (Element), CompareRow) ;
+            i = j ;
+        }
     }
 
     /* Look for columns with all structural zeroes, not numerical zeroes - Circuits Matrix are NxN, so checking for columns is sufficient */
-    unsigned int n = MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].col + 1 ;
-//    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = (unsigned int *) malloc ((n + 1) * sizeof (unsigned int)) ;
-    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = (unsigned int *) malloc ((n + 1) * sizeof (unsigned int)) ;
-    for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++) {
-        // Initialization
-//        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew [MatrixCOO [i].col] = MatrixCOO [i].col ;
+    unsigned int n = MatrixCOO [nz_coo - 1].col + 1 ;
+    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = (unsigned int *) malloc ((size_t) (n + 1) * sizeof (unsigned int)) ;
+    for (i = 0 ; i < nz_coo ; i++) {
         Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [MatrixCOO [i].col] = MatrixCOO [i].col ;
     }
-//    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew [n] = n ;
     Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [n] = n ;
 
-    unsigned int search_index = 0 ;
-    while (search_index < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1)
-    {
-        int col_index = -1 ;
-        unsigned int col_diff = 0 ;
-        for (i = search_index, j = search_index + 1 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1 ; i++, j++)
-        {
-            col_diff = MatrixCOO [j].col - MatrixCOO [i].col ;
-            if (col_diff > 1)
-            {
-                col_index = (int)(MatrixCOO [i].col) ;
-                break ;
-            }
+    int has_gap = 0 ;
+    for (i = 0 ; i + 1 < nz_coo ; i++) {
+        if (MatrixCOO [i + 1].col - MatrixCOO [i].col > 1) {
+            has_gap = 1 ;
+            break ;
         }
-        search_index = i ;
+    }
 
-        /* If col_index != -1 --> Row/Col elimination of all nodes greater than this one - compact by col_diff */
-        if (col_index != -1)
+    if (has_gap)
+    {
+        unsigned int search_index = 0 ;
+        while (search_index < nz_coo - 1)
         {
-            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
+            int col_index = -1 ;
+            unsigned int col_diff = 0 ;
+            for (i = search_index, j = search_index + 1 ; i < nz_coo - 1 ; i++, j++)
             {
-                if (MatrixCOO [i].col > (unsigned int)col_index) {
-//                    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew [MatrixCOO [i].col] = MatrixCOO [i].col - col_diff + 1 ;
-                    Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [MatrixCOO [i].col - col_diff + 1] = MatrixCOO [i].col ;
-                    MatrixCOO [i].col = MatrixCOO [i].col - col_diff + 1 ;
+                col_diff = MatrixCOO [j].col - MatrixCOO [i].col ;
+                if (col_diff > 1)
+                {
+                    col_index = (int)(MatrixCOO [i].col) ;
+                    break ;
                 }
-                if (MatrixCOO [i].row > (unsigned int)col_index) {
-                    MatrixCOO [i].row = MatrixCOO [i].row - col_diff + 1 ;
+            }
+            search_index = i ;
+
+            if (col_index != -1)
+            {
+                for (i = 0 ; i < nz_coo ; i++)
+                {
+                    if (MatrixCOO [i].col > (unsigned int)col_index) {
+                        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [MatrixCOO [i].col - col_diff + 1] = MatrixCOO [i].col ;
+                        MatrixCOO [i].col = MatrixCOO [i].col - col_diff + 1 ;
+                    }
+                    if (MatrixCOO [i].row > (unsigned int)col_index) {
+                        MatrixCOO [i].row = MatrixCOO [i].row - col_diff + 1 ;
+                    }
                 }
             }
         }
     }
 
     /* Assign labels to avoid duplicates */
-    for (i = 0, j = 1 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1 ; i++, j++) {
+    for (i = 0, j = 1 ; i < nz_coo - 1 ; i++, j++) {
         if ((MatrixCOO [i].col == MatrixCOO [j].col) && (MatrixCOO [i].row == MatrixCOO [j].row)) {
-            // If col and row are the same
             MatrixCOO [j].group = MatrixCOO [i].group ;
         } else if ((MatrixCOO [i].col != MatrixCOO [j].col) || (MatrixCOO [i].row != MatrixCOO [j].row)) {
-            // If or col either row are different, it isn't a duplicate, so assign the next label and store it in 'nz'
             MatrixCOO [j].group = MatrixCOO [i].group + 1 ;
         } else {
             printf ("Error: Strange behavior during label assignment\n") ;
@@ -295,33 +467,30 @@ void SMPconvertCOOtoCSC (SMPmatrix *Matrix)
     }
 
     /* Assign N and NZ */
-    Matrix->SMPkluMatrix->KLUmatrixN = (unsigned int)MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].col + 1 ;
+    Matrix->SMPkluMatrix->KLUmatrixN = (unsigned int)MatrixCOO [nz_coo - 1].col + 1 ;
     Matrix->SMPkluMatrix->KLUmatrixNrhs = Matrix->SMPkluMatrix->KLUmatrixN + 1 ;
-    Matrix->SMPkluMatrix->KLUmatrixNZ = MatrixCOO [Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ - 1].group + 1 ;
+    Matrix->SMPkluMatrix->KLUmatrixNZ = MatrixCOO [nz_coo - 1].group + 1 ;
 
     /* Allocate Diag Gmin CSC Vector */
-    Matrix->SMPkluMatrix->KLUmatrixDiag = (double **) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double *)) ;
-    for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
-        Matrix->SMPkluMatrix->KLUmatrixDiag [i] = NULL ;
-    }
+    Matrix->SMPkluMatrix->KLUmatrixDiag = (double **) calloc ((size_t) Matrix->SMPkluMatrix->KLUmatrixN, sizeof (double *)) ;
 
     /* Allocate the temporary COO Column Index */
-    Ap_COO = (unsigned int *) malloc (Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (unsigned int)) ;
+    Ap_COO = (unsigned int *) malloc ((size_t) Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (unsigned int)) ;
 
     /* Allocate the needed KLU data structures */
-    Matrix->SMPkluMatrix->KLUmatrixAp = (int *) malloc ((Matrix->SMPkluMatrix->KLUmatrixN + 1) * sizeof (int)) ;
-    Matrix->SMPkluMatrix->KLUmatrixAi = (int *) malloc (Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (int)) ;
-    Matrix->SMPkluMatrix->KLUmatrixBindStructCOO = (BindElement *) malloc (Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ * sizeof (BindElement)) ;
+    Matrix->SMPkluMatrix->KLUmatrixAp = (int *) malloc ((size_t) (Matrix->SMPkluMatrix->KLUmatrixN + 1) * sizeof (int)) ;
+    Matrix->SMPkluMatrix->KLUmatrixAi = (int *) malloc ((size_t) Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (int)) ;
+    Matrix->SMPkluMatrix->KLUmatrixBindStructCOO = (BindElement *) malloc ((size_t) nz_coo * sizeof (BindElement)) ;
     /* +1 extra trailing element serves as a branchless trash sink for ground-node stamps */
-    Matrix->SMPkluMatrix->KLUmatrixAx = (double *) malloc ((Matrix->SMPkluMatrix->KLUmatrixNZ + 1) * sizeof (double)) ;
+    Matrix->SMPkluMatrix->KLUmatrixAx = (double *) malloc ((size_t) (Matrix->SMPkluMatrix->KLUmatrixNZ + 1) * sizeof (double)) ;
     if (Matrix->SMPkluMatrix->KLUmatrixAx)
         Matrix->SMPkluMatrix->KLUmatrixAx[Matrix->SMPkluMatrix->KLUmatrixNZ] = 0.0 ;
-    Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
-    Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
-    Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
+    Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * (size_t) Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
+    Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc ((size_t) Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
+    Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * (size_t) Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
 
     /* Copy back the Matrix in partial CSC */
-    for (i = 0, current_group = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
+    for (i = 0, current_group = 0 ; i < nz_coo ; i++)
     {
         if (MatrixCOO [i].group > current_group) {
             current_group = MatrixCOO [i].group ;
@@ -331,7 +500,7 @@ void SMPconvertCOOtoCSC (SMPmatrix *Matrix)
         Matrix->SMPkluMatrix->KLUmatrixAi [current_group] = (int)MatrixCOO [i].row ;
         Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].COO = MatrixCOO [i].pointer ;
         Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC = &(Matrix->SMPkluMatrix->KLUmatrixAx [current_group]) ;
-        Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC_Complex = &(Matrix->SMPkluMatrix->KLUmatrixAxComplex [2 * current_group]) ;
+        Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC_Complex = &(Matrix->SMPkluMatrix->KLUmatrixAxComplex [2 * (size_t) current_group]) ;
         if (MatrixCOO [i].col == MatrixCOO [i].row) {
             Matrix->SMPkluMatrix->KLUmatrixDiag [MatrixCOO [i].col] = Matrix->SMPkluMatrix->KLUmatrixBindStructCOO [i].CSC ;
         }
@@ -345,7 +514,7 @@ void SMPconvertCOOtoCSC (SMPmatrix *Matrix)
     free (MatrixCOO) ;
 
     /* Sort the Binding Table */
-    qsort (Matrix->SMPkluMatrix->KLUmatrixBindStructCOO, Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ, sizeof (BindElement), BindCompare) ;
+    klu_sort_bind_fast (Matrix->SMPkluMatrix->KLUmatrixBindStructCOO, (size_t) nz_coo) ;
 
     /* Set the Matrix as Real */
     Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
@@ -1027,47 +1196,81 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
             }
         }
 #endif
-        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
-            if (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1] != 0) {
-                Matrix->SMPkluMatrix->KLUmatrixIntermediate [i] = RHS [Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1]] ;
-            }
-        }
-
-        ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
-                         Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-
-        if (ret == 0)
         {
-            if (Matrix->SMPkluMatrix->KLUmatrixCommon->status == KLU_SINGULAR) {
-                if (ft_ngdebug) {
-                    fprintf(stderr, "Warning (Solve): KLU Matrix is SINGULAR\n");
-                    fprintf(stderr, "  Numerical Rank: %d\n", Matrix->SMPkluMatrix->KLUmatrixCommon->numerical_rank);
-                    fprintf(stderr, "  Singular Node: %d\n", Matrix->SMPkluMatrix->KLUmatrixCommon->singular_col + 1);
+            KLUmatrix *km = Matrix->SMPkluMatrix ;
+            unsigned int n = km->KLUmatrixN ;
+            const unsigned int * restrict map = km->KLUmatrixNodeCollapsingNewToOld ;
+            double * restrict inter = km->KLUmatrixIntermediate ;
+            unsigned int nrhs_len = km->KLUmatrixNrhs ;
+#ifdef USE_OMP
+            int slv_t = omp_get_max_threads () ;
+            if (slv_t > 16) slv_t = 16 ;
+            #pragma omp parallel for num_threads(slv_t) schedule(static) if(n >= 8192 && slv_t > 1)
+#endif
+            for (i = 0 ; i < n ; i++) {
+                unsigned int idx = map [i + 1] ;
+                if (idx != 0) {
+                    inter [i] = RHS [idx] ;
                 }
-                /* FIXME: Do we need a 'return E_SINGULAR' here? */
             }
-            if (Matrix->SMPkluMatrix->KLUmatrixCommon == NULL) {
-                fprintf (stderr, "Error (Solve): KLUcommon object is NULL. A problem occurred\n") ;
-            }
-            if (Matrix->SMPkluMatrix->KLUmatrixCommon->status == KLU_EMPTY_MATRIX)
+
+            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                             inter, km->KLUmatrixCommon) ;
+
+            if (ret == 0)
             {
-                fprintf (stderr, "Error (Solve): KLU Matrix is empty\n") ;
+                if (km->KLUmatrixCommon->status == KLU_SINGULAR) {
+                    if (ft_ngdebug) {
+                        fprintf(stderr, "Warning (Solve): KLU Matrix is SINGULAR\n");
+                        fprintf(stderr, "  Numerical Rank: %d\n", km->KLUmatrixCommon->numerical_rank);
+                        fprintf(stderr, "  Singular Node: %d\n", km->KLUmatrixCommon->singular_col + 1);
+                    }
+                }
+                if (km->KLUmatrixCommon == NULL) {
+                    fprintf (stderr, "Error (Solve): KLUcommon object is NULL. A problem occurred\n") ;
+                }
+                if (km->KLUmatrixCommon->status == KLU_EMPTY_MATRIX)
+                {
+                    fprintf (stderr, "Error (Solve): KLU Matrix is empty\n") ;
+                }
+                if (km->KLUmatrixNumeric == NULL) {
+                    fprintf (stderr, "Error (Solve): KLUnumeric object is NULL. A problem occurred\n") ;
+                }
+                if (km->KLUmatrixSymbolic == NULL) {
+                    fprintf (stderr, "Error (Solve): KLUsymbolic object is NULL. A problem occurred\n") ;
+                }
             }
-            if (Matrix->SMPkluMatrix->KLUmatrixNumeric == NULL) {
-                fprintf (stderr, "Error (Solve): KLUnumeric object is NULL. A problem occurred\n") ;
-            }
-            if (Matrix->SMPkluMatrix->KLUmatrixSymbolic == NULL) {
-                fprintf (stderr, "Error (Solve): KLUsymbolic object is NULL. A problem occurred\n") ;
-            }
-        }
 
-        if (Matrix->SMPkluMatrix->KLUmatrixNrhs > 0) {
-            memset (RHS, 0, (size_t)Matrix->SMPkluMatrix->KLUmatrixNrhs * sizeof (double)) ;
-        }
-
-        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
-            if (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1] != 0) {
-                RHS [Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld [i + 1]] = Matrix->SMPkluMatrix->KLUmatrixIntermediate [i] ;
+#ifdef USE_OMP
+            if (n >= 8192 && slv_t > 1 && !omp_in_parallel ())
+            {
+                #pragma omp parallel num_threads(slv_t)
+                {
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < nrhs_len ; k++) {
+                        RHS [k] = 0.0 ;
+                    }
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < n ; k++) {
+                        unsigned int idx = map [k + 1] ;
+                        if (idx != 0) {
+                            RHS [idx] = inter [k] ;
+                        }
+                    }
+                }
+            }
+            else
+#endif
+            {
+                if (nrhs_len > 0) {
+                    memset (RHS, 0, (size_t) nrhs_len * sizeof (double)) ;
+                }
+                for (i = 0 ; i < n ; i++) {
+                    unsigned int idx = map [i + 1] ;
+                    if (idx != 0) {
+                        RHS [idx] = inter [i] ;
+                    }
+                }
             }
         }
     } else {
@@ -1076,6 +1279,204 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 }
 
 #if NGSPICE_OPT_GENERAL
+#define KLU_CHORD_BANDS 16
+
+typedef struct sKLUChordCache {
+    KLUmatrix *owner ;
+    const int *Ap_ref ;
+    const int *Ai_ref ;
+    unsigned int n ;
+    unsigned int nz ;
+    unsigned int b_row_lo [KLU_CHORD_BANDS + 1] ;
+    int b_col_base [KLU_CHORD_BANDS + 1] ;
+    int *col_id ;
+    int *col_ptr ;
+    int *b_row ;
+    int *b_ax_pos ;
+    double *x_comp ;
+} KLUChordCache ;
+
+static KLUChordCache **g_chord_table = NULL ;
+static int g_chord_len = 0 ;
+static int g_chord_cap = 0 ;
+
+static void
+klu_chord_cache_free_entry (KLUChordCache *c)
+{
+    if (!c) return ;
+    free (c->col_id) ;
+    free (c->col_ptr) ;
+    free (c->b_row) ;
+    free (c->b_ax_pos) ;
+    free (c->x_comp) ;
+    free (c) ;
+}
+
+static void
+SMPkluChordDestroy (KLUmatrix *km)
+{
+    if (!km || g_chord_len == 0) return ;
+    for (int i = 0 ; i < g_chord_len ; i++)
+    {
+        if (g_chord_table [i] && g_chord_table [i]->owner == km)
+        {
+            klu_chord_cache_free_entry (g_chord_table [i]) ;
+            g_chord_table [i] = g_chord_table [--g_chord_len] ;
+            return ;
+        }
+    }
+}
+
+static KLUChordCache *
+klu_chord_cache_get (KLUmatrix *km)
+{
+    unsigned int n = km->KLUmatrixN ;
+    unsigned int nz = km->KLUmatrixNZ ;
+    const int *Ap = km->KLUmatrixAp ;
+    const int *Ai = km->KLUmatrixAi ;
+
+    for (int i = 0 ; i < g_chord_len ; i++)
+    {
+        KLUChordCache *c = g_chord_table [i] ;
+        if (c && c->owner == km)
+        {
+            if (c->n == n && c->nz == nz && c->Ap_ref == Ap && c->Ai_ref == Ai)
+                return c ;
+            SMPkluChordDestroy (km) ;
+            break ;
+        }
+    }
+
+    KLUChordCache *c = (KLUChordCache *) calloc (1, sizeof (KLUChordCache)) ;
+    if (!c) return NULL ;
+    c->owner  = km ;
+    c->Ap_ref = Ap ;
+    c->Ai_ref = Ai ;
+    c->n      = n ;
+    c->nz     = nz ;
+
+    /* Cache-line aligned (multiples of 8 doubles) disjoint row bands */
+    unsigned int base_chunk = (((n + KLU_CHORD_BANDS - 1) / KLU_CHORD_BANDS) + 7u) & ~7u ;
+    if (base_chunk < 8u) base_chunk = 8u ;
+    c->b_row_lo [0] = 0 ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        unsigned int hi = c->b_row_lo [b] + base_chunk ;
+        if (hi > n || b == KLU_CHORD_BANDS - 1) hi = n ;
+        c->b_row_lo [b + 1] = hi ;
+    }
+
+    unsigned char *band_of_row = (unsigned char *) malloc ((size_t) n) ;
+    if (!band_of_row)
+    {
+        klu_chord_cache_free_entry (c) ;
+        return NULL ;
+    }
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        for (unsigned int r = c->b_row_lo [b] ; r < c->b_row_lo [b + 1] ; r++)
+            band_of_row [r] = (unsigned char) b ;
+    }
+
+    /* Pass 1: count nonzeros and active columns per band */
+    int b_nnz [KLU_CHORD_BANDS] = {0} ;
+    int b_ncols [KLU_CHORD_BANDS] = {0} ;
+    for (unsigned int col = 0 ; col < n ; col++)
+    {
+        unsigned int seen_mask = 0 ;
+        int pend = Ap [col + 1] ;
+        for (int p = Ap [col] ; p < pend ; p++)
+        {
+            int b = band_of_row [Ai [p]] ;
+            b_nnz [b]++ ;
+            seen_mask |= (1u << b) ;
+        }
+        while (seen_mask)
+        {
+            int b = __builtin_ctz (seen_mask) ;
+            b_ncols [b]++ ;
+            seen_mask &= seen_mask - 1u ;
+        }
+    }
+
+    c->b_col_base [0] = 0 ;
+    int b_nz_off [KLU_CHORD_BANDS + 1] ;
+    b_nz_off [0] = 0 ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        c->b_col_base [b + 1] = c->b_col_base [b] + b_ncols [b] ;
+        b_nz_off [b + 1]      = b_nz_off [b] + b_nnz [b] ;
+    }
+    int total_bcols = c->b_col_base [KLU_CHORD_BANDS] ;
+
+    c->col_id   = (int *) malloc ((size_t) (total_bcols > 0 ? total_bcols : 1) * sizeof (int)) ;
+    c->col_ptr  = (int *) malloc ((size_t) (total_bcols + 1) * sizeof (int)) ;
+    c->b_row    = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
+    c->b_ax_pos = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
+    c->x_comp   = (double *) malloc ((size_t) n * sizeof (double)) ;
+    if (!c->col_id || !c->col_ptr || !c->b_row || !c->b_ax_pos || !c->x_comp)
+    {
+        free (band_of_row) ;
+        klu_chord_cache_free_entry (c) ;
+        return NULL ;
+    }
+
+    /* Pass 2: populate monotonic column-major slices per row band */
+    int cur_col_slot [KLU_CHORD_BANDS] ;
+    int cur_nz_slot [KLU_CHORD_BANDS] ;
+    int last_col_in_band [KLU_CHORD_BANDS] ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        cur_col_slot [b]     = c->b_col_base [b] ;
+        cur_nz_slot [b]      = b_nz_off [b] ;
+        last_col_in_band [b] = -1 ;
+    }
+
+    for (unsigned int col = 0 ; col < n ; col++)
+    {
+        int pend = Ap [col + 1] ;
+        for (int p = Ap [col] ; p < pend ; p++)
+        {
+            int row = Ai [p] ;
+            int b = band_of_row [row] ;
+            if (last_col_in_band [b] != (int) col)
+            {
+                int cs = cur_col_slot [b]++ ;
+                c->col_id [cs]  = (int) col ;
+                c->col_ptr [cs] = cur_nz_slot [b] ;
+                last_col_in_band [b] = (int) col ;
+            }
+            int ns = cur_nz_slot [b]++ ;
+            c->b_row [ns]    = row ;
+            c->b_ax_pos [ns] = p ;
+        }
+    }
+    c->col_ptr [total_bcols] = (int) nz ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        int end_cs = c->b_col_base [b + 1] ;
+        if (end_cs <= total_bcols)
+            c->col_ptr [end_cs] = b_nz_off [b + 1] ;
+    }
+    free (band_of_row) ;
+
+    if (g_chord_len == g_chord_cap)
+    {
+        int ncap = (g_chord_cap == 0) ? 8 : g_chord_cap * 2 ;
+        KLUChordCache **ntab = (KLUChordCache **) realloc (g_chord_table,
+            (size_t) ncap * sizeof (KLUChordCache *)) ;
+        if (!ntab)
+        {
+            klu_chord_cache_free_entry (c) ;
+            return NULL ;
+        }
+        g_chord_table = ntab ;
+        g_chord_cap   = ncap ;
+    }
+    g_chord_table [g_chord_len++] = c ;
+    return c ;
+}
+
 /*
  * Shamanskii / Modified Chord Newton step for KLU:
  * Computes exact nonlinear residual r = RHS - (A + Gmin*I) * Xold into
@@ -1109,6 +1510,151 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
     Ai  = km->KLUmatrixAi ;
     Ax  = km->KLUmatrixAx ;
     r   = km->KLUmatrixIntermediate ;
+
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads () ;
+    if (n >= 8192 && max_t > 1 && !omp_in_parallel ())
+    {
+        KLUChordCache *cc = klu_chord_cache_get (km) ;
+        if (cc != NULL)
+        {
+            int chord_t = max_t ;
+            if (km->KLUmatrixNZ < 3000000u)
+            {
+                if (chord_t > 8) chord_t = 8 ;
+            }
+            else
+            {
+                if (chord_t > 16) chord_t = 16 ;
+            }
+
+            if (km->KLUmatrixIdentityMap < 0)
+            {
+                int is_id = 1 ;
+                for (unsigned int k = 0 ; k < n ; k++)
+                {
+                    if (map [k + 1] != k + 1) { is_id = 0 ; break ; }
+                }
+                km->KLUmatrixIdentityMap = is_id ;
+            }
+
+            double * restrict xc = cc->x_comp ;
+            const int * restrict col_id   = cc->col_id ;
+            const int * restrict col_ptr  = cc->col_ptr ;
+            const int * restrict b_row    = cc->b_row ;
+            const int * restrict b_ax_pos = cc->b_ax_pos ;
+            int is_id = (km->KLUmatrixIdentityMap == 1) ;
+
+            #pragma omp parallel num_threads(chord_t)
+            {
+                if (is_id)
+                {
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                        xc [k] = Xold [k + 1] ;
+                }
+                else
+                {
+                    #pragma omp for schedule(static)
+                    for (unsigned int k = 0 ; k < n ; k++)
+                    {
+                        unsigned int idx = map [k + 1] ;
+                        xc [k] = idx ? Xold [idx] : 0.0 ;
+                    }
+                }
+
+                /* L2-resident row-band streaming CSC residual (100% IEEE-754 bit-exact) */
+                #pragma omp for schedule(dynamic, 1)
+                for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+                {
+                    unsigned int r_lo = cc->b_row_lo [b] ;
+                    unsigned int r_hi = cc->b_row_lo [b + 1] ;
+                    if (r_lo >= r_hi) continue ;
+
+                    if (is_id)
+                    {
+                        for (unsigned int row = r_lo ; row < r_hi ; row++)
+                            r [row] = RHS [row + 1] ;
+                    }
+                    else
+                    {
+                        for (unsigned int row = r_lo ; row < r_hi ; row++)
+                        {
+                            unsigned int idx = map [row + 1] ;
+                            r [row] = idx ? RHS [idx] : 0.0 ;
+                        }
+                    }
+
+                    int cs_start = cc->b_col_base [b] ;
+                    int cs_end   = cc->b_col_base [b + 1] ;
+                    unsigned int g_row = r_lo ;
+
+                    for (int cs = cs_start ; cs < cs_end ; cs++)
+                    {
+                        int col = col_id [cs] ;
+                        if (Gmin != 0.0)
+                        {
+                            while (g_row < r_hi && (int) g_row <= col)
+                            {
+                                double xg = xc [g_row] ;
+                                if (xg != 0.0) r [g_row] -= Gmin * xg ;
+                                g_row++ ;
+                            }
+                        }
+                        double xj = xc [col] ;
+                        if (xj == 0.0) continue ;
+                        int q = col_ptr [cs] ;
+                        int qend = col_ptr [cs + 1] ;
+                        for ( ; q + 3 < qend ; q += 4)
+                        {
+                            int i0 = b_row [q],     i1 = b_row [q + 1] ;
+                            int i2 = b_row [q + 2], i3 = b_row [q + 3] ;
+                            double r0 = r [i0] - Ax [b_ax_pos [q]]     * xj ;
+                            double r1 = r [i1] - Ax [b_ax_pos [q + 1]] * xj ;
+                            double r2 = r [i2] - Ax [b_ax_pos [q + 2]] * xj ;
+                            double r3 = r [i3] - Ax [b_ax_pos [q + 3]] * xj ;
+                            r [i0] = r0 ; r [i1] = r1 ; r [i2] = r2 ; r [i3] = r3 ;
+                        }
+                        for ( ; q < qend ; q++)
+                        {
+                            r [b_row [q]] -= Ax [b_ax_pos [q]] * xj ;
+                        }
+                    }
+                    if (Gmin != 0.0)
+                    {
+                        while (g_row < r_hi)
+                        {
+                            double xg = xc [g_row] ;
+                            if (xg != 0.0) r [g_row] -= Gmin * xg ;
+                            g_row++ ;
+                        }
+                    }
+                }
+            }
+
+            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                             r, km->KLUmatrixCommon) ;
+            if (ret == 0)
+                return 0 ;
+
+            double max_dx = 0.0 ;
+            int bad_val = 0 ;
+            #pragma omp parallel for num_threads(chord_t) schedule(static) reduction(max:max_dx) reduction(|:bad_val)
+            for (unsigned int k = 0 ; k < n ; k++)
+            {
+                double a = fabs (r [k]) ;
+                if (!(a < 1.0e100))
+                    bad_val = 1 ;
+                else if (a > max_dx)
+                    max_dx = a ;
+            }
+            if (bad_val)
+                return 0 ;
+            *dx_norm_out = max_dx ;
+            return 1 ;
+        }
+    }
+#endif
 
     for (j = 0 ; j < n ; j++) {
         unsigned int idx = map [j + 1] ;
@@ -1162,6 +1708,42 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
     const unsigned int * restrict map = km->KLUmatrixNodeCollapsingNewToOld ;
     const double * restrict dx = km->KLUmatrixIntermediate ;
     unsigned int j ;
+
+#ifdef USE_OMP
+    int max_t = omp_get_max_threads () ;
+    if (n >= 8192 && max_t > 1 && !omp_in_parallel ())
+    {
+        int commit_t = (max_t > 16) ? 16 : max_t ;
+        if (km->KLUmatrixIdentityMap == 1)
+        {
+            RHS [0] = 0.0 ;
+            #pragma omp parallel for num_threads(commit_t) schedule(static)
+            for (j = 0 ; j < n ; j++)
+                RHS [j + 1] = Xold [j + 1] + dx [j] ;
+            if (km->KLUmatrixNrhs > n + 1)
+                memset (RHS + n + 1, 0, (size_t) (km->KLUmatrixNrhs - (n + 1)) * sizeof (double)) ;
+            return ;
+        }
+        else
+        {
+            unsigned int nrhs_len = km->KLUmatrixNrhs ;
+            #pragma omp parallel num_threads(commit_t)
+            {
+                #pragma omp for schedule(static)
+                for (unsigned int k = 0 ; k < nrhs_len ; k++)
+                    RHS [k] = 0.0 ;
+                #pragma omp for schedule(static)
+                for (unsigned int k = 0 ; k < n ; k++)
+                {
+                    unsigned int idx = map [k + 1] ;
+                    if (idx != 0)
+                        RHS [idx] = Xold [idx] + dx [k] ;
+                }
+            }
+            return ;
+        }
+    }
+#endif
 
     if (km->KLUmatrixNrhs > 0)
         memset (RHS, 0, (size_t) km->KLUmatrixNrhs * sizeof (double)) ;
@@ -2533,6 +3115,7 @@ SMPdestroy (SMPmatrix *Matrix)
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
+        SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
 #endif
         free (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         free (Matrix->SMPkluMatrix) ;
@@ -2580,6 +3163,7 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
+        SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
 #endif
         free (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         free (Matrix->SMPkluMatrix) ;
@@ -3108,9 +3692,13 @@ LoadGmin_CSC (double **diag, unsigned int n, double Gmin)
     unsigned int i ;
 
     if (Gmin != 0.0) {
+#ifdef USE_OMP
+        int gmin_t = omp_get_max_threads () ;
+        if (gmin_t > 16) gmin_t = 16 ;
+        #pragma omp parallel for num_threads(gmin_t) schedule(static) if(n >= 16384 && gmin_t > 1)
+#endif
         for (i = 0 ; i < n ; i++) {
             if (diag [i] != NULL) {
-                // Not all the elements on the diagonal are present, when the circuit is parsed
                 *(diag [i]) += Gmin ;
             }
         }

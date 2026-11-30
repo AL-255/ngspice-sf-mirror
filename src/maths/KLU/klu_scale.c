@@ -15,6 +15,12 @@
  */
 
 #include "klu_internal.h"
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+#include <omp.h>
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#endif
 
 Int KLU_scale           /* return TRUE if successful, FALSE otherwise */
 (
@@ -68,6 +74,92 @@ Int KLU_scale           /* return TRUE if successful, FALSE otherwise */
         Common->status = KLU_INVALID ;
         return (FALSE) ;
     }
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    if (n >= 16384 && scale != 1 && !omp_in_parallel ())
+    {
+        int max_t = omp_get_max_threads () ;
+        if (max_t > 1)
+        {
+            int sc_t = (max_t > 32) ? 32 : max_t ;
+            int fallback = 0 ;
+            int invalid = 0 ;
+            uint64_t * restrict Rs_u64 = (uint64_t *) Rs ;
+
+            #pragma omp parallel num_threads(sc_t) reduction(|:fallback,invalid)
+            {
+                if (scale > 0)
+                {
+                    #pragma omp for schedule(static)
+                    for (Int r = 0 ; r < n ; r++) Rs [r] = 0.0 ;
+                }
+
+                #pragma omp for schedule(dynamic, 1024)
+                for (Int c = 0 ; c < n ; c++)
+                {
+                    Int p0 = Ap [c], p1 = Ap [c + 1] ;
+                    if (p0 > p1)
+                    {
+                        invalid = 1 ;
+                        continue ;
+                    }
+                    Int prev_r = -1 ;
+                    for (Int q = p0 ; q < p1 ; q++)
+                    {
+                        Int r = Ai [q] ;
+                        if (r < 0 || r >= n)
+                        {
+                            invalid = 1 ;
+                            break ;
+                        }
+                        if (r <= prev_r)
+                        {
+                            fallback = 1 ;
+                            break ;
+                        }
+                        prev_r = r ;
+                        if (scale >= 2)
+                        {
+                            double av = fabs (Az [q]) ;
+                            if (av > 0.0)
+                            {
+                                uint64_t ua ;
+                                memcpy (&ua, &av, sizeof (ua)) ;
+                                uint64_t *slot = &Rs_u64 [r] ;
+                                uint64_t cur = __atomic_load_n (slot, __ATOMIC_RELAXED) ;
+                                while (ua > cur)
+                                {
+                                    if (__atomic_compare_exchange_n (slot, &cur, ua, 1,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                                        break ;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!invalid && !fallback && scale > 0)
+                {
+                    #pragma omp for schedule(static)
+                    for (Int r = 0 ; r < n ; r++)
+                    {
+                        if (Rs [r] == 0.0) Rs [r] = 1.0 ;
+                    }
+                }
+            }
+
+            if (invalid)
+            {
+                Common->status = KLU_INVALID ;
+                return (FALSE) ;
+            }
+            if (!fallback)
+            {
+                return (TRUE) ;
+            }
+        }
+    }
+#endif
     for (col = 0 ; col < n ; col++)
     {
         if (Ap [col] > Ap [col+1])

@@ -14,6 +14,43 @@
 #if !defined(COMPLEX) && !defined(DLONG) && defined(USE_OMP)
 #include <omp.h>
 #endif
+#include "klu_sptrsv.h"
+
+#if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
+static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict Lir,
+                                    const double * restrict Lxr, double ujk, Int llen)
+{
+    Int p = 0 ;
+    for ( ; p + 7 < llen ; p += 8)
+    {
+        Int i0 = Lir [p],     i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+        Int i4 = Lir [p + 4], i5 = Lir [p + 5], i6 = Lir [p + 6], i7 = Lir [p + 7] ;
+        double x0 = Xr [i0] - Lxr [p]     * ujk ;
+        double x1 = Xr [i1] - Lxr [p + 1] * ujk ;
+        double x2 = Xr [i2] - Lxr [p + 2] * ujk ;
+        double x3 = Xr [i3] - Lxr [p + 3] * ujk ;
+        double x4 = Xr [i4] - Lxr [p + 4] * ujk ;
+        double x5 = Xr [i5] - Lxr [p + 5] * ujk ;
+        double x6 = Xr [i6] - Lxr [p + 6] * ujk ;
+        double x7 = Xr [i7] - Lxr [p + 7] * ujk ;
+        Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
+        Xr [i4] = x4 ; Xr [i5] = x5 ; Xr [i6] = x6 ; Xr [i7] = x7 ;
+    }
+    for ( ; p + 3 < llen ; p += 4)
+    {
+        Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
+        double x0 = Xr [i0] - Lxr [p]     * ujk ;
+        double x1 = Xr [i1] - Lxr [p + 1] * ujk ;
+        double x2 = Xr [i2] - Lxr [p + 2] * ujk ;
+        double x3 = Xr [i3] - Lxr [p + 3] * ujk ;
+        Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
+    }
+    for ( ; p < llen ; p++)
+    {
+        Xr [Lir [p]] -= Lxr [p] * ujk ;
+    }
+}
+#endif
 
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
 
@@ -609,19 +646,7 @@ static inline void klu_par_refactor_col
         if (ujk != 0.0)
         {
             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-            const Int * restrict Lir = Li ;
-            const double * restrict Lxr = Lx ;
-            for (p = 0 ; p + 3 < llen ; p += 4)
-            {
-                Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
-                double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;
-                x0 -= Lxr [p]     * ujk ;
-                x1 -= Lxr [p + 1] * ujk ;
-                x2 -= Lxr [p + 2] * ujk ;
-                x3 -= Lxr [p + 3] * ujk ;
-                Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
-            }
-            for ( ; p < llen ; p++) Xr [Lir [p]] -= Lxr [p] * ujk ;
+            klu_scatter_sub (Xr, Li, Lx, ujk, llen) ;
         }
     }
     for (up = fast_end ; up < ulen ; up++)
@@ -644,19 +669,7 @@ static inline void klu_par_refactor_col
         if (ujk != 0.0)
         {
             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
-            const Int * restrict Lir = Li ;
-            const double * restrict Lxr = Lx ;
-            for (p = 0 ; p + 3 < llen ; p += 4)
-            {
-                Int i0 = Lir [p], i1 = Lir [p + 1], i2 = Lir [p + 2], i3 = Lir [p + 3] ;
-                double x0 = Xr [i0], x1 = Xr [i1], x2 = Xr [i2], x3 = Xr [i3] ;
-                x0 -= Lxr [p]     * ujk ;
-                x1 -= Lxr [p + 1] * ujk ;
-                x2 -= Lxr [p + 2] * ujk ;
-                x3 -= Lxr [p + 3] * ujk ;
-                Xr [i0] = x0 ; Xr [i1] = x1 ; Xr [i2] = x2 ; Xr [i3] = x3 ;
-            }
-            for ( ; p < llen ; p++) Xr [Lir [p]] -= Lxr [p] * ujk ;
+            klu_scatter_sub (Xr, Li, Lx, ujk, llen) ;
         }
     }
 
@@ -751,6 +764,7 @@ static Int klu_refactor_parallel_exec
 
     Int min_sing_col = n ;
     volatile int abort_sing = 0 ;
+    KLUSolveSched *solve_sched = klu_solve_sched_get (Numeric) ;
 
     #pragma omp parallel num_threads(eff_threads) reduction(min:min_sing_col)
     {
@@ -998,6 +1012,12 @@ static Int klu_refactor_parallel_exec
                 #pragma omp for schedule(static)
                 for (Int k = 0 ; k < n ; k++) Rs [k] = Xwork [k] ;
             }
+        }
+
+        /* 7. Zero-fork CSR gather for parallel KLU_solve inside existing team */
+        if (solve_sched != NULL && !(halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED)))
+        {
+            klu_solve_sched_update_omp (solve_sched, Numeric) ;
         }
     }
 
@@ -1519,32 +1539,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                         {
                             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
-                            double * restrict Xr = X ;
-                            const Int * restrict Lir = Li ;
-                            const double * restrict Lxr = Lx ;
-                            for (p = 0 ; p + 3 < llen ; p += 4)
-                            {
-                                Int i0 = Lir [p] ;
-                                Int i1 = Lir [p + 1] ;
-                                Int i2 = Lir [p + 2] ;
-                                Int i3 = Lir [p + 3] ;
-                                double x0 = Xr [i0] ;
-                                double x1 = Xr [i1] ;
-                                double x2 = Xr [i2] ;
-                                double x3 = Xr [i3] ;
-                                x0 -= Lxr [p]     * ujk ;
-                                x1 -= Lxr [p + 1] * ujk ;
-                                x2 -= Lxr [p + 2] * ujk ;
-                                x3 -= Lxr [p + 3] * ujk ;
-                                Xr [i0] = x0 ;
-                                Xr [i1] = x1 ;
-                                Xr [i2] = x2 ;
-                                Xr [i3] = x3 ;
-                            }
-                            for ( ; p < llen ; p++)
-                            {
-                                Xr [Lir [p]] -= Lxr [p] * ujk ;
-                            }
+                            klu_scatter_sub (X, Li, Lx, ujk, llen) ;
 #else
                             for (p = 0 ; p < llen ; p++)
                             {
@@ -1912,32 +1907,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                         {
                             GET_POINTER (LU, Lip, Llen, Li, Lx, j, llen) ;
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
-                            double * restrict Xr = X ;
-                            const Int * restrict Lir = Li ;
-                            const double * restrict Lxr = Lx ;
-                            for (p = 0 ; p + 3 < llen ; p += 4)
-                            {
-                                Int i0 = Lir [p] ;
-                                Int i1 = Lir [p + 1] ;
-                                Int i2 = Lir [p + 2] ;
-                                Int i3 = Lir [p + 3] ;
-                                double x0 = Xr [i0] ;
-                                double x1 = Xr [i1] ;
-                                double x2 = Xr [i2] ;
-                                double x3 = Xr [i3] ;
-                                x0 -= Lxr [p]     * ujk ;
-                                x1 -= Lxr [p + 1] * ujk ;
-                                x2 -= Lxr [p + 2] * ujk ;
-                                x3 -= Lxr [p + 3] * ujk ;
-                                Xr [i0] = x0 ;
-                                Xr [i1] = x1 ;
-                                Xr [i2] = x2 ;
-                                Xr [i3] = x3 ;
-                            }
-                            for ( ; p < llen ; p++)
-                            {
-                                Xr [Lir [p]] -= Lxr [p] * ujk ;
-                            }
+                            klu_scatter_sub (X, Li, Lx, ujk, llen) ;
 #else
                             for (p = 0 ; p < llen ; p++)
                             {
@@ -2092,6 +2062,13 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                 ASSERT (KLU_valid_LU (nk, FALSE, Uip, Ulen, LU)) ;
             }
         }
+    }
+#endif
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    if (Common->status == KLU_OK)
+    {
+        klu_solve_sched_update (Numeric) ;
     }
 #endif
 
