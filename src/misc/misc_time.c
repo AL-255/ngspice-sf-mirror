@@ -20,6 +20,7 @@ Copyright 1990 Regents of the University of California.  All rights reserved.
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdlib.h>
+#include <sys/sysctl.h>
 #endif
 
 #if defined(HAS_WINGUI) || defined(__MINGW32__) || defined(_MSC_VER)
@@ -476,6 +477,32 @@ ngspice_note_circuit_work(const void *ckt, int work, int nz)
 
 #if defined(__APPLE__)
 static int s_apple_qos_nt = 0;
+static int s_apple_large_cores = -1;
+
+int
+ngspice_apple_large_cores(void)
+{
+    int cached = __atomic_load_n(&s_apple_large_cores, __ATOMIC_ACQUIRE);
+    if (cached >= 0)
+        return cached;
+    int nlevels = 0;
+    size_t sz = sizeof(int);
+    if (sysctlbyname("hw.nperflevels", &nlevels, &sz, NULL, 0) != 0 || nlevels <= 1) {
+        __atomic_store_n(&s_apple_large_cores, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    int p0 = 0, p1 = 0;
+    sz = sizeof(int);
+    (void)sysctlbyname("hw.perflevel0.physicalcpu", &p0, &sz, NULL, 0);
+    int large = p0;
+    if (nlevels >= 3) {
+        sz = sizeof(int);
+        (void)sysctlbyname("hw.perflevel1.physicalcpu", &p1, &sz, NULL, 0);
+        large += p1;
+    }
+    __atomic_store_n(&s_apple_large_cores, large, __ATOMIC_RELEASE);
+    return large;
+}
 
 static inline void
 ngspice_apple_boost_self_qos(void)

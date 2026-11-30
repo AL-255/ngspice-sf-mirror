@@ -1203,8 +1203,17 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
             double * restrict inter = km->KLUmatrixIntermediate ;
             unsigned int nrhs_len = km->KLUmatrixNrhs ;
 #ifdef USE_OMP
+#if defined(__APPLE__)
+            extern int ngspice_apple_large_cores (void) ;
+#endif
             int slv_t = omp_get_max_threads () ;
             if (slv_t > 16) slv_t = 16 ;
+#if defined(__APPLE__)
+            {
+                int lc = ngspice_apple_large_cores () ;
+                if (lc > 0 && slv_t > lc) slv_t = lc ;
+            }
+#endif
             #pragma omp parallel for num_threads(slv_t) schedule(static) if(n >= 8192 && slv_t > 1)
 #endif
             for (i = 0 ; i < n ; i++) {
@@ -1527,6 +1536,13 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             {
                 if (chord_t > 16) chord_t = 16 ;
             }
+#if defined(__APPLE__)
+            {
+                extern int ngspice_apple_large_cores (void) ;
+                int lc = ngspice_apple_large_cores () ;
+                if (lc > 0 && chord_t > lc) chord_t = lc ;
+            }
+#endif
 
             if (km->KLUmatrixIdentityMap < 0)
             {
@@ -1714,6 +1730,13 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
     if (n >= 8192 && max_t > 1 && !omp_in_parallel ())
     {
         int commit_t = (max_t > 16) ? 16 : max_t ;
+#if defined(__APPLE__)
+        {
+            extern int ngspice_apple_large_cores (void) ;
+            int lc = ngspice_apple_large_cores () ;
+            if (lc > 0 && commit_t > lc) commit_t = lc ;
+        }
+#endif
         if (km->KLUmatrixIdentityMap == 1)
         {
             RHS [0] = 0.0 ;

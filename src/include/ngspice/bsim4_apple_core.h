@@ -863,6 +863,8 @@ typedef struct {
     double          *eval_vbs;
     const double    *kluAxBase;
     int              kluNz;
+    double          *gatherStampBuf;
+    const uint32_t  *gatherValBase;
     int              nGroups;
     int              nElig;
     /* Pack-level step cache metadata (checked ONCE per CKTload instead of per transistor!) */

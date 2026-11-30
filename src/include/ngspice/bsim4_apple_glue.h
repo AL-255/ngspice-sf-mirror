@@ -31,8 +31,6 @@ B4P(isAvxEligibleTran)(CKTcircuit *ckt)
         return 0;
     if (mode & (MODEINITSMSIG | MODEINITTRAN | MODEINITJCT | MODEINITFIX | MODEDCTRANCURVE | MODEDC))
         return 0;
-    if (ckt->CKTbypass)
-        return 0;
     if ((ckt->CKTintegrateMethod != GEAR && ckt->CKTintegrateMethod != TRAPEZOIDAL) ||
         !(ckt->CKTorder == 1 || ckt->CKTorder == 2 ||
           (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3)))
@@ -1047,6 +1045,57 @@ B4P(stampOneDirect)(
             *(here->B4P(SPsPtr)) -= mgs;
             *(here->B4P(SspPtr)) -= mgs;
             *(here->B4P(SsPtr))  += mgs;
+        }
+    } else if (stamp_mode == 4) {
+        double * restrict dst = pack->gatherStampBuf + pack->gatherValBase[c->instIdx];
+        if (c->sNodePrime == c->bNodePrime && !c->has_dint && !c->has_sint) {
+            dst[0]  =  st[0];
+            dst[1]  = -st[1];
+            dst[2]  =  st[3] + st[2];
+            dst[3]  =  st[4];
+            dst[4]  =  st[5];
+            dst[5]  =  st[6] + st[7];
+            dst[6]  =  st[8];
+            dst[7]  =  st[9];
+            dst[8]  = -(st[10] + st[11]);
+            dst[9]  =  st[16] - st[12];
+            dst[10] =  st[13] + st[17];
+            dst[11] = (st[14] - st[15]) + (st[18] + st[19]);
+        } else {
+            dst[0]  =  st[0];
+            dst[1]  = -st[1];
+            dst[2]  =  st[2];
+            dst[3]  =  st[3];
+            dst[4]  =  st[4];
+            dst[5]  =  st[5];
+            dst[6]  =  st[6];
+            dst[7]  =  st[7];
+            dst[8]  =  st[8];
+            dst[9]  =  st[9];
+            dst[10] = -st[10];
+            dst[11] = -st[11];
+            dst[12] = -st[12];
+            dst[13] =  st[13];
+            dst[14] =  st[14];
+            dst[15] = -st[15];
+            dst[16] =  st[16];
+            dst[17] =  st[17];
+            dst[18] =  st[18];
+            dst[19] =  st[19];
+            int k = 20;
+            if (__builtin_expect(c->has_dint, 0)) {
+                double mgd = sp->mgd;
+                dst[k]     = -mgd;
+                dst[k + 1] = -mgd;
+                dst[k + 2] =  mgd;
+                k += 3;
+            }
+            if (__builtin_expect(c->has_sint, 0)) {
+                double mgs = sp->mgs;
+                dst[k]     = -mgs;
+                dst[k + 1] = -mgs;
+                dst[k + 2] =  mgs;
+            }
         }
     } else {
         B4P(instance) *here = InstArray[c->instIdx];

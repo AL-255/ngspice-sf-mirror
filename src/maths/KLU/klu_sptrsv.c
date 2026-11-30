@@ -516,6 +516,10 @@ static int klu_block_sptrsv_build (KLUBlockSpTRSV *blk, Int block, Int nk, Int k
     return TRUE ;
 }
 
+#if defined(__APPLE__)
+extern int ngspice_apple_large_cores (void) ;
+#endif
+
 void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_common *Common)
 {
     if (Numeric == NULL || Symbolic == NULL || Common == NULL) return ;
@@ -545,6 +549,16 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
     {
         if (nthreads > 32) nthreads = 32 ;
     }
+#if defined(__APPLE__)
+    /* On heterogeneous Apple Silicon (Super/P + E cores), keep barrier-heavy
+     * triangular SpTRSV strictly on large cores so E-cores never stall wavefronts. */
+    if (getenv ("NGSPICE_NO_APPLE_SPTRSV_CLAMP") == NULL)
+    {
+        int large = ngspice_apple_large_cores () ;
+        if (large > 0 && nthreads > large)
+            nthreads = large ;
+    }
+#endif
 
     klu_solve_sched_free (Numeric) ;
 

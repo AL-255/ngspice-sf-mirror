@@ -410,7 +410,7 @@ CKTcircuit *ckt)
                             }
                         }
                         #pragma omp barrier
-                        #pragma omp for schedule(static)
+                        #pragma omp for schedule(dynamic, 512)
                         for (int i = 0; i < count; i++) {
                             BSIM4v5packInstStampsFromHere(InstArray[i], gs, i);
                         }
@@ -464,22 +464,25 @@ CKTcircuit *ckt)
                 B4GatherSched *gs = BSIM4v5ensureGather(model, ckt);
                 if (gs != NULL) {
                     double * restrict rhs = ckt->CKTrhs;
+                    BSIM4ApplePack *pack = (BSIM4ApplePack *)model->BSIM4v5AvxBlocks;
+                    if (pack != NULL) {
+                        pack->gatherStampBuf = gs->stampBuf;
+                        pack->gatherValBase  = gs->instValBase;
+                    }
                     #pragma omp parallel num_threads(eff) reduction(|:error)
                     {
-                        BSIM4v5runApplePack(model, ckt, NULL, NULL, 0, is_dc_apple, force_aos);
+                        BSIM4v5runApplePack(model, ckt, NULL, NULL, 4, is_dc_apple, force_aos);
                         if (nFb > 0) {
                             #pragma omp for schedule(static) nowait
                             for (int fi = 0; fi < nFb; fi++) {
-                                int local_error = BSIM4v5LoadOMP_core(InstArray[fbIdx[fi]], ckt, NULL, NULL, NULL);
+                                int idx_fb = fbIdx[fi];
+                                int local_error = BSIM4v5LoadOMP_core(InstArray[idx_fb], ckt, NULL, NULL, NULL);
                                 if (local_error)
                                     error |= local_error;
+                                BSIM4v5packInstStampsFromHere(InstArray[idx_fb], gs, idx_fb);
                             }
                         }
                         #pragma omp barrier
-                        #pragma omp for schedule(static)
-                        for (int i = 0; i < count; i++) {
-                            BSIM4v5packInstStampsFromHere(InstArray[i], gs, i);
-                        }
                         b4_exec_gather_in_parallel(gs, rhs);
                     }
                     return error;
