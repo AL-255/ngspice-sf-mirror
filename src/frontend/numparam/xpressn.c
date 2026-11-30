@@ -14,6 +14,8 @@
 #include "../frontend/variable.h"
 #include "ngspice/compatmode.h"
 #include "ngspice/stringskip.h"
+#include "ngspice/iferrmsg.h"
+#include "ngspice/fteext.h"
 
 
 /* random numbers in /maths/misc/randnumb.c */
@@ -84,15 +86,9 @@ limit(double nominal_val, double abs_variation)
     return (nominal_val + (drand() > 0 ? abs_variation : -1. * abs_variation));
 }
 
-/* The list of built-in functions. Patch 'mathfunction', here to get more ...
+/* The list of built-in functions. Patch 'mathfunction' & 'fast_fmath_keyword' to add more.
  * Function "vec" and following take a string argument and must come last.
  */
-
-static const char *fmathS =     /* all math functions */
-    "sqr sqrt sin cos exp ln arctan abs pow pwr max min int log log10 sinh cosh"
-    " tanh ternary_fcn agauss sgn gauss unif aunif limit ceil floor"
-    " asin acos atan asinh acosh atanh tan nint"
-    " vec var";
 
 
 enum {
@@ -261,6 +257,7 @@ initdico(dico_t *dico)
     dico->errcount = 0;
 
     dico->symbols = TMALLOC(NGHASHPTR, asize);
+    dico->scope_pool = TMALLOC(NGHASHPTR, asize);
     dico->inst_name = TMALLOC(char*, asize);
     dico->max_stack_depth = asize;
     dico->stack_depth = 0;              /* top of the stack */
@@ -268,6 +265,9 @@ initdico(dico_t *dico)
     dico->symbols[0] = nghash_init(NGHASH_MIN_SIZE);
     nghash_unique(dico->symbols[0], TRUE); /* no rewrite of global symbols */
 
+    dico->free_entries = NULL;
+    dico->subckt_sigs = NULL;
+    dico->need_inst_symbols = TRUE;
     dico->inst_symbols = NULL;          /* instance qualified are lazily allocated */
 
     if (newcompat.hs)
@@ -277,11 +277,49 @@ initdico(dico_t *dico)
     dico->cardline = NULL;
 }
 
+void
+dico_free_pools(dico_t *dico)
+{
+    if (!dico)
+        return;
+    if (dico->scope_pool) {
+        for (int k = 1; k < dico->max_stack_depth; k++) {
+            if (dico->scope_pool[k]) {
+                if (k <= dico->stack_depth && dico->symbols && dico->symbols[k] == dico->scope_pool[k])
+                    dico->symbols[k] = NULL;
+                nghash_free(dico->scope_pool[k], del_attrib, NULL);
+                dico->scope_pool[k] = NULL;
+            }
+        }
+        txfree(dico->scope_pool);
+        dico->scope_pool = NULL;
+    }
+    while (dico->free_entries) {
+        entry_t *nx = dico->free_entries->free_next;
+        txfree(dico->free_entries);
+        dico->free_entries = nx;
+    }
+    if (dico->subckt_sigs) {
+        for (int i = 0; i <= dico->linecount; i++) {
+            nupa_subckt_sig_t *sig = dico->subckt_sigs[i];
+            if (sig) {
+                for (int p = 0; p < sig->n_params; p++)
+                    txfree(sig->param_names[p]);
+                txfree(sig->param_names);
+                txfree(sig->subname);
+                txfree(sig);
+            }
+        }
+        txfree(dico->subckt_sigs);
+        dico->subckt_sigs = NULL;
+    }
+}
+
 
 void
 dico_free_entry(entry_t *entry)
 {
-    if (entry->symbol)
+    if (entry->symbol && entry->symbol != entry->sym_inline)
         txfree(entry->symbol);
     txfree(entry);
 }
@@ -301,14 +339,41 @@ dicostack_push(dico_t *dico, char *inst_name)
     dico->stack_depth++;
 
     if (dico->stack_depth >= dico->max_stack_depth) {
+        int old_max = dico->max_stack_depth;
         int asize = (dico->max_stack_depth *= 2);
         dico->symbols = TREALLOC(NGHASHPTR, dico->symbols, asize);
         dico->inst_name = TREALLOC(char*, dico->inst_name, asize);
+        if (dico->scope_pool) {
+            dico->scope_pool = TREALLOC(NGHASHPTR, dico->scope_pool, asize);
+            memset(dico->scope_pool + old_max, 0, (size_t)(asize - old_max) * sizeof(NGHASHPTR));
+        }
     }
 
-    /* lazy allocation - don't allocate space if we can help it */
-    dico->symbols[dico->stack_depth] = NULL;
+    /* reuse pooled local hash table when inst_symbols are not needed */
+    dico->symbols[dico->stack_depth] =
+        (!dico->need_inst_symbols && dico->scope_pool)
+            ? dico->scope_pool[dico->stack_depth]
+            : NULL;
     dico->inst_name[dico->stack_depth] = inst_name;
+}
+
+static dico_t *s_recycle_dico = NULL;
+
+static void
+recycle_entry_cb(void *entry_p)
+{
+    entry_t *entry = (entry_t *)entry_p;
+    if (!entry)
+        return;
+    if (entry->symbol && entry->symbol != entry->sym_inline)
+        txfree(entry->symbol);
+    entry->symbol = NULL;
+    if (entry->sbbase) {
+        tfree(entry->sbbase);
+        entry->sbbase = NULL;
+    }
+    entry->free_next = s_recycle_dico->free_entries;
+    s_recycle_dico->free_entries = entry;
 }
 
 
@@ -326,12 +391,30 @@ dicostack_pop(dico_t *dico)
         return;
     }
 
+    inst_name = dico->inst_name[dico->stack_depth];
+    htable_p = dico->symbols[dico->stack_depth];
+
+    if (!dico->need_inst_symbols) {
+        if (htable_p) {
+            s_recycle_dico = dico;
+            nghash_empty(htable_p, recycle_entry_cb, NULL);
+            if (dico->scope_pool)
+                dico->scope_pool[dico->stack_depth] = htable_p;
+            else
+                nghash_free(htable_p, NULL, NULL);
+        }
+        if (inst_name)
+            tfree(inst_name);
+        dico->inst_name[dico->stack_depth] = NULL;
+        dico->symbols[dico->stack_depth] = NULL;
+        dico->stack_depth--;
+        return;
+    }
+
     /* -----------------------------------------------------------------
      * Keep instance parameters around by transferring current local
      * scope variables to an instance qualified hash table.
      * ----------------------------------------------------------------- */
-    inst_name = dico->inst_name[dico->stack_depth];
-    htable_p = dico->symbols[dico->stack_depth];
     if (htable_p) {
 #if NGSPICE_OPT_GENERAL
         size_t inst_len = strlen(inst_name);
@@ -370,7 +453,8 @@ dicostack_pop(dico_t *dico)
 #endif
                     memcpy(new_sym, qname, qlen + 1);
                 }
-                txfree(entry->symbol);
+                if (entry->symbol && entry->symbol != entry->sym_inline)
+                    txfree(entry->symbol);
                 entry->symbol = new_sym;
                 entry->level = dico->stack_depth;
             } else {
@@ -481,8 +565,23 @@ attrib(dico_t *dico, NGHASHPTR htable_p, char *t, char op)
     }
 
     if (!entry) {
-        entry = TMALLOC(entry_t, 1);
-        entry->symbol = copy(t);
+        size_t tlen = strlen(t);
+        if (dico->free_entries) {
+            entry = dico->free_entries;
+            dico->free_entries = entry->free_next;
+            entry->free_next = NULL;
+        } else {
+            entry = TMALLOC(entry_t, 1);
+        }
+        if (tlen < sizeof(entry->sym_inline)) {
+            memcpy(entry->sym_inline, t, tlen + 1);
+            entry->symbol = entry->sym_inline;
+        } else {
+            entry->symbol = copy(t);
+        }
+        entry->vl = 0.0;
+        entry->ivl = 0;
+        entry->sbbase = NULL;
         entry->tp = NUPA_UNKNOWN;      /* signal Unknown */
         entry->level = dico->stack_depth;
         nghash_insert(htable_p, t, entry);
@@ -502,7 +601,8 @@ del_attrib(void *entry_p)
 {
     entry_t *entry = (entry_t*) entry_p;
     if(entry) {
-        tfree(entry->symbol);
+        if (entry->symbol && entry->symbol != entry->sym_inline)
+            tfree(entry->symbol);
         if (entry->sbbase)
             tfree(entry->sbbase);
         tfree(entry);
@@ -533,8 +633,12 @@ nupa_define(dico_t *dico,
     NGHASHPTR htable_p;         /* hash table */
 
     /* can't be lazy anymore */
-    if (!(dico->symbols[dico->stack_depth]))
-        dico->symbols[dico->stack_depth] = nghash_init(NGHASH_MIN_SIZE);
+    if (!(dico->symbols[dico->stack_depth])) {
+        NGHASHPTR h = nghash_init((dico->stack_depth > 0) ? 64 : NGHASH_MIN_SIZE);
+        dico->symbols[dico->stack_depth] = h;
+        if (dico->stack_depth > 0 && !dico->need_inst_symbols && dico->scope_pool)
+            dico->scope_pool[dico->stack_depth] = h;
+    }
 
     htable_p = dico->symbols[dico->stack_depth];
 
@@ -617,14 +721,16 @@ findsubckt(dico_t *dico, const char *s)
 {
     const char *name_e = skip_back_ws(s + strlen(s), s);
     const char *name_b = skip_back_non_ws(name_e, s);
-
+    size_t nlen = (size_t)(name_e - name_b);
+    char sbuf[256];
+    char *key = (nlen < sizeof(sbuf)) ? sbuf : TMALLOC(char, nlen + 1);
     entry_t *entry;             /* symbol table entry */
 
-    DS_CREATE(ustr, 200); /* u= subckt name is last token in string s */
-
-    pscopy(&ustr, name_b, name_e);
-    entry = entrynb(dico, ds_get_buf(&ustr));
-    ds_free(&ustr);
+    memcpy(key, name_b, nlen);
+    key[nlen] = '\0';
+    entry = entrynb(dico, key);
+    if (key != sbuf)
+        txfree(key);
 
     if (entry && (entry->tp == NUPA_SUBCKT)) {
         return entry->ivl;
@@ -637,26 +743,84 @@ findsubckt(dico_t *dico, const char *s)
 
 /************ input scanner stuff **************/
 
-static unsigned char
-keyword(const char *keys, const char *s, const char *s_end)
+static inline unsigned char
+fast_fmath_keyword(const char *s, const char *s_end)
 {
-    /* return 0 if s not found in list keys, else the ordinal number */
-    unsigned char j = 1;
-
-    if (!*s)
-        return 0;
-
-    for (;;) {
-        const char *p = s;
-        while ((p < s_end) && (*p == *keys))
-            p++, keys++;
-        if ((p >= s_end) && ((unsigned char) (*keys) <= ' '))
-            return j;
-        keys = strchr(keys, ' ');
-        if (!keys)
+    size_t len = (size_t)(s_end - s);
+    switch (len) {
+    case 2:
+        return (s[0] == 'l' && s[1] == 'n') ? XFU_LN : 0;
+    case 3:
+        switch (s[0]) {
+        case 'a': return (s[1] == 'b' && s[2] == 's') ? XFU_ABS : 0;
+        case 'c': return (s[1] == 'o' && s[2] == 's') ? XFU_COS : 0;
+        case 'e': return (s[1] == 'x' && s[2] == 'p') ? XFU_EXP : 0;
+        case 'i': return (s[1] == 'n' && s[2] == 't') ? XFU_INT : 0;
+        case 'l': return (s[1] == 'o' && s[2] == 'g') ? XFU_LOG : 0;
+        case 'm':
+            if (s[1] == 'a' && s[2] == 'x') return XFU_MAX;
+            if (s[1] == 'i' && s[2] == 'n') return XFU_MIN;
             return 0;
-        keys++;
-        j++;
+        case 'p':
+            if (s[1] == 'o' && s[2] == 'w') return XFU_POW;
+            if (s[1] == 'w' && s[2] == 'r') return XFU_PWR;
+            return 0;
+        case 's':
+            if (s[1] == 'q' && s[2] == 'r') return XFU_SQR;
+            if (s[1] == 'i' && s[2] == 'n') return XFU_SIN;
+            if (s[1] == 'g' && s[2] == 'n') return XFU_SGN;
+            return 0;
+        case 't': return (s[1] == 'a' && s[2] == 'n') ? XFU_TAN : 0;
+        case 'v':
+            if (s[1] == 'e' && s[2] == 'c') return XFU_VEC;
+            if (s[1] == 'a' && s[2] == 'r') return XFU_VAR;
+            return 0;
+        default: return 0;
+        }
+    case 4:
+        switch (s[0]) {
+        case 'a':
+            if (memcmp(s, "asin", 4) == 0) return XFU_ASIN;
+            if (memcmp(s, "acos", 4) == 0) return XFU_ACOS;
+            if (memcmp(s, "atan", 4) == 0) return XFU_ATAN;
+            return 0;
+        case 'c':
+            if (memcmp(s, "cosh", 4) == 0) return XFU_COSH;
+            if (memcmp(s, "ceil", 4) == 0) return XFU_CEIL;
+            return 0;
+        case 'n': return (memcmp(s, "nint", 4) == 0) ? XFU_NINT : 0;
+        case 's':
+            if (memcmp(s, "sqrt", 4) == 0) return XFU_SQRT;
+            if (memcmp(s, "sinh", 4) == 0) return XFU_SINH;
+            return 0;
+        case 't': return (memcmp(s, "tanh", 4) == 0) ? XFU_TANH : 0;
+        case 'u': return (memcmp(s, "unif", 4) == 0) ? XFU_UNIF : 0;
+        default: return 0;
+        }
+    case 5:
+        switch (s[0]) {
+        case 'a':
+            if (memcmp(s, "aunif", 5) == 0) return XFU_AUNIF;
+            if (memcmp(s, "asinh", 5) == 0) return XFU_ASINH;
+            if (memcmp(s, "acosh", 5) == 0) return XFU_ACOSH;
+            if (memcmp(s, "atanh", 5) == 0) return XFU_ATANH;
+            return 0;
+        case 'f': return (memcmp(s, "floor", 5) == 0) ? XFU_FLOOR : 0;
+        case 'g': return (memcmp(s, "gauss", 5) == 0) ? XFU_GAUSS : 0;
+        case 'l':
+            if (memcmp(s, "log10", 5) == 0) return XFU_LOG10;
+            if (memcmp(s, "limit", 5) == 0) return XFU_LIMIT;
+            return 0;
+        default: return 0;
+        }
+    case 6:
+        if (memcmp(s, "agauss", 6) == 0) return XFU_AGAUSS;
+        if (memcmp(s, "arctan", 6) == 0) return XFU_ARCTAN;
+        return 0;
+    case 11:
+        return (memcmp(s, "ternary_fcn", 11) == 0) ? XFU_TERNARY_FCN : 0;
+    default:
+        return 0;
     }
 }
 
@@ -698,16 +862,15 @@ fetchnumber(dico_t *dico, const char **pi, bool *perror)
 {
     double u;
     int n = 0;
-
+    char *endp = NULL;
     const char *s = *pi;
 
-    if (1 != sscanf(s, "%lG%n", &u, &n)) {
-
+    u = strtod(s, &endp);
+    if (endp == s) {
         *perror = message(dico, "Number format error: \"%s\"\n", s);
-
         return 0.0;             /* FIXME return NaN */
-
     }
+    n = (int)(endp - s);
 
     u *= parseunit(s + n);
 
@@ -840,7 +1003,13 @@ operate(char op, double x, double y)
         x = x / y;
         break;
     case '^':                   /* power */
-        if (newcompat.hs) {
+        if (newcompat.spe) {
+            if (x < 0)
+                x = pow(x, round(y));
+            else
+                x = pow(x, y);
+        }
+        else if (newcompat.hs) {
             if (x < 0)
                 x = pow(x, round(y));
             else if (x == 0)
@@ -952,8 +1121,6 @@ formula(dico_t *dico, const char *s, const char *s_end, bool *perror)
     bool ok;
     const char *s_orig = s;
 
-    DS_CREATE(tstr, 200);
-
     for (i = 0; i <= nprece; i++) {
         accu[i] = 0.0;
         oper[i] = ' ';
@@ -1012,6 +1179,7 @@ formula(dico_t *dico, const char *s, const char *s_end, bool *perror)
             } else if (fu >= XFU_VEC) {
                 struct dvec *d;
                 char        *vec_name;
+                DS_CREATE(tstr, 200);
 
                 /* Special case: function with string arg.
                  * Try to evaluate any string expression, else use directly.
@@ -1048,6 +1216,7 @@ formula(dico_t *dico, const char *s, const char *s_end, bool *perror)
                     if (!cp_getvar(vec_name, CP_REAL, &u, sizeof u))
                         u = 0;
                 }
+                ds_free(&tstr);
                 state = S_atom;
                 s = kptr + 1;
                 fu = 0;
@@ -1083,13 +1252,18 @@ formula(dico_t *dico, const char *s, const char *s_end, bool *perror)
             fu = 0;
         } else if (alfa(c)) {
             const char *s_next = fetchid(s, s_end);
-            fu = keyword(fmathS, s, s_next); /* numeric function? */
+            fu = fast_fmath_keyword(s, s_next); /* numeric function? */
             if (fu > 0) {
                 state = S_init;  /* S_init means: ignore for the moment */
             } else {
-                ds_clear(&tstr);
-                pscopy(&tstr, s, s_next);
-                u = fetchnumentry(dico, ds_get_buf(&tstr), &error);
+                size_t idlen = (size_t)(s_next - s);
+                char idbuf[256];
+                char *idp = (idlen < sizeof(idbuf)) ? idbuf : TMALLOC(char, idlen + 1);
+                memcpy(idp, s, idlen);
+                idp[idlen] = '\0';
+                u = fetchnumentry(dico, idp, &error);
+                if (idp != idbuf)
+                    txfree(idp);
                 state = S_atom;
             }
             s = s_next;
@@ -1184,8 +1358,6 @@ formula(dico_t *dico, const char *s, const char *s_end, bool *perror)
 
     *perror = error;
 
-    ds_free(&tstr);
-
     if (error)
         return 1.0;
     else
@@ -1235,6 +1407,8 @@ static char *string_expr(dico_t *dico, DSTRINGPTR qstr_p,
             }
         } else {
             /* Last option: naked string-valued param. */
+            if (!alfa(*t))
+                return NULL;
 
             tie = t;
             t = fetchid(t, t_end);
@@ -1244,14 +1418,17 @@ static char *string_expr(dico_t *dico, DSTRINGPTR qstr_p,
         /* Now pointers tie, t should bracket an identifier. */
 
         {
-            DS_CREATE(lcl_str, 200);
-            entry_t    *entry;
+            size_t idlen = (size_t)(t - tie);
+            char   lcl_buf[256];
+            char  *lcl_p = (idlen < sizeof(lcl_buf)) ? lcl_buf : TMALLOC(char, idlen + 1);
+            entry_t *entry;
 
             /* Formula is a single identifier. */
-
-            pscopy(&lcl_str, tie, t);
-            entry = entrynb(dico, ds_get_buf(&lcl_str));
-            ds_free(&lcl_str);
+            memcpy(lcl_p, tie, idlen);
+            lcl_p[idlen] = '\0';
+            entry = entrynb(dico, lcl_p);
+            if (lcl_p != lcl_buf)
+                txfree(lcl_p);
             if (entry && (entry->tp == NUPA_STRING)) {
                 if (qstr_p)
                     pscat(qstr_p, entry->sbbase, NULL);
@@ -1292,6 +1469,33 @@ evaluate_expr(dico_t *dico, DSTRINGPTR qstr_p, const char *t, const char * const
 {
     bool err = 0;
     double u;
+    const char *tb = t, *te = t_end;
+
+    while (tb < te && (unsigned char)*tb <= ' ')
+        tb++;
+    while (te > tb && (unsigned char)te[-1] <= ' ')
+        te--;
+
+    /* Fast path for single parameter identifier {w}, {l}, {nf}, etc. */
+    if (tb < te && alfa(*tb) && fetchid(tb, te) == te && fast_fmath_keyword(tb, te) == 0) {
+        size_t idlen = (size_t)(te - tb);
+        char idbuf[256];
+        char *idp = (idlen < sizeof(idbuf)) ? idbuf : TMALLOC(char, idlen + 1);
+        memcpy(idp, tb, idlen);
+        idp[idlen] = '\0';
+        entry_t *entry = entrynb(dico, idp);
+        if (idp != idbuf)
+            txfree(idp);
+        if (entry) {
+            if (entry->tp == NUPA_REAL) {
+                double_to_string(qstr_p, entry->vl);
+                return 0;
+            } else if (entry->tp == NUPA_STRING) {
+                scopys(qstr_p, entry->sbbase);
+                return 0;
+            }
+        }
+    }
 
     ds_clear(qstr_p);
     if (string_expr(dico, qstr_p, t, t_end))
@@ -1308,46 +1512,68 @@ evaluate_expr(dico_t *dico, DSTRINGPTR qstr_p, const char *t, const char * const
 
 /********* interface functions for spice3f5 extension ***********/
 
+static inline bool
+parse_marker_hex8(const char *p, long *out_id)
+{
+    unsigned long v = 0;
+    const char *h = p + (ACT_CHARACTS - 8);
+    for (int i = 0; i < 8; i++) {
+        unsigned char c = (unsigned char)h[i];
+        unsigned int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else if (c == ' ' && i == 0) continue;
+        else return FALSE;
+        v = (v << 4) | d;
+    }
+    *out_id = (long)v;
+    return TRUE;
+}
+
 static bool
-insertnumber(dico_t *dico, char **lp, DSTRINGPTR ustr_p)
+insertnumber(dico_t *dico, char **lp, DSTRINGPTR ustr_p, size_t *search_off)
 /* insert *ustr_p in string *lp in place of the next placeholder number */
 {
     const char *u = ds_get_buf(ustr_p);
     char       *s = *lp; // Point to line contents
     long        id = 0;
     int         n;
+    size_t      off = search_off ? *search_off : 0;
 
-    char *p = strstr(s, MARKER);
+    char *p = strstr(s + off, MARKER);
 
     if (p &&
-        (1 == sscanf(p, MARKER "%8lx%n", &id, &n)) &&
-        (n == ACT_CHARACTS) &&
+        parse_marker_hex8(p, &id) &&
         (id > 0) && (id < dynsubst + 1)) {
         /* Found a target for substitution. */
-
+        size_t p_off = (size_t)(p - s);
         n = (int)ds_get_length(ustr_p);
         if (n <= ACT_CHARACTS) {
-            char buf[ACT_CHARACTS + 1];
-
-            /* Replace in place. */
-
-            snprintf(buf, sizeof buf, "%-*s", ACT_CHARACTS, u);
-            memcpy(p, buf, ACT_CHARACTS);
+            /* Replace in place without snprintf. */
+            if (n > 0)
+                memcpy(p, u, (size_t)n);
+            if (n < ACT_CHARACTS)
+                memset(p + n, ' ', (size_t)(ACT_CHARACTS - n));
+            if (search_off)
+                *search_off = p_off + ACT_CHARACTS;
         } else {
             char *newline;
 
             /* Requires reallocation. */
 
-            newline = malloc((p - s) + n + strlen(p + ACT_CHARACTS) + 1);
+            newline = malloc(p_off + (size_t)n + strlen(p + ACT_CHARACTS) + 1);
             if (!newline) {
                 message(dico, "nupa_substitute failed: no memory\n");
                 return TRUE;
             }
-            memcpy(newline, s, (p - s));
-            memcpy(newline + (p - s), u, n);
-            strcpy(newline + (p - s) + n, p + ACT_CHARACTS);
+            memcpy(newline, s, p_off);
+            memcpy(newline + p_off, u, (size_t)n);
+            strcpy(newline + p_off + n, p + ACT_CHARACTS);
             free(*lp);
             *lp = newline;
+            if (search_off)
+                *search_off = p_off + (size_t)n;
         }
         return FALSE;
     }
@@ -1370,13 +1596,16 @@ nupa_substitute(dico_t *dico, const char *s, char **lp)
 {
     const char * const s_end = s + strlen(s);
     bool err = 0;
+    size_t search_off = 0;
 
     DS_CREATE(qstr, 200); /* temp result dynamic string */
 
     while (s < s_end) {
-        char c = *s++;
-
-        if (c == '{') {
+        const char *brace = (const char *)memchr(s, '{', (size_t)(s_end - s));
+        if (!brace)
+            break;
+        s = brace + 1;
+        {
             /* try ps expression syntax */
             const char *kptr = s;
             int nnest = 1;
@@ -1412,7 +1641,7 @@ nupa_substitute(dico_t *dico, const char *s, char **lp)
             }
 
             s = kptr + 1;
-            err = insertnumber(dico, lp, &qstr);
+            err = insertnumber(dico, lp, &qstr, &search_off);
             if (err)
                 break;
         }
@@ -1421,26 +1650,6 @@ nupa_substitute(dico_t *dico, const char *s, char **lp)
  Lend:
     ds_free(&qstr);
     return err;
-}
-
-
-static const char *
-getword(const char *s, DSTRINGPTR tstr_p)
-{
-    const char *s_end = s + strlen(s);
-    const char *word;
-
-    while ((s < s_end - 1) && !alfa(*s))
-        s++;
-
-    word = s;
-    while (alfa(*s) || isdigit_c(*s))
-        s++;
-
-    ds_clear(tstr_p);
-    pscopy(tstr_p, word, s);
-
-    return s;
 }
 
 
@@ -1523,62 +1732,107 @@ nupa_assignment(dico_t *dico, const char *s, char mode)
     /* s has the format: ident = expression; ident= expression ...  */
     const char * const s_end = s + strlen(s);
     const char *p = s;
-    const char *tmp;
-    char       *sval = NULL;
     bool error = 0;
     nupa_type dtype;
     int wval = 0;
     double rval = 0.0;
-    char *t_p;                  /* dstring contents value */
-
-    DS_CREATE(tstr, 200); /* temporary dstrings */
-    DS_CREATE(ustr, 200);
 
     while ((p < s_end) && ((unsigned char) (*p) <= ' '))
         p++;
 
     if (*p == '.')            /* skip any dot keyword */
-        while ((unsigned char) (*p) > ' ')
+        while ((p < s_end) && (unsigned char) (*p) > ' ')
             p++;
 
     while (p < s_end) {
+        char *sval = NULL;
+        const char *wb, *we;
 
-        p = getword(p, &tstr);
-        t_p = ds_get_buf(&tstr);
-        if (t_p[0] == '\0') {
+        while ((p < s_end - 1) && !alfa(*p))
+            p++;
+        wb = p;
+        while ((p < s_end) && (alfa(*p) || isdigit_c(*p)))
+            p++;
+        we = p;
+
+        if (we == wb) {
             error = message(dico, " Identifier expected\n");
             break;
         }
+
+        size_t idlen = (size_t)(we - wb);
+        char idbuf[256];
+        char *idp = (idlen < sizeof(idbuf)) ? idbuf : TMALLOC(char, idlen + 1);
+        memcpy(idp, wb, idlen);
+        idp[idlen] = '\0';
 
         /* assignment expressions */
         while ((p < s_end) && (*p != '='))
             p++;
 
         if (p >= s_end) {
+            if (idp != idbuf) txfree(idp);
             error = message(dico, " = sign expected.\n");
             break;
         }
 
-        p = getexpress(dico, &dtype, &ustr, p + 1) + 1;
+        const char *es = p + 1;
+        const char *seg_end = s_end;
+        while ((es < seg_end - 1) && ((unsigned char)(*es) <= ' '))
+            es++;
+        const char *semi = (const char *)memchr(es, ';', (size_t)(s_end - es));
+        if (semi)
+            seg_end = semi;
 
-        tmp = ds_get_buf(&ustr);
+        const char *ex_b = es, *ex_e = seg_end, *p_after = NULL;
+        const char *sp = string_expr(dico, NULL, es, seg_end);
+        if (sp) {
+            dtype = NUPA_STRING;
+            ex_e = sp;
+            p_after = sp;
+        } else {
+            if (ex_b < seg_end && *ex_b == '{')
+                ex_b++;
+            const char *q = ex_b;
+            for (; q < seg_end; q++) {
+                char qc = *q;
+                if (qc == ',' || qc == ';' || qc == ')' || qc == '}')
+                    break;
+                if (qc == '(') {
+                    int level = 1;
+                    q++;
+                    for (; q < seg_end; q++) {
+                        if (*q == '(') level++;
+                        else if (*q == ')' && --level <= 0) break;
+                    }
+                }
+            }
+            ex_e = q;
+            p_after = (q < s_end && *q == '}') ? (q + 1) : q;
+            dtype = NUPA_REAL;
+        }
+        p = p_after + 1;
+
         if (dtype == NUPA_REAL) {
-            rval = formula(dico, tmp, tmp + strlen(tmp), &error);
+            rval = formula(dico, ex_b, ex_e, &error);
             if (error) {
                 message(dico,
                         " Formula() error.\n"
-                        "      |%s| : |%s|=|%s|\n", s, ds_get_buf(&tstr), ds_get_buf(&ustr));
+                        "      |%s| : |%s|=|%.*s|\n", s, idp, (int)(ex_e - ex_b), ex_b);
+                if (idp != idbuf) txfree(idp);
                 break;
             }
         } else if (dtype == NUPA_STRING) {
             DS_CREATE(sstr, 200);
-            string_expr(dico, &sstr, tmp, tmp + strlen(tmp));
+            string_expr(dico, &sstr, ex_b, ex_e);
             sval = copy(ds_get_buf(&sstr));
             ds_free(&sstr);
         }
 
-        error = nupa_define(dico, ds_get_buf(&tstr), mode /* was ' ' */ ,
+        error = nupa_define(dico, idp, mode /* was ' ' */ ,
                             dtype, rval, wval, sval);
+        if (idp != idbuf)
+            txfree(idp);
         if (error)
             break;
 
@@ -1587,9 +1841,6 @@ nupa_assignment(dico_t *dico, const char *s, char mode)
             break;
         }
     }
-
-    ds_free(&tstr);
-    ds_free(&ustr);
 
     return error;
 }
@@ -1601,27 +1852,94 @@ nupa_assignment(dico_t *dico, const char *s, char mode)
  */
 
 static char *
-search_isolated_identifier(char *str, const char *identifier)
+search_isolated_identifier_len(const char *str, const char *identifier, size_t id_len)
 {
-    char *str_begin = str;
+    const char *str_begin = str;
 
     while ((str = strstr(str, identifier)) != NULL) {
-
         if (str <= str_begin || isspace_c(str[-1])) {
-            char after = str[strlen(identifier)];
+            char after = str[id_len];
             if (!after || isspace_c(after))
-                return str;
+                return (char *)str;
         }
-
-        str += strlen(identifier);
+        str += id_len;
     }
 
     return NULL;
 }
 
+static char *
+search_isolated_identifier(char *str, const char *identifier)
+{
+    return search_isolated_identifier_len(str, identifier, strlen(identifier));
+}
 
-bool
-nupa_subcktcall(dico_t *dico, const char *s, const char *x,
+static nupa_subckt_sig_t *
+get_or_build_subckt_sig(dico_t *dico, int idef, const char *s)
+{
+    if (!dico || idef <= 0 || idef > dico->linecount || !s)
+        return NULL;
+    if (!dico->subckt_sigs)
+        dico->subckt_sigs = TMALLOC(nupa_subckt_sig_t *, dico->linecount + 1);
+    if (dico->subckt_sigs[idef])
+        return dico->subckt_sigs[idef];
+
+    const char *j2 = strstr(s, "subckt");
+    if (!j2)
+        return NULL;
+    j2 = skip_ws((char *)(j2 + 6));
+    const char *j2_e = skip_non_ws((char *)j2);
+    if (j2_e <= j2)
+        return NULL;
+
+    nupa_subckt_sig_t *sig = TMALLOC(nupa_subckt_sig_t, 1);
+    sig->subname_len = (size_t)(j2_e - j2);
+    sig->subname = copy_substring(j2, j2_e);
+    sig->n_params = 0;
+    sig->param_names = NULL;
+
+    const char *i2 = strstr(j2_e, "params:");
+    if (i2) {
+        int cap = 16;
+        sig->param_names = TMALLOC(char *, cap);
+        const char *optr, *jptr;
+        for (optr = i2 + 7; (jptr = strchr(optr, '=')) != NULL; optr = jptr + 1) {
+            if (jptr[1] == '=') {
+                jptr++;
+                continue;
+            }
+            if (jptr > optr && strchr("<>!", jptr[-1]))
+                continue;
+            const char *kptr = jptr;
+            while (--kptr >= optr && isspace_c(*kptr))
+                ;
+            const char *hptr = kptr;
+            while (hptr >= optr && alfanum(*hptr))
+                hptr--;
+            if (hptr < kptr && alfa(hptr[1])) {
+                if (sig->n_params >= cap) {
+                    cap *= 2;
+                    sig->param_names = TREALLOC(char *, sig->param_names, cap);
+                }
+                sig->param_names[sig->n_params++] = copy_substring(hptr + 1, kptr + 1);
+            } else {
+                /* Malformed header: clean up and fall back to slow path */
+                for (int p = 0; p < sig->n_params; p++)
+                    txfree(sig->param_names[p]);
+                txfree(sig->param_names);
+                txfree(sig->subname);
+                txfree(sig);
+                return NULL;
+            }
+        }
+    }
+
+    dico->subckt_sigs[idef] = sig;
+    return sig;
+}
+
+static bool
+nupa_subcktcall_slow(dico_t *dico, const char *s, const char *x,
         char *inst_name)
 /* s= a subckt define line, with formal params.
    x= a matching subckt call line, with actual params
@@ -1789,6 +2107,166 @@ nupa_subcktcall(dico_t *dico, const char *s, const char *x,
     ds_free(&idlist);
 
     tfree(sortedlist);
+
+    return err;
+}
+
+bool
+nupa_subcktcall(dico_t *dico, int idef, const char *s, const char *x,
+        char *inst_name)
+{
+    nupa_subckt_sig_t *sig = get_or_build_subckt_sig(dico, idef, s);
+    if (!sig || sig->n_params > 64)
+        return nupa_subcktcall_slow(dico, s, x, inst_name);
+
+    const char *body = skip_non_ws((char *)x);
+    char *jp = NULL;
+    for (;;) {
+        char *next_p = search_isolated_identifier_len(jp ? jp + 1 : body,
+                                                      sig->subname, sig->subname_len);
+        if (!next_p)
+            break;
+        jp = next_p;
+    }
+    if (!jp)
+        return nupa_subcktcall_slow(dico, s, x, inst_name);
+
+    jp += sig->subname_len;
+    while (isspace_c(*jp) || (*jp == ','))
+        jp++;
+
+    /* Fast path for parameterless subcircuit calls (e.g. digital standard cells) */
+    if (sig->n_params == 0 && *jp == '\0') {
+        dicostack_push(dico, inst_name);
+        return 0;
+    }
+
+    const char *arg_b[64];
+    const char *arg_e[64];
+    int narg = 0;
+
+    while (*jp) {
+        const char *kp = jp;
+        if (*kp == '"' || *kp == ';')
+            return nupa_subcktcall_slow(dico, s, x, inst_name);
+
+        if (alfanum(*kp) || *kp == '.') {
+            jp = skip_non_ws((char *)kp);
+            if (jp > kp) {
+                if (narg >= sig->n_params)
+                    return nupa_subcktcall_slow(dico, s, x, inst_name);
+                arg_b[narg] = kp;
+                arg_e[narg] = jp;
+                narg++;
+            }
+        } else if (*kp == '{') {
+            const char *q = kp + 1;
+            int p_lvl = 0;
+            for (; *q; q++) {
+                char qc = *q;
+                if (qc == '{' || qc == '"' || qc == ';')
+                    return nupa_subcktcall_slow(dico, s, x, inst_name);
+                if (qc == '(') p_lvl++;
+                else if (qc == ')') {
+                    if (p_lvl <= 0) break;
+                    p_lvl--;
+                } else if ((qc == ',' && p_lvl == 0) || qc == '}') {
+                    break;
+                }
+            }
+            if (*q != '}')
+                return nupa_subcktcall_slow(dico, s, x, inst_name);
+            if (q > kp + 1) {
+                if (narg >= sig->n_params)
+                    return nupa_subcktcall_slow(dico, s, x, inst_name);
+                arg_b[narg] = kp + 1;
+                arg_e[narg] = q;
+                narg++;
+            }
+            jp = (char *)(q + 1);
+        } else if ((unsigned char)(*kp) <= ' ' || *kp == ',') {
+            jp++;
+        } else {
+            return nupa_subcktcall_slow(dico, s, x, inst_name);
+        }
+    }
+
+    if (narg != sig->n_params)
+        return nupa_subcktcall_slow(dico, s, x, inst_name);
+
+    dicostack_push(dico, inst_name);
+
+    unsigned char is_num[64];
+    bool err = 0;
+
+    /* Pass 1: define plain numeric arguments first (matches sort_idlist order,
+     * while evaluating via formula/fetchnumber so values match stock numparam bit-for-bit!) */
+    for (int k = narg - 1; k >= 0; k--) {
+        const char *nb = arg_b[k];
+        const char *ne = arg_e[k];
+        is_num[k] = 0;
+        if (nb < ne) {
+            const char *p = nb;
+            if (*p == '+' || *p == '-')
+                p++;
+            if (p < ne && (isdigit_c(*p) || (*p == '.' && (p + 1) < ne && isdigit_c(p[1])))) {
+                while (p < ne && isdigit_c(*p))
+                    p++;
+                if (p < ne && *p == '.') {
+                    p++;
+                    while (p < ne && isdigit_c(*p))
+                        p++;
+                }
+                if (p < ne && (*p == 'e' || *p == 'E' || *p == 'd' || *p == 'D')) {
+                    const char *pe = p + 1;
+                    if (pe < ne && (*pe == '+' || *pe == '-'))
+                        pe++;
+                    if (pe < ne && isdigit_c(*pe)) {
+                        p = pe;
+                        while (p < ne && isdigit_c(*p))
+                            p++;
+                    }
+                }
+                while (p < ne && alfa(*p))
+                    p++;
+                if (p == ne) {
+                    bool ferr = 0;
+                    double val = formula(dico, nb, ne, &ferr);
+                    if (!ferr) {
+                        is_num[k] = 1;
+                        err = nupa_define(dico, sig->param_names[k], 'N', NUPA_REAL, val, 0, NULL);
+                        if (err)
+                            return err;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Pass 2: evaluate expression/string arguments in left-to-right order */
+    for (int k = 0; k < narg; k++) {
+        if (is_num[k])
+            continue;
+        const char *sp = string_expr(dico, NULL, arg_b[k], arg_e[k]);
+        if (sp == arg_e[k]) {
+            DS_CREATE(sstr, 200);
+            string_expr(dico, &sstr, arg_b[k], arg_e[k]);
+            char *sval = copy(ds_get_buf(&sstr));
+            ds_free(&sstr);
+            err = nupa_define(dico, sig->param_names[k], 'N', NUPA_STRING, 0.0, 0, sval);
+        } else {
+            double rval = formula(dico, arg_b[k], arg_e[k], &err);
+            if (err) {
+                message(dico, " Formula() error in subckt call %s: %s=%.*s\n",
+                        sig->subname, sig->param_names[k],
+                        (int)(arg_e[k] - arg_b[k]), arg_b[k]);
+                return err;
+            }
+            err = nupa_define(dico, sig->param_names[k], 'N', NUPA_REAL, rval, 0, NULL);
+        }
+        if (err)
+            return err;
+    }
 
     return err;
 }

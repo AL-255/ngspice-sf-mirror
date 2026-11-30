@@ -213,6 +213,13 @@ void KLU_usolve_inv
     const double invUdiag [ ],
     double X [ ]
 ) ;
+
+#if !defined(DLONG) && defined(USE_OMP)
+void klu_par_refactor_free (klu_numeric *Numeric) ;
+void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_common *Common) ;
+void klu_solve_sched_update (klu_numeric *Numeric) ;
+void klu_solve_sched_free (klu_numeric *Numeric) ;
+#endif
 #endif
 
 void KLU_utsolve

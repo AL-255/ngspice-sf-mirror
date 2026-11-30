@@ -8,7 +8,9 @@ noinst_HEADERS = \
     amd_internal.h \
     btf_internal.h \
     klu_internal.h \
-    klu_version.h
+    klu_version.h \
+    klu_sptrsv.h \
+    klu_sptrsv.c
 
 
 libKLU_real_la_SOURCES = 	\

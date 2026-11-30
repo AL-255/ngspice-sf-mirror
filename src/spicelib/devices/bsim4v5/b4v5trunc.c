@@ -15,8 +15,106 @@
 #include "ngspice/suffix.h"
 #ifdef USE_OMP
 #include <omp.h>
+extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
 #endif
 
+
+static inline void
+b4v5_terr_charge(int qcap, const double * restrict s0, const double * restrict s1,
+                 const double * restrict s2, const double * restrict s3, const double * restrict s4,
+                 double w0, double w1, double w2, double w3, double w4,
+                 double reltol, double abstol, double relInvD, double chgtol,
+                 double trtol, double tfac, int ord, double *timeStep)
+{
+    if (qcap <= 0) return;
+    int ccap = qcap + 1;
+    double q0 = s0[qcap], q1 = s1[qcap];
+    double c0 = fabs(s0[ccap]), c1 = fabs(s1[ccap]);
+    double aq0 = fabs(q0), aq1 = fabs(q1);
+    double qmax = (aq0 > aq1) ? aq0 : aq1;
+
+    double volttol = abstol + reltol * ((c0 > c1) ? c0 : c1);
+    double chargetol = relInvD * ((qmax > chgtol) ? qmax : chgtol);
+    double tol = (volttol > chargetol) ? volttol : chargetol;
+
+    if (ord == 2) {
+        double d0 = w0 * q0 + w1 * q1 + w2 * s2[qcap] + w3 * s3[qcap];
+        double tf = tfac * fabs(d0);
+        double den = (abstol > tf) ? abstol : tf;
+        double num = trtol * tol;
+        double cur = *timeStep;
+        if (cur >= 1e150 || num < (cur * cur) * den) {
+            double del = sqrt(num / den);
+            if (del < cur)
+                *timeStep = del;
+        }
+    } else if (ord == 1) {
+        double d0 = w0 * q0 + w1 * q1 + w2 * s2[qcap];
+        double tf = tfac * fabs(d0);
+        double den = (abstol > tf) ? abstol : tf;
+        double num = trtol * tol;
+        double cur = *timeStep;
+        if (cur >= 1e150 || num < cur * den) {
+            double del = num / den;
+            if (del < cur)
+                *timeStep = del;
+        }
+    } else if (ord == 3) {
+        double d0 = w0 * q0 + w1 * q1 + w2 * s2[qcap] + w3 * s3[qcap] + w4 * s4[qcap];
+        double tf = tfac * fabs(d0);
+        double den = (abstol > tf) ? abstol : tf;
+        double num = trtol * tol;
+        double cur = *timeStep;
+        if (cur >= 1e150 || num < (cur * cur * cur) * den) {
+            double del = cbrt(num / den);
+            if (del < cur)
+                *timeStep = del;
+        }
+    }
+}
+
+static inline void
+b4v5_trunc_inst_fast(BSIM4v5instance *inst, const double * restrict s0, const double * restrict s1,
+                     const double * restrict s2, const double * restrict s3, const double * restrict s4,
+                     double w0, double w1, double w2, double w3, double w4,
+                     double reltol, double abstol, double relInvD, double chgtol,
+                     double trtol, double tfac, int ord, double *timeStep)
+{
+    b4v5_terr_charge(inst->BSIM4v5qb, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                     reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+    b4v5_terr_charge(inst->BSIM4v5qg, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                     reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+    b4v5_terr_charge(inst->BSIM4v5qd, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                     reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+    if (inst->BSIM4v5trnqsMod)
+        b4v5_terr_charge(inst->BSIM4v5qcdump, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                         reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+    if (inst->BSIM4v5rbodyMod) {
+        b4v5_terr_charge(inst->BSIM4v5qbs, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                         reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+        b4v5_terr_charge(inst->BSIM4v5qbd, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                         reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+    }
+    if (inst->BSIM4v5rgateMod == 3)
+        b4v5_terr_charge(inst->BSIM4v5qgmid, s0, s1, s2, s3, s4, w0, w1, w2, w3, w4,
+                         reltol, abstol, relInvD, chgtol, trtol, tfac, ord, timeStep);
+}
+
+static inline void
+b4v5_trunc_inst_fallback(BSIM4v5instance *inst, CKTcircuit *ckt, double *timeStep)
+{
+    CKTterr(inst->BSIM4v5qb, ckt, timeStep);
+    CKTterr(inst->BSIM4v5qg, ckt, timeStep);
+    CKTterr(inst->BSIM4v5qd, ckt, timeStep);
+    if (inst->BSIM4v5trnqsMod)
+        CKTterr(inst->BSIM4v5qcdump, ckt, timeStep);
+    if (inst->BSIM4v5rbodyMod) {
+        CKTterr(inst->BSIM4v5qbs, ckt, timeStep);
+        CKTterr(inst->BSIM4v5qbd, ckt, timeStep);
+    }
+    if (inst->BSIM4v5rgateMod == 3)
+        CKTterr(inst->BSIM4v5qgmid, ckt, timeStep);
+}
 
 int
 BSIM4v5trunc(
@@ -26,32 +124,69 @@ double *timeStep)
 {
 BSIM4v5model *model = (BSIM4v5model*)inModel;
 BSIM4v5instance *here;
+#ifdef USE_OMP
+    int InstCount = model->BSIM4v5InstCount;
+    int max_t = omp_get_max_threads();
+#endif
 
 #if NGSPICE_OPT_BSIM4_SIMD && !defined(STEPDEBUG)
-    if (BSIM4v5truncAvx(inModel, ckt, timeStep) == 0)
-        return(OK);
+    {
+        int avx_tr = BSIM4v5truncAvx(inModel, ckt, timeStep);
+        if (avx_tr == 0)
+            return(OK);
+    }
 #endif
 
 #ifdef USE_OMP
-    int InstCount = model->BSIM4v5InstCount;
     BSIM4v5instance **InstArray = model->BSIM4v5InstanceArray;
     if (InstCount > 0 && InstArray != NULL) {
         double minStep = *timeStep;
+        int cap = (InstCount < 65536) ? 8 : ((InstCount < 262144) ? 16 : 32);
+        int eff = (max_t < cap) ? max_t : cap;
         int idx;
-#pragma omp parallel for reduction(min:minStep) if(InstCount > 256 && omp_get_max_threads() > 1)
-        for (idx = 0; idx < InstCount; idx++) {
-            BSIM4v5instance *inst = InstArray[idx];
-            CKTterr(inst->BSIM4v5qb, ckt, &minStep);
-            CKTterr(inst->BSIM4v5qg, ckt, &minStep);
-            CKTterr(inst->BSIM4v5qd, ckt, &minStep);
-            if (inst->BSIM4v5trnqsMod)
-                CKTterr(inst->BSIM4v5qcdump, ckt, &minStep);
-            if (inst->BSIM4v5rbodyMod) {
-                CKTterr(inst->BSIM4v5qbs, ckt, &minStep);
-                CKTterr(inst->BSIM4v5qbd, ckt, &minStep);
+        if (ckt->CKTterrCacheValid && (ckt->CKTorder >= 1 && ckt->CKTorder <= 3)) {
+            const double * restrict s0 = ckt->CKTstate0;
+            const double * restrict s1 = ckt->CKTstate1;
+            const double * restrict s2 = ckt->CKTstates[2];
+            const double * restrict s3 = (ckt->CKTorder >= 2) ? ckt->CKTstates[3] : NULL;
+            const double * restrict s4 = (ckt->CKTorder >= 3) ? ckt->CKTstates[4] : NULL;
+            const double * restrict w = ckt->CKTterrWeights;
+            const double w0 = w[0], w1 = w[1], w2 = w[2];
+            const double w3 = (ckt->CKTorder >= 2) ? w[3] : 0.0;
+            const double w4 = (ckt->CKTorder >= 3) ? w[4] : 0.0;
+            const double reltol = ckt->CKTreltol;
+            const double abstol = ckt->CKTabstol;
+            const double relInvD = ckt->CKTterrReltolInvDelta;
+            const double chgtol = ckt->CKTchgtol;
+            const double trtol = ckt->CKTtrtol;
+            const double tfac = ckt->CKTterrFactor;
+            const int ord = ckt->CKTorder;
+
+            if (eff > 1 && InstCount >= 4096) {
+#pragma omp parallel for schedule(static, 256) num_threads(eff) reduction(min:minStep)
+                for (idx = 0; idx < InstCount; idx++) {
+                    b4v5_trunc_inst_fast(InstArray[idx], s0, s1, s2, s3, s4,
+                                         w0, w1, w2, w3, w4, reltol, abstol,
+                                         relInvD, chgtol, trtol, tfac, ord, &minStep);
+                }
+            } else {
+                for (idx = 0; idx < InstCount; idx++) {
+                    b4v5_trunc_inst_fast(InstArray[idx], s0, s1, s2, s3, s4,
+                                         w0, w1, w2, w3, w4, reltol, abstol,
+                                         relInvD, chgtol, trtol, tfac, ord, &minStep);
+                }
             }
-            if (inst->BSIM4v5rgateMod == 3)
-                CKTterr(inst->BSIM4v5qgmid, ckt, &minStep);
+        } else {
+            if (eff > 1 && InstCount >= 4096) {
+#pragma omp parallel for schedule(static, 256) num_threads(eff) reduction(min:minStep)
+                for (idx = 0; idx < InstCount; idx++) {
+                    b4v5_trunc_inst_fallback(InstArray[idx], ckt, &minStep);
+                }
+            } else {
+                for (idx = 0; idx < InstCount; idx++) {
+                    b4v5_trunc_inst_fallback(InstArray[idx], ckt, &minStep);
+                }
+            }
         }
         *timeStep = minStep;
         return(OK);

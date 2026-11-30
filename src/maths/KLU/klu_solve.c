@@ -10,6 +10,10 @@
  */
 
 #include "klu_internal.h"
+#include "klu_sptrsv.h"
+#if !defined(COMPLEX) && !defined(DLONG)
+#include "klu_sptrsv.c"
+#endif
 
 Int KLU_solve
 (
@@ -84,6 +88,17 @@ Int KLU_solve
     X = (Entry *) Numeric->Xwork ;
 
     ASSERT (KLU_valid (n, Offp, Offi, Offx)) ;
+
+#if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    if (nrhs == 1)
+    {
+        KLUSolveSched *sched = klu_solve_sched_get (Numeric) ;
+        if (sched != NULL)
+        {
+            return klu_solve_parallel_exec (Symbolic, Numeric, (double *) Bz, d, Common, sched) ;
+        }
+    }
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* solve in chunks of 4 columns at a time */
@@ -516,5 +531,8 @@ Int KLU_solve
 
         Bz  += d*4 ;
     }
+
+
+
     return (TRUE) ;
 }

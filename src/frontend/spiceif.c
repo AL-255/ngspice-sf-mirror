@@ -106,8 +106,19 @@ if_inpdeck(struct card *deck, INPtables **tab)
     IFuid optUid;
     int which = -1;
 
-    for (i = 0, ll = deck; ll; ll = ll->nextcard)
+    int n_devs = 0, n_mods = 0;
+    for (i = 0, ll = deck; ll; ll = ll->nextcard) {
         i++;
+        if (ll->line) {
+            char c0 = ll->line[0];
+            if (c0 == '.') {
+                if (ciprefix(".model", ll->line))
+                    n_mods++;
+            } else if (c0 != '*' && c0 != '\0' && c0 != ' ' && c0 != '\t') {
+                n_devs++;
+            }
+        }
+    }
     *tab = INPtabInit(i);
     ft_curckt->ci_symtab = *tab;
 
@@ -116,6 +127,18 @@ if_inpdeck(struct card *deck, INPtables **tab)
         ft_sperror(err, "CKTinit");
         return (NULL);
     }
+#if NGSPICE_OPT_GENERAL
+    if (ckt) {
+        double csval_tmp = 0.0;
+        int est_devs = n_devs;
+        if (cp_getvar("cshunt_value", CP_REAL, &csval_tmp, 0))
+            est_devs += n_devs;
+        if (ckt->DEVnameHash && est_devs > 128)
+            nghash_reserve(ckt->DEVnameHash, est_devs + 64);
+        if (ckt->MODnameHash && n_mods > 64)
+            nghash_reserve(ckt->MODnameHash, n_mods + 32);
+    }
+#endif
 
     /*CDHW Create a task DDD with a new UID. ci_defTask will point to it CDHW*/
 

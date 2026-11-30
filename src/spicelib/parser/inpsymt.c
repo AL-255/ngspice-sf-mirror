@@ -10,7 +10,9 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 /* MW. Special INPinsertNofree for routines from spiceif.c and outif.c */
 
 #include "ngspice/ngspice.h"
-#include <stdio.h>		/* Take this out soon. */
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
 #include "ngspice/ifsim.h"
 #include "ngspice/iferrmsg.h"
 #include "ngspice/inpdefs.h"
@@ -18,22 +20,70 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #include "ngspice/fteext.h"
 #include "inpxx.h"
 
+static inline uint32_t hash_str(const char *name, uint32_t *out_len)
+{
+    uint32_t h = 5381;
+    const unsigned char *s = (const unsigned char *) name;
+    uint32_t len = 0;
+    while (*s) {
+        h = (h * 33) ^ (*s++);
+        len++;
+    }
+    if (out_len)
+        *out_len = len;
+    return h;
+}
 
-static int hash(char *name, int tsize);
+static inline uint32_t hash_slice(const char *s, size_t len)
+{
+    uint32_t h = 5381;
+    const unsigned char *p = (const unsigned char *) s;
+    for (size_t i = 0; i < len; i++) {
+        h = (h * 33) ^ (p[i]);
+    }
+    return h;
+}
+
+static inline int next_pow2(int v)
+{
+    if (v < 1024)
+        v = 1024;
+    v--;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    v++;
+    return v;
+}
+
+static int hash(char *name, int tsize)
+{
+    uint32_t len;
+    uint32_t h = hash_str(name, &len);
+    if ((tsize & (tsize - 1)) == 0)
+        return (int) (h & (unsigned)(tsize - 1));
+    return (int) (h % (unsigned) tsize);
+}
 
 /* Initialize the symbol tables. */
 
 INPtables *INPtabInit(int numlines)
 {
     INPtables *tab;
+    int sym_cap = next_pow2(numlines + 1);
+    int term_cap = next_pow2(numlines * 2 + 1);
 
     tab = TMALLOC(INPtables, 1);
-    tab->INPsymtab = TMALLOC(struct INPtab *, numlines / 4 + 1);
-    ZERO(tab->INPsymtab, (numlines / 4 + 1) * sizeof(struct INPtab *));
-    tab->INPtermsymtab = TMALLOC(struct INPnTab *, numlines);
-    ZERO(tab->INPtermsymtab, numlines * sizeof(struct INPnTab *));
-    tab->INPsize = numlines / 4 + 1;
-    tab->INPtermsize = numlines;
+    tab->INPsymtab = TMALLOC(struct INPtab *, sym_cap);
+    ZERO(tab->INPsymtab, sym_cap * sizeof(struct INPtab *));
+    tab->INPtermsymtab = TMALLOC(struct INPnTab *, term_cap);
+    ZERO(tab->INPtermsymtab, term_cap * sizeof(struct INPnTab *));
+    tab->INPsize = sym_cap;
+    tab->INPtermsize = term_cap;
+    tab->INPsizemask = sym_cap - 1;
+    tab->INPtermsizemask = term_cap - 1;
     return (tab);
 }
 
@@ -45,10 +95,13 @@ int INPtermInsert(CKTcircuit *ckt, char **token, INPtables * tab, CKTnode **node
     int key;
     int error;
     struct INPnTab *t;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
 
-    key = hash(*token, tab->INPtermsize);
+    key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                     : (int)(h % (uint32_t)tab->INPtermsize);
     for (t = tab->INPtermsymtab[key]; t; t = t->t_next) {
-        if (!strcmp(*token, t->t_ent)) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             FREE(*token);
             *token = t->t_ent;
             if (node)
@@ -61,31 +114,85 @@ int INPtermInsert(CKTcircuit *ckt, char **token, INPtables * tab, CKTnode **node
         return (E_NOMEM);
     ZERO(t, struct INPnTab);
     error = ft_sim->newNode (ckt, &(t->t_node), *token);
-    if (error)
+    if (error) {
+        FREE(t);
         return (error);
+    }
     if (node)
         *node = t->t_node;
     t->t_ent = *token;
+    t->t_hash = h;
+    t->t_len = len;
     t->t_next = tab->INPtermsymtab[key];
     tab->INPtermsymtab[key] = t;
     return (OK);
 }
 
+/* insert zero-allocation slice into terminal symbol table */
+int INPtermInsertSlice(CKTcircuit *ckt, const char *token, size_t len, INPtables *tab, CKTnode **node, char **out_name)
+{
+    uint32_t h = hash_slice(token, len);
+    int key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                         : (int)(h % (uint32_t)tab->INPtermsize);
+    struct INPnTab *t;
+    int error;
+
+    for (t = tab->INPtermsymtab[key]; t; t = t->t_next) {
+        if (t->t_hash == h && t->t_len == (uint32_t)len && !memcmp(token, t->t_ent, len)) {
+            if (out_name)
+                *out_name = t->t_ent;
+            if (node)
+                *node = t->t_node;
+            return (E_EXISTS);
+        }
+    }
+
+    char *new_str = TMALLOC(char, len + 1);
+    if (!new_str)
+        return (E_NOMEM);
+    memcpy(new_str, token, len);
+    new_str[len] = '\0';
+
+    t = TMALLOC(struct INPnTab, 1);
+    if (t == NULL) {
+        FREE(new_str);
+        return (E_NOMEM);
+    }
+    ZERO(t, struct INPnTab);
+    error = ft_sim->newNode(ckt, &(t->t_node), new_str);
+    if (error) {
+        FREE(new_str);
+        FREE(t);
+        return (error);
+    }
+    if (node)
+        *node = t->t_node;
+    if (out_name)
+        *out_name = new_str;
+    t->t_ent = new_str;
+    t->t_hash = h;
+    t->t_len = (uint32_t)len;
+    t->t_next = tab->INPtermsymtab[key];
+    tab->INPtermsymtab[key] = t;
+    return (OK);
+}
 
 /* insert 'token' into the terminal symbol table */
 /* USE node as the node pointer */
-
 
 int INPmkTerm(CKTcircuit *ckt, char **token, INPtables * tab, CKTnode **node)
 {
     int key;
     struct INPnTab *t;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
 
     NG_IGNORE(ckt);
 
-    key = hash(*token, tab->INPtermsize);
+    key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                     : (int)(h % (uint32_t)tab->INPtermsize);
     for (t = tab->INPtermsymtab[key]; t; t = t->t_next) {
-        if (!strcmp(*token, t->t_ent)) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             FREE(*token);
             *token = t->t_ent;
             if (node)
@@ -99,6 +206,8 @@ int INPmkTerm(CKTcircuit *ckt, char **token, INPtables * tab, CKTnode **node)
     ZERO(t, struct INPnTab);
     t->t_node = *node;
     t->t_ent = *token;
+    t->t_hash = h;
+    t->t_len = len;
     t->t_next = tab->INPtermsymtab[key];
     tab->INPtermsymtab[key] = t;
     return (OK);
@@ -111,10 +220,13 @@ int INPgndInsert(CKTcircuit *ckt, char **token, INPtables * tab, CKTnode **node)
     int key;
     int error;
     struct INPnTab *t;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
 
-    key = hash(*token, tab->INPtermsize);
+    key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                     : (int)(h % (uint32_t)tab->INPtermsize);
     for (t = tab->INPtermsymtab[key]; t; t = t->t_next) {
-        if (!strcmp(*token, t->t_ent)) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             FREE(*token);
             *token = t->t_ent;
             if (node)
@@ -127,11 +239,15 @@ int INPgndInsert(CKTcircuit *ckt, char **token, INPtables * tab, CKTnode **node)
         return (E_NOMEM);
     ZERO(t, struct INPnTab);
     error = ft_sim->groundNode (ckt, &(t->t_node), *token);
-    if (error)
+    if (error) {
+        FREE(t);
         return (error);
+    }
     if (node)
         *node = t->t_node;
     t->t_ent = *token;
+    t->t_hash = h;
+    t->t_len = len;
     t->t_next = tab->INPtermsymtab[key];
     tab->INPtermsymtab[key] = t;
     return (OK);
@@ -143,10 +259,13 @@ int INPretrieve(char **token, INPtables * tab)
 {
     struct INPtab *t;
     int key;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
 
-    key = hash(*token, tab->INPsize);
+    key = (tab->INPsizemask > 0) ? (int)(h & (uint32_t)tab->INPsizemask)
+                                 : (int)(h % (uint32_t)tab->INPsize);
     for (t = tab->INPsymtab[key]; t; t = t->t_next)
-        if (!strcmp(*token, t->t_ent)) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             *token = t->t_ent;
             return (OK);
         }
@@ -160,24 +279,67 @@ int INPinsert(char **token, INPtables * tab)
 {
     struct INPtab *t;
     int key;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
 
-    key = hash(*token, tab->INPsize);
-    for (t = tab->INPsymtab[key]; t; t = t->t_next)
-        if (!strcmp(*token, t->t_ent)) {
+    key = (tab->INPsizemask > 0) ? (int)(h & (uint32_t)tab->INPsizemask)
+                                 : (int)(h % (uint32_t)tab->INPsize);
+    for (t = tab->INPsymtab[key]; t; t = t->t_next) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             FREE(*token);
             *token = t->t_ent;
             return (E_EXISTS);
         }
+    }
     t = TMALLOC(struct INPtab, 1);
     if (t == NULL)
         return (E_NOMEM);
     ZERO(t, struct INPtab);
     t->t_ent = *token;
+    t->t_hash = h;
+    t->t_len = len;
     t->t_next = tab->INPsymtab[key];
     tab->INPsymtab[key] = t;
     return (OK);
 }
 
+/* insert slice into symbol table with zero allocation if exists */
+int INPinsertSlice(const char *token, size_t len, INPtables *tab, char **out_name)
+{
+    uint32_t h = hash_slice(token, len);
+    int key = (tab->INPsizemask > 0) ? (int)(h & (uint32_t)tab->INPsizemask)
+                                 : (int)(h % (uint32_t)tab->INPsize);
+    struct INPtab *t;
+
+    for (t = tab->INPsymtab[key]; t; t = t->t_next) {
+        if (t->t_hash == h && t->t_len == (uint32_t)len && !memcmp(token, t->t_ent, len)) {
+            if (out_name)
+                *out_name = t->t_ent;
+            return (E_EXISTS);
+        }
+    }
+
+    char *new_str = TMALLOC(char, len + 1);
+    if (!new_str)
+        return (E_NOMEM);
+    memcpy(new_str, token, len);
+    new_str[len] = '\0';
+
+    t = TMALLOC(struct INPtab, 1);
+    if (t == NULL) {
+        FREE(new_str);
+        return (E_NOMEM);
+    }
+    ZERO(t, struct INPtab);
+    t->t_ent = new_str;
+    t->t_hash = h;
+    t->t_len = (uint32_t)len;
+    t->t_next = tab->INPsymtab[key];
+    tab->INPsymtab[key] = t;
+    if (out_name)
+        *out_name = new_str;
+    return (OK);
+}
 
 /* MW. insert 'token' into the symbol table but no free() token pointer.
 *	Calling routine should take care for this */
@@ -186,20 +348,25 @@ int INPinsertNofree(char **token, INPtables * tab)
 {
     struct INPtab *t;
     int key;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
 
-    key = hash(*token, tab->INPsize);
-    for (t = tab->INPsymtab[key]; t; t = t->t_next)
-        if (!strcmp(*token, t->t_ent)) {
-
+    key = (tab->INPsizemask > 0) ? (int)(h & (uint32_t)tab->INPsizemask)
+                                 : (int)(h % (uint32_t)tab->INPsize);
+    for (t = tab->INPsymtab[key]; t; t = t->t_next) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             /* MW. We can't touch memory pointed by token now */
             *token = t->t_ent;
             return (E_EXISTS);
         }
+    }
     t = TMALLOC(struct INPtab, 1);
     if (t == NULL)
         return (E_NOMEM);
     ZERO(t, struct INPtab);
     t->t_ent = *token;
+    t->t_hash = h;
+    t->t_len = len;
     t->t_next = tab->INPsymtab[key];
     tab->INPsymtab[key] = t;
     return (OK);
@@ -210,8 +377,11 @@ int INPremove(char *token, INPtables * tab)
 {
     struct INPtab *t, **prevp;
     int key;
+    uint32_t len;
+    uint32_t h = hash_str(token, &len);
 
-    key = hash(token, tab->INPsize);
+    key = (tab->INPsizemask > 0) ? (int)(h & (uint32_t)tab->INPsizemask)
+                                 : (int)(h % (uint32_t)tab->INPsize);
     prevp = &tab->INPsymtab[key];
     for (t = *prevp; t && token != t->t_ent; t = t->t_next)
         prevp = &t->t_next;
@@ -230,8 +400,11 @@ int INPremTerm(char *token, INPtables * tab)
 {
     struct INPnTab *t, **prevp;
     int key;
+    uint32_t len;
+    uint32_t h = hash_str(token, &len);
 
-    key = hash(token, tab->INPtermsize);
+    key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                     : (int)(h % (uint32_t)tab->INPtermsize);
     prevp = &tab->INPtermsymtab[key];
     for (t = *prevp; t && token != t->t_ent; t = t->t_next)
         prevp = &t->t_next;
@@ -271,17 +444,6 @@ void INPtabEnd(INPtables * tab)
     return;
 }
 
-static int hash(char *name, int tsize)
-{
-    unsigned int hash = 5381;
-    char c;
-
-    while ((c = *name++) != '\0')
-        hash = (hash * 33) ^ (unsigned) c;
-
-    return (int) (hash % (unsigned) tsize);
-}
-
 /* Just tests for the existence of a node. If node is found, its
    token and node adresses are fed back.
    Return value 0 if no node is found, E_EXISTS if its already there */
@@ -289,13 +451,37 @@ int INPtermSearch(CKTcircuit* ckt, char** token, INPtables* tab, CKTnode** node)
 {
     int key;
     struct INPnTab* t;
+    uint32_t len;
+    uint32_t h = hash_str(*token, &len);
     NG_IGNORE(ckt);
 
-    key = hash(*token, tab->INPtermsize);
+    key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                     : (int)(h % (uint32_t)tab->INPtermsize);
     for (t = tab->INPtermsymtab[key]; t; t = t->t_next) {
-        if (!strcmp(*token, t->t_ent)) {
+        if (t->t_hash == h && t->t_len == len && !memcmp(*token, t->t_ent, len)) {
             FREE(*token);
             *token = t->t_ent;
+            if (node)
+                *node = t->t_node;
+            return (E_EXISTS);
+        }
+    }
+    return (0);
+}
+
+int INPtermSearchSlice(CKTcircuit* ckt, const char* token, size_t len, INPtables* tab, CKTnode** node, char** out_name)
+{
+    int key;
+    struct INPnTab* t;
+    uint32_t h = hash_slice(token, len);
+    NG_IGNORE(ckt);
+
+    key = (tab->INPtermsizemask > 0) ? (int)(h & (uint32_t)tab->INPtermsizemask)
+                                     : (int)(h % (uint32_t)tab->INPtermsize);
+    for (t = tab->INPtermsymtab[key]; t; t = t->t_next) {
+        if (t->t_hash == h && t->t_len == (uint32_t)len && !memcmp(token, t->t_ent, len)) {
+            if (out_name)
+                *out_name = t->t_ent;
             if (node)
                 *node = t->t_node;
             return (E_EXISTS);

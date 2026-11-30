@@ -740,7 +740,10 @@ size_t KLU_kernel   /* final size of LU on output */
         Pinv [k] = FLIP (k) ;   /* mark all rows as non-pivotal */
     }
     /* initialize the construction of the off-diagonal matrix */
-    Offp [0] = 0 ;
+    if (k1 == 0)
+    {
+        Offp [0] = 0 ;
+    }
 
     /* P [k] = row means that UNFLIP (Pinv [row]) = k, and visa versa.
      * If row is pivotal, then Pinv [row] >= 0.  A row is initially "flipped"

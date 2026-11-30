@@ -2445,6 +2445,8 @@ do { if((here->ptr = SMPmakeElt(matrix, here->first, here->second)) == NULL){\
         }
         model->BSIM4v6InstCount = 0;
         model->BSIM4v6InstanceArray = NULL;
+        model->BSIM4v6All4TermChecked = 0;
+        BSIM4v6freeGather(model);
     }
     InstArray = TMALLOC(BSIM4v6instance*, InstCount);
     model = (BSIM4v6model*)inModel;
@@ -2476,6 +2478,7 @@ BSIM4v6unsetup(GENmodel *inModel, CKTcircuit *ckt)
 
 #ifdef USE_OMP
     model = (BSIM4v6model*)inModel;
+    BSIM4v6freeGather(model);
     tfree(model->BSIM4v6InstanceArray);
 #endif
 
