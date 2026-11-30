@@ -1279,15 +1279,20 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 }
 
 #if NGSPICE_OPT_GENERAL
+#define KLU_CHORD_BANDS 16
+
 typedef struct sKLUChordCache {
     KLUmatrix *owner ;
     const int *Ap_ref ;
     const int *Ai_ref ;
     unsigned int n ;
     unsigned int nz ;
-    int *rp ;
-    int *cj ;
-    int *ax_pos ;
+    unsigned int b_row_lo [KLU_CHORD_BANDS + 1] ;
+    int b_col_base [KLU_CHORD_BANDS + 1] ;
+    int *col_id ;
+    int *col_ptr ;
+    int *b_row ;
+    int *b_ax_pos ;
     double *x_comp ;
 } KLUChordCache ;
 
@@ -1299,9 +1304,10 @@ static void
 klu_chord_cache_free_entry (KLUChordCache *c)
 {
     if (!c) return ;
-    free (c->rp) ;
-    free (c->cj) ;
-    free (c->ax_pos) ;
+    free (c->col_id) ;
+    free (c->col_ptr) ;
+    free (c->b_row) ;
+    free (c->b_ax_pos) ;
     free (c->x_comp) ;
     free (c) ;
 }
@@ -1348,36 +1354,111 @@ klu_chord_cache_get (KLUmatrix *km)
     c->Ai_ref = Ai ;
     c->n      = n ;
     c->nz     = nz ;
-    c->rp     = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
-    c->cj     = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
-    c->ax_pos = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
-    c->x_comp = (double *) malloc ((size_t) n * sizeof (double)) ;
-    int *cnt  = (int *) calloc ((size_t) n, sizeof (int)) ;
-    if (!c->rp || !c->cj || !c->ax_pos || !c->x_comp || !cnt)
+
+    /* Cache-line aligned (multiples of 8 doubles) disjoint row bands */
+    unsigned int base_chunk = (((n + KLU_CHORD_BANDS - 1) / KLU_CHORD_BANDS) + 7u) & ~7u ;
+    if (base_chunk < 8u) base_chunk = 8u ;
+    c->b_row_lo [0] = 0 ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
     {
-        free (cnt) ;
+        unsigned int hi = c->b_row_lo [b] + base_chunk ;
+        if (hi > n || b == KLU_CHORD_BANDS - 1) hi = n ;
+        c->b_row_lo [b + 1] = hi ;
+    }
+
+    unsigned char *band_of_row = (unsigned char *) malloc ((size_t) n) ;
+    if (!band_of_row)
+    {
+        klu_chord_cache_free_entry (c) ;
+        return NULL ;
+    }
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        for (unsigned int r = c->b_row_lo [b] ; r < c->b_row_lo [b + 1] ; r++)
+            band_of_row [r] = (unsigned char) b ;
+    }
+
+    /* Pass 1: count nonzeros and active columns per band */
+    int b_nnz [KLU_CHORD_BANDS] = {0} ;
+    int b_ncols [KLU_CHORD_BANDS] = {0} ;
+    for (unsigned int col = 0 ; col < n ; col++)
+    {
+        unsigned int seen_mask = 0 ;
+        int pend = Ap [col + 1] ;
+        for (int p = Ap [col] ; p < pend ; p++)
+        {
+            int b = band_of_row [Ai [p]] ;
+            b_nnz [b]++ ;
+            seen_mask |= (1u << b) ;
+        }
+        while (seen_mask)
+        {
+            int b = __builtin_ctz (seen_mask) ;
+            b_ncols [b]++ ;
+            seen_mask &= seen_mask - 1u ;
+        }
+    }
+
+    c->b_col_base [0] = 0 ;
+    int b_nz_off [KLU_CHORD_BANDS + 1] ;
+    b_nz_off [0] = 0 ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        c->b_col_base [b + 1] = c->b_col_base [b] + b_ncols [b] ;
+        b_nz_off [b + 1]      = b_nz_off [b] + b_nnz [b] ;
+    }
+    int total_bcols = c->b_col_base [KLU_CHORD_BANDS] ;
+
+    c->col_id   = (int *) malloc ((size_t) (total_bcols > 0 ? total_bcols : 1) * sizeof (int)) ;
+    c->col_ptr  = (int *) malloc ((size_t) (total_bcols + 1) * sizeof (int)) ;
+    c->b_row    = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
+    c->b_ax_pos = (int *) malloc ((size_t) (nz > 0 ? nz : 1) * sizeof (int)) ;
+    c->x_comp   = (double *) malloc ((size_t) n * sizeof (double)) ;
+    if (!c->col_id || !c->col_ptr || !c->b_row || !c->b_ax_pos || !c->x_comp)
+    {
+        free (band_of_row) ;
         klu_chord_cache_free_entry (c) ;
         return NULL ;
     }
 
-    for (unsigned int p = 0 ; p < nz ; p++)
-        cnt [Ai [p]]++ ;
-    c->rp [0] = 0 ;
-    for (unsigned int r = 0 ; r < n ; r++)
-        c->rp [r + 1] = c->rp [r] + cnt [r] ;
-    memcpy (cnt, c->rp, (size_t) n * sizeof (int)) ;
+    /* Pass 2: populate monotonic column-major slices per row band */
+    int cur_col_slot [KLU_CHORD_BANDS] ;
+    int cur_nz_slot [KLU_CHORD_BANDS] ;
+    int last_col_in_band [KLU_CHORD_BANDS] ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        cur_col_slot [b]     = c->b_col_base [b] ;
+        cur_nz_slot [b]      = b_nz_off [b] ;
+        last_col_in_band [b] = -1 ;
+    }
+
     for (unsigned int col = 0 ; col < n ; col++)
     {
         int pend = Ap [col + 1] ;
         for (int p = Ap [col] ; p < pend ; p++)
         {
             int row = Ai [p] ;
-            int pos = cnt [row]++ ;
-            c->cj [pos]     = (int) col ;
-            c->ax_pos [pos] = p ;
+            int b = band_of_row [row] ;
+            if (last_col_in_band [b] != (int) col)
+            {
+                int cs = cur_col_slot [b]++ ;
+                c->col_id [cs]  = (int) col ;
+                c->col_ptr [cs] = cur_nz_slot [b] ;
+                last_col_in_band [b] = (int) col ;
+            }
+            int ns = cur_nz_slot [b]++ ;
+            c->b_row [ns]    = row ;
+            c->b_ax_pos [ns] = p ;
         }
     }
-    free (cnt) ;
+    c->col_ptr [total_bcols] = (int) nz ;
+    for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
+    {
+        int end_cs = c->b_col_base [b + 1] ;
+        if (end_cs <= total_bcols)
+            c->col_ptr [end_cs] = b_nz_off [b + 1] ;
+    }
+    free (band_of_row) ;
 
     if (g_chord_len == g_chord_cap)
     {
@@ -1442,13 +1523,9 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             {
                 if (chord_t > 8) chord_t = 8 ;
             }
-            else if (km->KLUmatrixNZ < 15000000u)
-            {
-                if (chord_t > 16) chord_t = 16 ;
-            }
             else
             {
-                if (chord_t > 32) chord_t = 32 ;
+                if (chord_t > 16) chord_t = 16 ;
             }
 
             if (km->KLUmatrixIdentityMap < 0)
@@ -1462,9 +1539,10 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             }
 
             double * restrict xc = cc->x_comp ;
-            const int * restrict rp = cc->rp ;
-            const int * restrict cj = cc->cj ;
-            const int * restrict ax_pos = cc->ax_pos ;
+            const int * restrict col_id   = cc->col_id ;
+            const int * restrict col_ptr  = cc->col_ptr ;
+            const int * restrict b_row    = cc->b_row ;
+            const int * restrict b_ax_pos = cc->b_ax_pos ;
             int is_id = (km->KLUmatrixIdentityMap == 1) ;
 
             #pragma omp parallel num_threads(chord_t)
@@ -1485,25 +1563,72 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
                     }
                 }
 
-                #pragma omp for schedule(static, 64)
-                for (unsigned int row = 0 ; row < n ; row++)
+                /* L2-resident row-band streaming CSC residual (100% IEEE-754 bit-exact) */
+                #pragma omp for schedule(dynamic, 1)
+                for (int b = 0 ; b < KLU_CHORD_BANDS ; b++)
                 {
-                    double ri = is_id ? RHS [row + 1] : (map [row + 1] ? RHS [map [row + 1]] : 0.0) ;
-                    if (Gmin != 0.0)
-                        ri -= Gmin * xc [row] ;
-                    int p = rp [row], pend = rp [row + 1] ;
-                    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0 ;
-                    for ( ; p + 3 < pend ; p += 4)
+                    unsigned int r_lo = cc->b_row_lo [b] ;
+                    unsigned int r_hi = cc->b_row_lo [b + 1] ;
+                    if (r_lo >= r_hi) continue ;
+
+                    if (is_id)
                     {
-                        s0 += Ax [ax_pos [p]]     * xc [cj [p]] ;
-                        s1 += Ax [ax_pos [p + 1]] * xc [cj [p + 1]] ;
-                        s2 += Ax [ax_pos [p + 2]] * xc [cj [p + 2]] ;
-                        s3 += Ax [ax_pos [p + 3]] * xc [cj [p + 3]] ;
+                        for (unsigned int row = r_lo ; row < r_hi ; row++)
+                            r [row] = RHS [row + 1] ;
                     }
-                    double sum = (s0 + s1) + (s2 + s3) ;
-                    for ( ; p < pend ; p++)
-                        sum += Ax [ax_pos [p]] * xc [cj [p]] ;
-                    r [row] = ri - sum ;
+                    else
+                    {
+                        for (unsigned int row = r_lo ; row < r_hi ; row++)
+                        {
+                            unsigned int idx = map [row + 1] ;
+                            r [row] = idx ? RHS [idx] : 0.0 ;
+                        }
+                    }
+
+                    int cs_start = cc->b_col_base [b] ;
+                    int cs_end   = cc->b_col_base [b + 1] ;
+                    unsigned int g_row = r_lo ;
+
+                    for (int cs = cs_start ; cs < cs_end ; cs++)
+                    {
+                        int col = col_id [cs] ;
+                        if (Gmin != 0.0)
+                        {
+                            while (g_row < r_hi && (int) g_row <= col)
+                            {
+                                double xg = xc [g_row] ;
+                                if (xg != 0.0) r [g_row] -= Gmin * xg ;
+                                g_row++ ;
+                            }
+                        }
+                        double xj = xc [col] ;
+                        if (xj == 0.0) continue ;
+                        int q = col_ptr [cs] ;
+                        int qend = col_ptr [cs + 1] ;
+                        for ( ; q + 3 < qend ; q += 4)
+                        {
+                            int i0 = b_row [q],     i1 = b_row [q + 1] ;
+                            int i2 = b_row [q + 2], i3 = b_row [q + 3] ;
+                            double r0 = r [i0] - Ax [b_ax_pos [q]]     * xj ;
+                            double r1 = r [i1] - Ax [b_ax_pos [q + 1]] * xj ;
+                            double r2 = r [i2] - Ax [b_ax_pos [q + 2]] * xj ;
+                            double r3 = r [i3] - Ax [b_ax_pos [q + 3]] * xj ;
+                            r [i0] = r0 ; r [i1] = r1 ; r [i2] = r2 ; r [i3] = r3 ;
+                        }
+                        for ( ; q < qend ; q++)
+                        {
+                            r [b_row [q]] -= Ax [b_ax_pos [q]] * xj ;
+                        }
+                    }
+                    if (Gmin != 0.0)
+                    {
+                        while (g_row < r_hi)
+                        {
+                            double xg = xc [g_row] ;
+                            if (xg != 0.0) r [g_row] -= Gmin * xg ;
+                            g_row++ ;
+                        }
+                    }
                 }
             }
 

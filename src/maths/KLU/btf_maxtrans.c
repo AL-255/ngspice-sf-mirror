@@ -353,96 +353,20 @@ Int BTF(maxtrans)   /* returns # of columns in the matching */
 
     nmatch = 0 ;
     work_limit_reached = FALSE ;
-
-    /* Fast O(NNZ) greedy warm-start initial matching pass */
+    for (k = 0 ; k < ncol ; k++)
     {
-        size_t nbytes = ((size_t) ncol + 7) / 8 ;
-        unsigned char *col_matched = (unsigned char *) calloc (nbytes, 1) ;
-
-        if (col_matched != NULL)
+        /* find an augmenting path to match some row i to column k */
+        result = augment (k, Ap, Ai, Match, Cheap, Flag, Istack, Jstack, Pstack,
+            work, maxwork) ;
+        if (result == TRUE)
         {
-            /* Pass 1: match diagonal entry (j, j) if present and unmatched */
-            for (j = 0 ; j < ncol ; j++)
-            {
-                if (j < nrow && Match [j] == EMPTY)
-                {
-                    Int pend = Ap [j+1] ;
-                    for (Int p = Ap [j] ; p < pend ; p++)
-                    {
-                        if (Ai [p] == j)
-                        {
-                            Match [j] = j ;
-                            col_matched [(size_t) j >> 3] |= (unsigned char) (1U << (j & 7)) ;
-                            nmatch++ ;
-                            break ;
-                        }
-                    }
-                }
-            }
-
-            /* Pass 2: greedy match for remaining unmatched columns */
-            for (j = 0 ; j < ncol ; j++)
-            {
-                if (!(col_matched [(size_t) j >> 3] & (1U << (j & 7))))
-                {
-                    Int pend = Ap [j+1] ;
-                    for (Int p = Cheap [j] ; p < pend ; p++)
-                    {
-                        Int row = Ai [p] ;
-                        if (Match [row] == EMPTY)
-                        {
-                            Match [row] = j ;
-                            col_matched [(size_t) j >> 3] |= (unsigned char) (1U << (j & 7)) ;
-                            Cheap [j] = p + 1 ;
-                            nmatch++ ;
-                            break ;
-                        }
-                    }
-                }
-            }
-
-            /* Pass 3: run DFS augmenting paths only on remaining unmatched columns */
-            if (nmatch < ncol)
-            {
-                for (k = 0 ; k < ncol ; k++)
-                {
-                    if (col_matched [(size_t) k >> 3] & (1U << (k & 7)))
-                    {
-                        continue ;
-                    }
-                    /* find an augmenting path to match some row i to column k */
-                    result = augment (k, Ap, Ai, Match, Cheap, Flag, Istack, Jstack, Pstack,
-                        work, maxwork) ;
-                    if (result == TRUE)
-                    {
-                        /* we found it. Match [i] = k has been done. */
-                        nmatch++ ;
-                    }
-                    else if (result == EMPTY)
-                    {
-                        work_limit_reached = TRUE ;
-                    }
-                }
-            }
-
-            free (col_matched) ;
+            /* we found it.  Match [i] = k for some row i has been done. */
+            nmatch++ ;
         }
-        else
+        else if (result == EMPTY)
         {
-            /* Fallback to original DFS if memory allocation fails */
-            for (k = 0 ; k < ncol ; k++)
-            {
-                result = augment (k, Ap, Ai, Match, Cheap, Flag, Istack, Jstack, Pstack,
-                    work, maxwork) ;
-                if (result == TRUE)
-                {
-                    nmatch++ ;
-                }
-                else if (result == EMPTY)
-                {
-                    work_limit_reached = TRUE ;
-                }
-            }
+            /* augment gave up because of too much work, and no match found */
+            work_limit_reached = TRUE ;
         }
     }
 

@@ -600,15 +600,23 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
     }
     memcpy (curr_p, sched->Off_rp, (size_t) n * sizeof (Int)) ;
 
-    for (Int c = 0 ; c < n ; c++)
+    Int nblocks = Numeric->nblocks ;
+    Int *R = Symbolic->R ;
+
+    /* Populate Off CSR in exact serial block back-substitution order
+     * (block = nblocks-1 .. 0, k = R[block] .. R[block+1]-1) for 100% IEEE-754 bit-exactness! */
+    for (Int b = nblocks - 1 ; b >= 0 ; b--)
     {
-        for (Int p = Offp [c] ; p < Offp [c + 1] ; p++)
+        for (Int c = R [b] ; c < R [b + 1] ; c++)
         {
-            Int r = Offi [p] ;
-            Int pos = curr_p [r]++ ;
-            sched->Off_cj [pos] = c ;
-            sched->Off_csc_pos [pos] = p ;
-            sched->Offx_csr [pos] = Offx [p] ;
+            for (Int p = Offp [c] ; p < Offp [c + 1] ; p++)
+            {
+                Int r = Offi [p] ;
+                Int pos = curr_p [r]++ ;
+                sched->Off_cj [pos] = c ;
+                sched->Off_csc_pos [pos] = p ;
+                sched->Offx_csr [pos] = Offx [p] ;
+            }
         }
     }
     free (row_cnt) ;
@@ -617,8 +625,6 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
     /* ---------------------------------------------------------------------- */
     /* 2. Compute BTF Block DAG Level Sets */
     /* ---------------------------------------------------------------------- */
-    Int nblocks = Numeric->nblocks ;
-    Int *R = Symbolic->R ;
     Int *block_of_col = (Int *) malloc ((size_t) n * sizeof (Int)) ;
     Int *block_level  = (Int *) calloc ((size_t) nblocks, sizeof (Int)) ;
     if (!block_of_col || !block_level)
@@ -1061,9 +1067,10 @@ static inline void klu_solve_small_block (
         double xk = X [k1] ;
         Int p_start = Off_rp [k1] ;
         Int p_end   = Off_rp [k1 + 1] ;
-        if (p_end > p_start)
+        for (Int p = p_start ; p < p_end ; p++)
         {
-            xk -= klu_csr_dot8 (Offx_csr, Off_cj, X, p_start, p_end) ;
+            double xc = X [Off_cj [p]] ;
+            if (xc != 0.0) xk -= Offx_csr [p] * xc ;
         }
         X [k1] = (inv_udiag != NULL) ? (xk * inv_udiag [k1]) : (xk / Udiag [k1]) ;
     }
@@ -1075,7 +1082,13 @@ static inline void klu_solve_small_block (
             Int p_end   = Off_rp [r + 1] ;
             if (p_end > p_start)
             {
-                X [r] -= klu_csr_dot8 (Offx_csr, Off_cj, X, p_start, p_end) ;
+                double xr = X [r] ;
+                for (Int p = p_start ; p < p_end ; p++)
+                {
+                    double xc = X [Off_cj [p]] ;
+                    if (xc != 0.0) xr -= Offx_csr [p] * xc ;
+                }
+                X [r] = xr ;
             }
         }
         KLU_lsolve (nk, Lip + k1, Llen + k1, LUbx [block], 1, X + k1) ;
@@ -1250,7 +1263,13 @@ Int klu_solve_parallel_exec
                             Int p_end   = Off_rp [r + 1] ;
                             if (p_end > p_start)
                             {
-                                X [r] -= klu_csr_dot8 (Offx_csr, Off_cj, X, p_start, p_end) ;
+                                double xr = X [r] ;
+                                for (Int p = p_start ; p < p_end ; p++)
+                                {
+                                    double xc = X [Off_cj [p]] ;
+                                    if (xc != 0.0) xr -= Offx_csr [p] * xc ;
+                                }
+                                X [r] = xr ;
                             }
                         }
                     }
