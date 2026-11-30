@@ -9,6 +9,9 @@
 #if NGSPICE_OPT_ZEN4
 
 #include "ngspice/bsim4_avx512_core.h"
+#ifdef USE_OMP
+extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+#endif
 
 int B4P(AvxNeedAosSync) = 0;
 
@@ -2643,8 +2646,10 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
 
     int noncon = 0;
 #ifdef USE_OMP
-    if (nBlocks > 64 && omp_get_max_threads() > 1) {
-        #pragma omp parallel for reduction(|:noncon)
+    int eff_cv = ngspice_get_circuit_omp_threads(ckt, nBlocks * 8, 4096);
+    if (eff_cv > 32) eff_cv = 32;
+    if (nBlocks > 64 && eff_cv > 1) {
+        #pragma omp parallel for num_threads(eff_cv) schedule(static, 64) reduction(|:noncon)
         for (int bi = 0; bi < nBlocks; bi++) {
             if (noncon) continue;
             const BSIM4Avx512Dyn *d = &dyn[bi];
@@ -2924,8 +2929,10 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
 
     double minStep = *timeStep;
 #ifdef USE_OMP
-    if (nBlocks > 32 && omp_get_max_threads() > 1) {
-        #pragma omp parallel for reduction(min:minStep)
+    int eff_tr = ngspice_get_circuit_omp_threads(ckt, nBlocks * 8, 4096);
+    if (eff_tr > 32) eff_tr = 32;
+    if (nBlocks > 32 && eff_tr > 1) {
+        #pragma omp parallel for num_threads(eff_tr) schedule(static, 64) reduction(min:minStep)
         for (int bi = 0; bi < nBlocks; bi++) {
             if (mr_trunc_en && dyn[bi].phys_valid && dyn[bi].last_active_step < active_cutoff)
                 continue;
