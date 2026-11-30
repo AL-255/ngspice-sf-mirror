@@ -55,8 +55,9 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
 
             Dv[0] = 0.0;
 #ifdef USE_OMP
-            int max_t_cap = omp_get_max_threads();
-            int eff_n = (max_t_cap < 16) ? max_t_cap : 16;
+            extern int ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+            int eff_n = ngspice_get_circuit_omp_threads(ckt, N, 16384);
+            if (eff_n > 16) eff_n = 16;
             if (eff_n > 1 && N >= 16384) {
                 if (ord == 3) {
                     #pragma omp parallel for schedule(static) num_threads(eff_n)
@@ -183,7 +184,8 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
 
             /* Full-sweep nodal CAPtrunc (used when NGSPICE_MR_DEFCAP=1 without NGSPICE_MR_TRUNC) */
 #ifdef USE_OMP
-            int eff_cap = (max_t_cap < 32) ? max_t_cap : 32;
+            int eff_cap = ngspice_get_circuit_omp_threads(ckt, count, 8192);
+            if (eff_cap > 32) eff_cap = 32;
             if (eff_cap > 1 && count >= 8192) {
                 #pragma omp parallel for schedule(static, 256) num_threads(eff_cap) reduction(min:minStep)
                 for (int k = 0; k < count; k++) {

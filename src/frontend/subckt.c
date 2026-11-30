@@ -728,7 +728,10 @@ doit(struct card *deck, wordlist *modnames) {
                     gotone = TRUE;
 
 #ifdef _OPENMP
-                    #pragma omp parallel for schedule(static, 256)
+                    int sub_nt = omp_get_max_threads();
+                    if (sub_nt > 16) sub_nt = 16;
+                    if (run_len < 4096 && sub_nt > 8) sub_nt = 8;
+                    #pragma omp parallel for num_threads(sub_nt) schedule(static, 256) if(sub_nt > 1 && run_len >= 512)
 #endif
                     for (int k = 0; k < run_len; k++) {
                         struct card *xc = x_batch[k];

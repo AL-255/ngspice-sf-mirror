@@ -197,6 +197,15 @@ static int s_ordered[256];
 static int s_custom_pinned = 0;
 static int s_bound_team_nt = 0;
 
+__attribute__((constructor))
+static void
+ngspice_save_init_cpuset(void)
+{
+    CPU_ZERO(&s_orig_cpuset);
+    if (sched_getaffinity(0, sizeof(cpu_set_t), &s_orig_cpuset) == 0)
+        s_orig_saved = 1;
+}
+
 static void
 ngspice_restore_native_affinity(int max_threads)
 {
@@ -453,14 +462,16 @@ ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_wor
         return 1;
 #if defined(__linux__)
     int allow_custom_pin = 0;
-    if (ckt != NULL && nt <= 16) {
+    const char *proc_bind = getenv("OMP_PROC_BIND");
+    int gomp_manages_places = (proc_bind != NULL && *proc_bind != '\0' && strcmp(proc_bind, "false") != 0 && strcmp(proc_bind, "FALSE") != 0);
+    if (!gomp_manages_places && ckt != NULL && nt <= 16) {
         const CKTcircuit *c = (const CKTcircuit *)ckt;
-        int klu_par_possible = 0;
+        int other_par_possible = (c->CKTmaxEqNum >= 8192);
 #ifdef KLU
         if (c->CKTkluMODE && c->CKTmaxEqNum >= 2049)
-            klu_par_possible = 1;
+            other_par_possible = 1;
 #endif
-        if (!klu_par_possible)
+        if (!other_par_possible)
             allow_custom_pin = 1;
     }
     ngspice_ensure_omp_team_bound(max_t, nt, allow_custom_pin);
