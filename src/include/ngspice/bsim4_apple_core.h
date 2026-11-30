@@ -848,6 +848,8 @@ typedef struct {
     int count;
 } BSIM4AppleGroup;
 
+#define B4A_MAX_GROUP_CHUNK 512
+
 typedef struct {
     BSIM4AppleGroup *groups;
     BSIM4AppleCheck *checks;
@@ -859,6 +861,8 @@ typedef struct {
     double          *eval_vds;
     double          *eval_vgs;
     double          *eval_vbs;
+    const double    *kluAxBase;
+    int              kluNz;
     int              nGroups;
     int              nElig;
     /* Pack-level step cache metadata (checked ONCE per CKTload instead of per transistor!) */

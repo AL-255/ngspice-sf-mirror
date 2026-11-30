@@ -116,6 +116,8 @@ static inline void klu_par_spin_lock (void)
     {
 #if defined(__x86_64__)
         __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+        __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
     }
 }
@@ -592,6 +594,8 @@ static inline void klu_par_refactor_col
                             {
 #if defined(__x86_64__)
                                 __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                                __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
                             }
                         }
@@ -660,6 +664,8 @@ static inline void klu_par_refactor_col
             {
 #if defined(__x86_64__)
                 __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
             }
         }

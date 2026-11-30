@@ -16,6 +16,10 @@ Copyright 1990 Regents of the University of California.  All rights reserved.
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <stdlib.h>
 #endif
 
 #if defined(HAS_WINGUI) || defined(__MINGW32__) || defined(_MSC_VER)
@@ -470,6 +474,46 @@ ngspice_note_circuit_work(const void *ckt, int work, int nz)
     }
 }
 
+#if defined(__APPLE__)
+static int s_apple_qos_nt = 0;
+
+static inline void
+ngspice_apple_boost_self_qos(void)
+{
+    if (getenv("NGSPICE_NO_APPLE_QOS") != NULL)
+        return;
+    qos_class_t cur_qos = QOS_CLASS_UNSPECIFIED;
+    int rel_prio = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &cur_qos, &rel_prio) == 0) {
+        /* Never override explicit taskpolicy -c utility / background clamps */
+        if (cur_qos == QOS_CLASS_UTILITY || cur_qos == QOS_CLASS_BACKGROUND)
+            return;
+    }
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+__attribute__((constructor))
+static void
+ngspice_apple_init_qos(void)
+{
+    ngspice_apple_boost_self_qos();
+}
+
+static void
+ngspice_apple_ensure_omp_qos(int nt)
+{
+    if (nt <= 1 || s_apple_qos_nt >= nt || omp_in_parallel())
+        return;
+    if (getenv("NGSPICE_NO_APPLE_QOS") != NULL)
+        return;
+    #pragma omp parallel num_threads(nt)
+    {
+        ngspice_apple_boost_self_qos();
+    }
+    s_apple_qos_nt = nt;
+}
+#endif
+
 int
 ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work)
 {
@@ -496,6 +540,8 @@ ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_wor
             allow_custom_pin = 1;
     }
     ngspice_ensure_omp_team_bound(max_t, nt, allow_custom_pin);
+#elif defined(__APPLE__)
+    ngspice_apple_ensure_omp_qos(nt);
 #endif
     return nt;
 }

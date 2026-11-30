@@ -618,9 +618,14 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     }
 
     int nGroups = 0;
+    int run_len = 0;
     for (int i = 0; i < nElig; i++) {
-        if (i == 0 || !B4P(sameGroupKey)(&keys[i], &keys[i - 1]))
+        if (i == 0 || !B4P(sameGroupKey)(&keys[i], &keys[i - 1]) || run_len >= B4A_MAX_GROUP_CHUNK) {
             nGroups++;
+            run_len = 1;
+        } else {
+            run_len++;
+        }
     }
 
     BSIM4ApplePack *pack = (BSIM4ApplePack *)calloc(1, sizeof(BSIM4ApplePack));
@@ -669,8 +674,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         memset(pack->jcts,   0, (size_t)nElig * sizeof(BSIM4AppleJct));
     }
 
-    pack->nGroups = nGroups;
-    pack->nElig   = nElig;
+    pack->kluAxBase = ax;
+    pack->kluNz     = (int)nz;
+    pack->nGroups   = nGroups;
+    pack->nElig     = nElig;
 
     uintptr_t ax_addr = (uintptr_t)ax;
     size_t ax_bytes = (size_t)nz * sizeof(double);
@@ -684,7 +691,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 #else
         struct bsim4v5SizeDependParam *p = h->pParam;
 #endif
-        if (i == 0 || !B4P(sameGroupKey)(&keys[i], &keys[i - 1])) {
+        if (i == 0 || !B4P(sameGroupKey)(&keys[i], &keys[i - 1]) ||
+            pack->groups[gi].count >= B4A_MAX_GROUP_CHUNK) {
             gi++;
             pack->groups[gi].offset = i;
             pack->groups[gi].count  = 0;
@@ -894,6 +902,7 @@ B4P(instCacheMatch)(
 
 static inline void
 B4P(stampOneDirect)(
+    const BSIM4ApplePack * restrict pack,
     const BSIM4AppleCheck * restrict c,
     const BSIM4AppleStamp * restrict sp,
     B4P(instance) **InstArray,
@@ -958,17 +967,20 @@ B4P(stampOneDirect)(
         }
         if (__builtin_expect(c->has_dint | c->has_sint, 0)) {
             B4P(instance) *here = InstArray[c->instIdx];
+            uintptr_t ax_addr = (uintptr_t)pack->kluAxBase;
+            int klu_nz = pack->kluNz;
+            size_t ax_bytes = (size_t)klu_nz * sizeof(double);
             if (c->has_dint) {
                 double mgd = sp->mgd;
-                *(here->B4P(DPdPtr)) -= mgd;
-                *(here->B4P(DdpPtr)) -= mgd;
-                *(here->B4P(DdPtr))  += mgd;
+                my_ax[B4P(ptrToKluOff)(here->B4P(DPdPtr), ax_addr, ax_bytes, klu_nz)] -= mgd;
+                my_ax[B4P(ptrToKluOff)(here->B4P(DdpPtr), ax_addr, ax_bytes, klu_nz)] -= mgd;
+                my_ax[B4P(ptrToKluOff)(here->B4P(DdPtr),  ax_addr, ax_bytes, klu_nz)] += mgd;
             }
             if (c->has_sint) {
                 double mgs = sp->mgs;
-                *(here->B4P(SPsPtr)) -= mgs;
-                *(here->B4P(SspPtr)) -= mgs;
-                *(here->B4P(SsPtr))  += mgs;
+                my_ax[B4P(ptrToKluOff)(here->B4P(SPsPtr), ax_addr, ax_bytes, klu_nz)] -= mgs;
+                my_ax[B4P(ptrToKluOff)(here->B4P(SspPtr), ax_addr, ax_bytes, klu_nz)] -= mgs;
+                my_ax[B4P(ptrToKluOff)(here->B4P(SsPtr),  ax_addr, ax_bytes, klu_nz)] += mgs;
             }
         }
     } else if (stamp_mode == 2) {
@@ -1891,7 +1903,7 @@ B4P(evalAppleGroupList)(
                         c->last_active_step = acc;
                     }
                     if (stamp_mode != 3)
-                        B4P(stampOneDirect)(c, &stamps[i], InstArray, my_ax, my_rhs, stamp_mode);
+                        B4P(stampOneDirect)(pack, c, &stamps[i], InstArray, my_ax, my_rhs, stamp_mode);
                     continue;
                 }
             }
@@ -1962,7 +1974,7 @@ B4P(evalAppleGroupList)(
                     c->last_active_step = acc;
                 c->stamp_valid = 1;
                 if (stamp_mode != 3)
-                    B4P(stampOneDirect)(c, sp, InstArray, my_ax, my_rhs, stamp_mode);
+                    B4P(stampOneDirect)(pack, c, sp, InstArray, my_ax, my_rhs, stamp_mode);
                 continue;
             }
         }
@@ -2033,7 +2045,7 @@ B4P(evalAppleGroupList)(
                     B4P(scatterAosOne)(InstArray[cpts[l]->instIdx], &out, l);
             }
             if (stamp_mode != 3)
-                B4P(stampOneDirect)(cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
+                B4P(stampOneDirect)(pack, cpts[l], spts[l], InstArray, my_ax, my_rhs, stamp_mode);
         }
     }
 }
@@ -2081,23 +2093,20 @@ B4P(runApplePack)(
 
 #ifdef USE_OMP
     if (omp_in_parallel()) {
-        int max_g = 64;
-        for (int g = 0; g < nGroups; g++)
-            if (pack->groups[g].count > max_g) max_g = pack->groups[g].count;
-        int *tq = (int *)malloc((size_t)(max_g + 4) * sizeof(int));
-        double *tvd = (double *)malloc((size_t)(max_g + 4) * sizeof(double));
-        double *tvg = (double *)malloc((size_t)(max_g + 4) * sizeof(double));
-        double *tvb = (double *)malloc((size_t)(max_g + 4) * sizeof(double));
-        if (tq && tvd && tvg && tvb) {
-            #pragma omp for schedule(dynamic, 1) nowait
-            for (int gi = 0; gi < nGroups; gi++) {
-                B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
-                                        InstArray, ckt, my_ax, my_rhs,
-                                        stamp_mode, dc_only, force_aos,
-                                        l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb);
-            }
+        /* Groups are capped at B4A_MAX_GROUP_CHUNK (512), so scratch buffers live
+         * on the stack (zero malloc/free per iter, L1-resident) and dynamic chunking
+         * naturally load-balances heterogeneous Apple Silicon Super/P/E cores. */
+        int tq[B4A_MAX_GROUP_CHUNK + 4];
+        double tvd[B4A_MAX_GROUP_CHUNK + 4];
+        double tvg[B4A_MAX_GROUP_CHUNK + 4];
+        double tvb[B4A_MAX_GROUP_CHUNK + 4];
+        #pragma omp for schedule(dynamic, 2) nowait
+        for (int gi = 0; gi < nGroups; gi++) {
+            B4P(evalAppleGroupList)(pack, gi, NULL, pack->groups[gi].count,
+                                    InstArray, ckt, my_ax, my_rhs,
+                                    stamp_mode, dc_only, force_aos,
+                                    l1_step_ok, l2_gmin_ok, tq, tvd, tvg, tvb);
         }
-        free(tq); free(tvd); free(tvg); free(tvb);
         #pragma omp single nowait
         {
             if (dc_only) {
@@ -2148,7 +2157,7 @@ B4P(runApplePack)(
         int nElig = pack->nElig;
         for (int oi = 0; oi < nElig; oi++) {
             int idx = ord[oi];
-            B4P(stampOneDirect)(&pack->checks[idx], &pack->stamps[idx], InstArray, my_ax, my_rhs, 2);
+            B4P(stampOneDirect)(pack, &pack->checks[idx], &pack->stamps[idx], InstArray, my_ax, my_rhs, 2);
         }
     } else {
         for (int gi = 0; gi < nGroups; gi++) {
@@ -2202,6 +2211,48 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         act_list = lat->activeList;
         n_iter = lat->nActive;
     }
+
+#ifdef USE_OMP
+    if (!act_list && n_iter >= 4096) {
+        int max_t = omp_get_max_threads();
+        int cap = (n_iter < 65536) ? 8 : ((n_iter < 262144) ? 16 : 32);
+        int eff = (max_t < cap) ? max_t : cap;
+        if (eff > 1) {
+            int noncon = 0;
+            #pragma omp parallel num_threads(eff)
+            {
+                #pragma omp for schedule(dynamic, 256)
+                for (int i = 0; i < n_iter; i++) {
+                    if (__atomic_load_n(&noncon, __ATOMIC_RELAXED))
+                        continue;
+                    const BSIM4AppleCheck * restrict c = &checks[i];
+                    double vs = rhsOld[c->sNodePrime];
+                    double t  = c->type;
+                    double delvds = (rhsOld[c->dNodePrime] - vs) * t - c->last_vds;
+                    double delvgs = (rhsOld[c->gNodePrime] - vs) * t - c->last_vgs;
+                    double delvbs = (rhsOld[c->bNodePrime] - vs) * t - c->last_vbs;
+
+                    double cd_diff = c->cd_g * delvgs + c->cd_d * delvds + c->cd_b * delvbs;
+                    double cdhat = c->Idtot + cd_diff;
+                    double m0 = fabs(cdhat), m1 = fabs(c->Idtot);
+                    double tol0 = reltol * ((m0 > m1) ? m0 : m1) + abstol;
+                    if (fabs(cd_diff) >= tol0) {
+                        __atomic_store_n(&noncon, 1, __ATOMIC_RELAXED);
+                        continue;
+                    }
+
+                    double cb_diff = c->cb_g * delvgs + c->cb_d * delvds + c->cb_b * delvbs;
+                    double cbhat = c->Ibtot + cb_diff;
+                    double m2 = fabs(cbhat), m3 = fabs(c->Ibtot);
+                    double tol6 = reltol * ((m2 > m3) ? m2 : m3) + abstol;
+                    if (fabs(cb_diff) > tol6)
+                        __atomic_store_n(&noncon, 1, __ATOMIC_RELAXED);
+                }
+            }
+            return noncon;
+        }
+    }
+#endif
 
     for (int ii = 0; ii < n_iter; ii++) {
         int i = act_list ? act_list[ii] : ii;
@@ -2383,8 +2434,11 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
 
     double minStep = *timeStep;
 #ifdef USE_OMP
-    if (nElig > 512 && omp_get_max_threads() > 1) {
-        #pragma omp parallel for reduction(min:minStep)
+    int max_t = omp_get_max_threads();
+    int cap = (nElig < 65536) ? 8 : ((nElig < 262144) ? 16 : 32);
+    int eff = (max_t < cap) ? max_t : cap;
+    if (nElig >= 4096 && eff > 1) {
+        #pragma omp parallel for schedule(dynamic, 256) num_threads(eff) reduction(min:minStep)
         for (int i = 0; i < nElig; i += 2) {
             int a0 = !(mr_trunc_en && checks[i].phys_valid && checks[i].last_active_step < active_cutoff);
             int a1 = (i + 1 < nElig) &&

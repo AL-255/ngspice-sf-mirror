@@ -26,6 +26,8 @@ static inline void klu_solve_spin_lock (void)
     {
 #if defined(__x86_64__)
         __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+        __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
     }
 }
@@ -919,6 +921,8 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                             {
 #if defined(__x86_64__)
                                 __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                                __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_L) ;
@@ -1017,6 +1021,8 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                             {
 #if defined(__x86_64__)
                                 __builtin_ia32_pause () ;
+#elif defined(__aarch64__)
+                                __asm__ __volatile__ ("yield" ::: "memory") ;
 #endif
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_U) ;
