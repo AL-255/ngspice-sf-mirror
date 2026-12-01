@@ -335,6 +335,13 @@ void *klu_cuda_ctx_create(int S, int K_heavy, int kc)
     ctx->K_heavy = K_heavy;
     ctx->kc = kc;
     ctx->n_sms = prop.multiProcessorCount;
+    int sm_target = ctx->n_sms;
+    const char *env_sm = getenv("NGSPICE_CUDA_SM_COUNT");
+    if (env_sm != NULL) {
+        int v = atoi(env_sm);
+        if (v >= 1 && v <= ctx->n_sms) sm_target = v;
+    }
+    ctx->n_sms = sm_target;
 
     ctx->coop_blocks_f64 = ctx->n_sms;
     ctx->coop_blocks_f32 = ctx->n_sms;
@@ -371,6 +378,9 @@ void *klu_cuda_ctx_create(int S, int K_heavy, int kc)
     if (cudaStreamCreate(&ctx->stream) != cudaSuccess) goto fail;
     if (cublasCreate(&ctx->cublas) != CUBLAS_STATUS_SUCCESS) goto fail;
     if (cublasSetStream(ctx->cublas, ctx->stream) != CUBLAS_STATUS_SUCCESS) goto fail;
+    if (env_sm != NULL) {
+        cublasSetSmCountTarget(ctx->cublas, ctx->n_sms);
+    }
 
     if (cudaMalloc(&ctx->d_cublas_ws, KLU_CUDA_CUBLAS_WS) == cudaSuccess)
         cublasSetWorkspace(ctx->cublas, ctx->d_cublas_ws, KLU_CUDA_CUBLAS_WS);
