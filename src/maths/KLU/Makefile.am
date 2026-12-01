@@ -9,6 +9,7 @@ noinst_HEADERS = \
     btf_internal.h \
     klu_internal.h \
     klu_version.h \
+    klu_apple_metal.h \
     klu_apple_sme2.h \
     klu_sptrsv.h \
     klu_sptrsv.c
