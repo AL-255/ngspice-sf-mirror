@@ -205,6 +205,7 @@ static inline void klu_scatter_delta_sorted
 /* ========================================================================== */
 /* === Three-Tier Bit-Exact Multi-Core + Incremental KLU_refactor Engine ==== */
 /* ========================================================================== */
+#include "klu_cuda_dense_tail.h"
 /* Tier 0: Parallel row scaling / bitwise dirty scan, Offx+CSR, & singletons  */
 /* Tier 1: LPT-scheduled independent BTF blocks & coalescence-tree subtrees   */
 /* Tier 2: Dynamic pipelined wavefront + Theorem-4 r_cut separator skip       */
@@ -244,9 +245,16 @@ typedef struct
     uint32_t *sep_done ;        /* [n_sep * 16] 64B cache-line isolated epochs */
     size_t *sep_ux_off ;        /* [n_sep + 1] offset of Ux(:, sep_cols[si]) in sep_Ux_prev */
     double *sep_Ux_prev ;       /* last-scattered Ux snapshot on separator columns */
+    size_t *sep_a_off ;         /* [n_sep + 1] offset of A(:, sep_cols[si]) in sep_A_prev */
+    double *sep_A_prev ;        /* last-scaled A snapshot on separator columns for delta-A */
     Int n_active_seps ;
     Int pad_cursor [15] ;
     Int next_sep_cursor ;       /* 64B-isolated dynamic wavefront cursor */
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+    KLUDenseTailCUDA *dense_cuda ;
+    Int n_active_pre ;
+    int use_dense_tail ;
+#endif
 } KLUSepSched ;
 
 typedef struct
@@ -361,6 +369,11 @@ static void klu_par_sched_destroy (KLUParSched *ps)
             free (ps->seps [i].sep_done) ;
             free (ps->seps [i].sep_ux_off) ;
             free (ps->seps [i].sep_Ux_prev) ;
+            free (ps->seps [i].sep_a_off) ;
+            free (ps->seps [i].sep_A_prev) ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+            klu_cuda_dense_tail_free (ps->seps [i].dense_cuda) ;
+#endif
         }
         free (ps->seps) ;
     }
@@ -392,6 +405,16 @@ static void klu_par_invalidate_lx_prev (klu_numeric *Numeric)
         {
             g_klu_par_table [i]->lx_prev_valid = 0 ;
             g_klu_par_table [i]->approx_dirty = 0 ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+            for (Int gi = 0 ; gi < g_klu_par_table [i]->n_seps ; gi++)
+            {
+                if (g_klu_par_table [i]->seps [gi].dense_cuda != NULL)
+                {
+                    g_klu_par_table [i]->seps [gi].dense_cuda->d_prev_valid = 0 ;
+                    klu_cuda_invalidate_lu (g_klu_par_table [i]->seps [gi].dense_cuda->gpu_ctx) ;
+                }
+            }
+#endif
             break ;
         }
     }
@@ -712,6 +735,10 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
                 }
                 ss->sep_up_start [si] = fst ;
             }
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+            ss->dense_cuda = klu_cuda_dense_tail_build (
+                LU, Lip, Llen, Uip, Ulen, nk, n_sep, ss->sep_cols, all_sorted) ;
+#endif
         }
 
         Int *root_cnt   = (Int *) calloc ((size_t) nk, sizeof (Int)) ;
@@ -869,6 +896,28 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
                         free (ss->sep_ux_off) ;
                         ss->sep_ux_off = NULL ;
                     }
+                    if (Numeric->ref_blk_col != NULL)
+                    {
+                        ss->sep_a_off = (size_t *) malloc ((size_t) (n_sep + 1) * sizeof (size_t)) ;
+                        if (ss->sep_a_off != NULL)
+                        {
+                            size_t aoff = 0 ;
+                            for (Int si = 0 ; si < n_sep ; si++)
+                            {
+                                ss->sep_a_off [si] = aoff ;
+                                Int gk = k1_s + ss->sep_cols [si] ;
+                                Int alen_s = Numeric->ref_blk_col [gk + 1] - Numeric->ref_blk_col [gk] ;
+                                if (alen_s > 0) aoff += (size_t) alen_s ;
+                            }
+                            ss->sep_a_off [n_sep] = aoff ;
+                            ss->sep_A_prev = klu_alloc_zeroed_huge (aoff > 0 ? aoff : 1u) ;
+                            if (ss->sep_A_prev == NULL)
+                            {
+                                free (ss->sep_a_off) ;
+                                ss->sep_a_off = NULL ;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -943,6 +992,30 @@ static KLUParSched *klu_par_sched_get_or_create (KLU_symbolic *Symbolic, KLU_num
     }
     return found ;
 }
+
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+void *klu_par_ensure_cuda_tail (KLU_symbolic *Symbolic, KLU_numeric *Numeric,
+                                Int block, Int *k_d_out, Int *S_out)
+{
+    if (getenv ("NGSPICE_NO_CUDA_KLU") != NULL || getenv ("NGSPICE_NO_CUDA_TRSV") != NULL)
+        return NULL ;
+    int max_t = omp_get_max_threads () ;
+    if (max_t < 1) max_t = 1 ;
+    KLUParSched *ps = klu_par_sched_get_or_create (Symbolic, Numeric, max_t) ;
+    if (ps == NULL) return NULL ;
+    for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+    {
+        if (ps->seps [gi].block == block && ps->seps [gi].dense_cuda != NULL)
+        {
+            KLUDenseTailCUDA *dt = ps->seps [gi].dense_cuda ;
+            *k_d_out = dt->k_d ;
+            *S_out = dt->S ;
+            return dt->gpu_ctx ;
+        }
+    }
+    return NULL ;
+}
+#endif
 
 static inline int klu_par_refactor_col
 (
@@ -1411,6 +1484,7 @@ static inline int klu_par_refactor_col_delta
     double lx_rel, double lx_abs,
     const double * restrict Lx_prev, const size_t * restrict L_prev_off,
     const double * restrict L_max_abs_blk, double * restrict Ux_prev_k,
+    int a_dirty_k, double * restrict A_prev_k,
     const uint8_t * restrict col_a_dirty_blk, unsigned char * restrict col_dirty,
     double * restrict Xr,
     const Int * restrict sep_slot_1b, uint32_t * restrict sep_done,
@@ -1437,11 +1511,63 @@ static inline int klu_par_refactor_col_delta
             halt_if_sing, abort_sing_p, min_sing_col, has_nan_p,
             rcut_cnt_p, val_cut_p, sep_skip_p) ;
         if (ulen > 0) memcpy (Ux_prev_k, Ux, (size_t) ulen * sizeof (double)) ;
+        if (a_dirty_k && A_prev_k != NULL)
+        {
+            Int t0 = ref_blk_col [k + k1], t1 = ref_blk_col [k + k1 + 1] ;
+            if (scale_pos)
+            {
+                for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                {
+                    Int idx = ref_blk_p [t] ;
+                    A_prev_k [ai] = Az_eff [idx] * invRs [Ai [idx]] ;
+                }
+            }
+            else
+            {
+                for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                    A_prev_k [ai] = Az_eff [ref_blk_p [t]] ;
+            }
+        }
         return rc_fb ;
     }
 
+    int any_a_delta = 0 ;
+    if (a_dirty_k && A_prev_k != NULL)
+    {
+        Int t0 = ref_blk_col [k + k1], t1 = ref_blk_col [k + k1 + 1] ;
+        if (scale_pos)
+        {
+            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+            {
+                Int idx = ref_blk_p [t] ;
+                double nv = Az_eff [idx] * invRs [Ai [idx]] ;
+                double da = nv - A_prev_k [ai] ;
+                if (da != 0.0)
+                {
+                    A_prev_k [ai] = nv ;
+                    Xr [ref_blk_row [t]] += da ;
+                    any_a_delta = 1 ;
+                }
+            }
+        }
+        else
+        {
+            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+            {
+                double nv = Az_eff [ref_blk_p [t]] ;
+                double da = nv - A_prev_k [ai] ;
+                if (da != 0.0)
+                {
+                    A_prev_k [ai] = nv ;
+                    Xr [ref_blk_row [t]] += da ;
+                    any_a_delta = 1 ;
+                }
+            }
+        }
+    }
+
     Int fast_end = (sep_up_start < ulen) ? sep_up_start : ulen ;
-    int any_scatter = 0 ;
+    int any_scatter = any_a_delta ;
     unsigned char ux_changed = 0 ;
     unsigned long long up_used = 0 ;
     double abs_ukk_old = fabs (ukk_old) ;
@@ -1760,6 +1886,7 @@ static Int klu_refactor_parallel_exec
 
     Int min_sing_col = n ;
     int shared_bad = 0 ;
+    int shared_used_ozaki = 0 ;
     Int shared_block_dirty = 0 ;
     Int shared_factored_t1 = 0 ;
     Int shared_factored_t2 = 0 ;
@@ -2027,6 +2154,12 @@ static Int klu_refactor_parallel_exec
                         const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
                         const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
                         const Int * restrict lmax_b = L_max_row + k1 ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                        KLUDenseTailCUDA *dt_cuda = ss->dense_cuda ;
+                        Int n_pre = (dt_cuda != NULL) ? dt_cuda->si_start : n_sep ;
+#else
+                        Int n_pre = n_sep ;
+#endif
                         #pragma omp single
                         {
                             ss->next_sep_cursor = 0 ;
@@ -2035,7 +2168,7 @@ static Int klu_refactor_parallel_exec
                         for (;;)
                         {
                             Int si = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                            if (si >= n_sep) break ;
+                            if (si >= n_pre) break ;
                             if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
                             {
                                 __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
@@ -2050,6 +2183,21 @@ static Int klu_refactor_parallel_exec
                                 NULL, NULL, NULL) ;
                         }
                         #pragma omp barrier
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                        if (dt_cuda != NULL)
+                        {
+                            klu_cuda_dense_tail_exec_omp (dt_cuda, tid, k1, nk, LU, Lip, Llen, Uip, Ulen,
+                                ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                                scale_pos, Udiag, ref_inv_udiag,
+                                0, 0.0, NULL, NULL, NULL, NULL, NULL,
+                                ss->sep_Ux_prev, ss->sep_ux_off, ss->sep_A_prev, ss->sep_a_off,
+                                ss->sep_done, cur_epoch, Xr,
+                                halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                &shared_used_ozaki) ;
+                            if (tid == 0) my_ft2 += dt_cuda->S ;
+                            #pragma omp barrier
+                        }
+#endif
                     }
                     if (my_ft2 > 0)
                         __atomic_fetch_add (&shared_factored_t2, my_ft2, __ATOMIC_RELAXED) ;
@@ -2106,6 +2254,24 @@ static Int klu_refactor_parallel_exec
                                     if (ulen_s > 0)
                                         memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
                                                 (size_t) ulen_s * sizeof (double)) ;
+                                    if (ss->sep_A_prev != NULL && ss->sep_a_off != NULL)
+                                    {
+                                        double *ap_s = ss->sep_A_prev + ss->sep_a_off [si] ;
+                                        Int t0 = ref_blk_col [k1_s + sk], t1 = ref_blk_col [k1_s + sk + 1] ;
+                                        if (scale_pos)
+                                        {
+                                            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                            {
+                                                Int idx = ref_blk_p [t] ;
+                                                ap_s [ai] = Az [idx] * invRs [Ai [idx]] ;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                                ap_s [ai] = Az [ref_blk_p [t]] ;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2265,7 +2431,11 @@ static Int klu_refactor_parallel_exec
                             Int * restrict active_seps = ss->active_seps ;
                             uint32_t * restrict sep_done = ss->sep_done ;
                             Int n_act = 0 ;
-
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                            KLUDenseTailCUDA *dt_cuda = ss->dense_cuda ;
+                            Int dt_si_start = (dt_cuda != NULL) ? dt_cuda->si_start : n_sep ;
+                            Int n_pre = 0, n_tail_act = 0 ;
+#endif
                             for (Int si = 0 ; si < n_sep ; si++)
                             {
                                 uint8_t cd = sep_cand [si] ;
@@ -2280,13 +2450,39 @@ static Int klu_refactor_parallel_exec
                                 Int pslot = sep_par [si] ;
                                 if (pslot > 0) sep_cand [pslot - 1] = 1 ;
                                 active_seps [n_act++] = si ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                                if (si < dt_si_start) n_pre++ ;
+                                else                  n_tail_act++ ;
+#endif
                             }
                             ss->n_active_seps = n_act ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                            if (dt_cuda != NULL && n_tail_act > 0 &&
+                                (n_tail_act * 4 >= dt_cuda->S || !use_inc_t2))
+                            {
+                                ss->n_active_pre = n_pre ;
+                                ss->use_dense_tail = 1 ;
+                            }
+                            else
+                            {
+                                ss->n_active_pre = n_act ;
+                                ss->use_dense_tail = 0 ;
+                                if (dt_cuda != NULL && n_tail_act > 0)
+                                {
+                                    dt_cuda->d_prev_valid = 0 ;
+                                    klu_cuda_invalidate_lu (dt_cuda->gpu_ctx) ;
+                                }
+                            }
+#endif
                             ss->next_sep_cursor = 0 ;
                         }
                         /* Implicit barrier at end of omp single */
 
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                        Int n_act = ss->n_active_pre ;
+#else
                         Int n_act = ss->n_active_seps ;
+#endif
                         if (n_act > 0)
                         {
                             if (use_inc_t2)
@@ -2306,13 +2502,16 @@ static Int klu_refactor_parallel_exec
                                         continue ;
                                     }
                                     Int sk = ss->sep_cols [si] ;
-                                    if (can_delta && !a_dirty_b [sk])
+                                    int has_sep_a = (ss->sep_A_prev != NULL && ss->sep_a_off != NULL) ? 1 : 0 ;
+                                    if (can_delta && (!a_dirty_b [sk] || has_sep_a))
                                     {
                                         my_ft2 += klu_par_refactor_col_delta (sk, nk, k1, LU, Lip, Llen, Uip, Ulen,
                                             ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
                                             scale_pos, lmax_b, lfdr_b, Udiag, ref_inv_udiag,
                                             lx_rel, lx_abs, lx_prev_arr, loff_arr,
                                             lmax_abs_b, ss->sep_Ux_prev + ss->sep_ux_off [si],
+                                            (int) a_dirty_b [sk],
+                                            has_sep_a ? (ss->sep_A_prev + ss->sep_a_off [si]) : NULL,
                                             a_dirty_b, col_dirty, Xr,
                                             ss->sep_slot_1b, ss->sep_done, ss->sep_up_start [si],
                                             cur_epoch, si, halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
@@ -2366,6 +2565,22 @@ static Int klu_refactor_parallel_exec
                             }
                             #pragma omp barrier
                         }
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                        if (ss->use_dense_tail && ss->dense_cuda != NULL)
+                        {
+                            klu_cuda_dense_tail_exec_omp (ss->dense_cuda, tid, k1, nk, LU, Lip, Llen, Uip, Ulen,
+                                ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az_eff, invRs,
+                                scale_pos, Udiag, ref_inv_udiag,
+                                use_rel, lx_rel, lx_prev_arr, loff_arr,
+                                a_dirty_b, col_dirty, lfdr_b,
+                                ss->sep_Ux_prev, ss->sep_ux_off, ss->sep_A_prev, ss->sep_a_off,
+                                ss->sep_done, cur_epoch, Xr,
+                                halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                                &shared_used_ozaki) ;
+                            if (tid == 0) my_ft2 += ss->dense_cuda->S ;
+                            #pragma omp barrier
+                        }
+#endif
                     }
                     if (my_ft2 > 0)
                         __atomic_fetch_add (&shared_factored_t2, my_ft2, __ATOMIC_RELAXED) ;
@@ -2605,6 +2820,12 @@ static Int klu_refactor_parallel_exec
                 const Int *Lip = Numeric->Lip + k1, *Llen = Numeric->Llen + k1 ;
                 const Int *Uip = Numeric->Uip + k1, *Ulen = Numeric->Ulen + k1 ;
                 const Int * restrict lmax_b = L_max_row + k1 ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                KLUDenseTailCUDA *dt_cuda = ss->dense_cuda ;
+                Int n_pre = (dt_cuda != NULL) ? dt_cuda->si_start : n_sep ;
+#else
+                Int n_pre = n_sep ;
+#endif
 
                 #pragma omp single
                 {
@@ -2615,7 +2836,7 @@ static Int klu_refactor_parallel_exec
                 for (;;)
                 {
                     Int si = __atomic_fetch_add (&ss->next_sep_cursor, 1, __ATOMIC_RELAXED) ;
-                    if (si >= n_sep) break ;
+                    if (si >= n_pre) break ;
                     if (halt_if_sing && __atomic_load_n (&abort_sing, __ATOMIC_RELAXED))
                     {
                         __atomic_store_n (&ss->sep_done [(size_t) si * 16u], cur_epoch, __ATOMIC_RELEASE) ;
@@ -2630,6 +2851,20 @@ static Int klu_refactor_parallel_exec
                         NULL, NULL, NULL) ;
                 }
                 #pragma omp barrier
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+                if (dt_cuda != NULL)
+                {
+                    klu_cuda_dense_tail_exec_omp (dt_cuda, tid, k1, nk, LU, Lip, Llen, Uip, Ulen,
+                        ref_blk_col, ref_blk_p, ref_blk_row, Ai, Az, invRs,
+                        scale_pos, Udiag, ref_inv_udiag,
+                        0, 0.0, NULL, NULL, NULL, NULL, NULL,
+                        ss->sep_Ux_prev, ss->sep_ux_off, ss->sep_A_prev, ss->sep_a_off,
+                        ss->sep_done, cur_epoch, Xr,
+                        halt_if_sing, &abort_sing, &min_sing_col, &shared_bad,
+                        &shared_used_ozaki) ;
+                    #pragma omp barrier
+                }
+#endif
             }
             if (prof && tid == 0) t_p3 = omp_get_wtime () ;
 
@@ -2731,6 +2966,24 @@ static Int klu_refactor_parallel_exec
                             if (ulen_s > 0)
                                 memcpy (ss->sep_Ux_prev + ss->sep_ux_off [si], Ux_s,
                                         (size_t) ulen_s * sizeof (double)) ;
+                            if (ss->sep_A_prev != NULL && ss->sep_a_off != NULL)
+                            {
+                                double *ap_s = ss->sep_A_prev + ss->sep_a_off [si] ;
+                                Int t0 = ref_blk_col [k1_s + sk], t1 = ref_blk_col [k1_s + sk + 1] ;
+                                if (scale_pos)
+                                {
+                                    for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                    {
+                                        Int idx = ref_blk_p [t] ;
+                                        ap_s [ai] = Az [idx] * invRs [Ai [idx]] ;
+                                    }
+                                }
+                                else
+                                {
+                                    for (Int t = t0, ai = 0 ; t < t1 ; t++, ai++)
+                                        ap_s [ai] = Az [ref_blk_p [t]] ;
+                                }
+                            }
                         }
                     }
                 }
@@ -2790,6 +3043,10 @@ static Int klu_refactor_parallel_exec
         Numeric->ref_prev_valid = 0 ;
         ps->lx_prev_valid = 0 ;
         ps->approx_dirty = 0 ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+        for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+            if (ps->seps [gi].dense_cuda != NULL) ps->seps [gi].dense_cuda->d_prev_valid = 0 ;
+#endif
         if (halt_if_sing)
         {
             Numeric->ref_inv_udiag_valid = 0 ;
@@ -2801,6 +3058,10 @@ static Int klu_refactor_parallel_exec
         Numeric->ref_prev_valid = 0 ;
         ps->lx_prev_valid = 0 ;
         ps->approx_dirty = 0 ;
+#ifdef KLU_HAVE_CUDA_DENSE_TAIL
+        for (Int gi = 0 ; gi < ps->n_seps ; gi++)
+            if (ps->seps [gi].dense_cuda != NULL) ps->seps [gi].dense_cuda->d_prev_valid = 0 ;
+#endif
     }
     else
     {
@@ -2817,7 +3078,9 @@ static Int klu_refactor_parallel_exec
             else if (shared_block_dirty > 0)
                 ps->lx_prev_valid = 0 ;
         }
-        if (!use_inc || !use_rel || (long long) shared_block_dirty * 32LL > (long long) n)
+        if (shared_used_ozaki)
+            ps->approx_dirty = 1 ;
+        else if (!use_inc || !use_rel || (long long) shared_block_dirty * 32LL > (long long) n)
             ps->approx_dirty = 0 ;
         else
             ps->approx_dirty = 1 ;

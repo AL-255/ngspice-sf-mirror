@@ -10,7 +10,8 @@ noinst_HEADERS = \
     klu_internal.h \
     klu_version.h \
     klu_sptrsv.h \
-    klu_sptrsv.c
+    klu_sptrsv.c \
+    klu_cuda_dense_tail.h
 
 
 libKLU_real_la_SOURCES = 	\
@@ -82,6 +83,17 @@ libKLU_la_SOURCES =		\
 libKLU_la_LIBADD =		\
 	libKLU_real.la		\
 	libKLU_complex.la
+
+if OPT_CUDA
+noinst_LIBRARIES = libklucuda.a
+libklucuda_a_SOURCES =
+libklucuda.a: klu_cuda_dense_tail.o
+	$(AR) rcs $@ klu_cuda_dense_tail.o
+	$(RANLIB) $@
+klu_cuda_dense_tail.o: $(srcdir)/klu_cuda_dense_tail.cu $(srcdir)/klu_cuda_dense_tail.h
+	$(NVCC) $(CUDA_NVCCFLAGS) -Xcompiler -fPIC -I$(top_srcdir)/src/include -I$(srcdir) -c $< -o $@
+CLEANFILES = klu_cuda_dense_tail.o libklucuda.a
+endif
 
 
 libKLU_la_CPPFLAGS = @AM_CPPFLAGS@ -I$(top_srcdir)/src/include

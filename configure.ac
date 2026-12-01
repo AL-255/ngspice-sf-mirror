@@ -1363,6 +1363,54 @@ else
     AC_MSG_RESULT([AMD Zen 4 / AVX-512 optimizations (NGSPICE_OPT_ZEN4): auto])
 fi
 
+# NVIDIA CUDA GPGPU acceleration for super-large-scale KLU transient simulation
+AC_ARG_ENABLE([opt-cuda],
+    [AS_HELP_STRING([--enable-opt-cuda],
+        [Enable NVIDIA CUDA GPGPU acceleration for KLU (default: no)])],
+    [],
+    [enable_opt_cuda=no])
+AC_ARG_WITH([cuda],
+    [AS_HELP_STRING([--with-cuda=DIR],
+        [Path to CUDA toolkit root (default: /usr/local/cuda)])],
+    [cuda_root="$withval"],
+    [cuda_root="/usr/local/cuda"])
+AC_ARG_WITH([cuda-arch],
+    [AS_HELP_STRING([--with-cuda-arch=ARCH],
+        [NVCC GPU architecture target, e.g. sm_120 or native (default: native)])],
+    [cuda_arch="$withval"],
+    [cuda_arch="native"])
+
+if test "x$enable_opt_cuda" = xyes ; then
+    NVCC=""
+    if test -x "$cuda_root/bin/nvcc" ; then
+        NVCC="$cuda_root/bin/nvcc"
+    else
+        AC_PATH_PROG([NVCC], [nvcc], [])
+    fi
+    if test "x$NVCC" = x ; then
+        AC_MSG_ERROR([--enable-opt-cuda requested but nvcc not found (checked $cuda_root/bin/nvcc and PATH)])
+    fi
+    CUDA_LIBDIR="$cuda_root/lib64"
+    if test ! -d "$CUDA_LIBDIR" && test -d "$cuda_root/lib" ; then
+        CUDA_LIBDIR="$cuda_root/lib"
+    fi
+    CUDA_NVCCFLAGS="-O3 -arch=$cuda_arch -std=c++17"
+    CUDA_LIBS="-L$CUDA_LIBDIR -Wl,-rpath,$CUDA_LIBDIR -lcublas -lcudart -lstdc++"
+    LIBS="$LIBS $CUDA_LIBS"
+    AC_DEFINE([CONFIG_OPT_CUDA], [1], [Enable NVIDIA CUDA GPGPU optimizations])
+    AC_MSG_RESULT([NVIDIA CUDA optimizations (NGSPICE_OPT_CUDA) enabled: nvcc=$NVCC arch=$cuda_arch])
+else
+    NVCC=""
+    CUDA_NVCCFLAGS=""
+    CUDA_LIBS=""
+    AC_DEFINE([CONFIG_OPT_CUDA], [0], [Disable NVIDIA CUDA GPGPU optimizations])
+    AC_MSG_RESULT([NVIDIA CUDA optimizations (NGSPICE_OPT_CUDA) disabled])
+fi
+AM_CONDITIONAL([OPT_CUDA], [test "x$enable_opt_cuda" = xyes])
+AC_SUBST([NVCC])
+AC_SUBST([CUDA_NVCCFLAGS])
+AC_SUBST([CUDA_LIBS])
+
 # Output Files
 # ------------
 

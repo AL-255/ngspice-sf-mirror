@@ -195,6 +195,9 @@ ngspice_LDADD += \
 
 if KLU_WANTED
 ngspice_LDADD += maths/KLU/libKLU.la
+if OPT_CUDA
+ngspice_LDADD += maths/KLU/libklucuda.a
+endif
 endif
 
 ngspice_LDADD += \

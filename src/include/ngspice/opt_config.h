@@ -54,4 +54,12 @@
 #  define NGSPICE_OPT_ZEN4 0
 #endif
 
+#ifndef NGSPICE_OPT_CUDA
+#  ifdef CONFIG_OPT_CUDA
+#    define NGSPICE_OPT_CUDA CONFIG_OPT_CUDA
+#  else
+#    define NGSPICE_OPT_CUDA 0
+#  endif
+#endif
+
 #endif /* NGSPICE_OPT_CONFIG_H */
