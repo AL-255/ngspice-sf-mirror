@@ -1,0 +1,728 @@
+/* ========================================================================== */
+/* === Apple Silicon SME2 FMOPA Dense-Tail KLU Refactor Accelerator ========= */
+/* ========================================================================== */
+/* Strict IEEE-754 double-precision (FP64) BLAS-3 acceleration for the dense /
+ * semi-dense trailing Schur-complement supernode (S x S) of giant VLSI BTF
+ * blocks. Uses ARMv9 SME2 8x8 FP64 outer-product tiles (svmops_za64_f64_m)
+ * inside the caller's existing OpenMP team, strictly honoring OMP_NUM_THREADS.
+ *
+ * Exactness proof: KLU_refactor never pivots, preserving the exact symbolic
+ * elimination graph of KLU_factor. Therefore every structural zero (i, j)
+ * outside L/U's sparsity pattern has zero fill-in paths in D = A22 - L21*U12
+ * and evaluates to exact 0.0 during unpivoted dense LU of D(S x S). */
+
+#ifndef KLU_APPLE_SME2_H
+#define KLU_APPLE_SME2_H
+
+#if defined(__APPLE__) && defined(__ARM_FEATURE_SME2) && defined(__ARM_FEATURE_LOCALLY_STREAMING) && \
+    !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+
+#define KLU_HAVE_APPLE_SME2 1
+
+#include <arm_sme.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define KLU_SME2_MIN_TAIL 128
+#define KLU_SME2_MAX_TAIL 4096
+#define KLU_SME2_KC       256
+#define KLU_SME2_LU_NB    64
+
+typedef struct
+{
+    Int S ;                     /* dense/semi-dense trailing block dimension (nk - k_d) */
+    Int k_d ;                   /* starting block-local col/row of dense tail */
+    Int si_start ;              /* starting index in ss->sep_cols */
+    Int K_heavy ;               /* # external cols j < k_d offloaded to SME2 GEMM */
+    Int *u_ext_len ;            /* [S] # entries Ui[up] < k_d in column k_d + c */
+    Int *j_c21_split ;          /* [k_d] index in L(:,j) where rows >= k_d begin */
+    Int *heavy_j_slot ;         /* [k_d] 0..K_heavy-1 if heavy, else -1 */
+    Int *heavy_j_list ;         /* [K_heavy] block-local col index j for each heavy slot */
+    double *D ;                 /* [S * S] col-major dense trailing submatrix */
+    double *L21_strip ;         /* [S * KLU_SME2_KC] col-major packed L21 strip */
+    double *U12_heavy ;         /* [K_heavy * S] col-major U12_heavy[c * K_heavy + h] */
+    double *B_pack_all ;        /* [max_threads * KLU_SME2_KC * 16] per-thread B pack */
+    Int pad_cur [15] ;
+    Int panel_cursor ;          /* 64B-isolated lock-free panel counter */
+    Int panel_abort ;           /* shared singularity abort flag */
+    double prof_t2b1, prof_t2b2, prof_t2b3, prof_t2b4 ;
+    unsigned long long prof_calls ;
+} KLUDenseTailSME2 ;
+
+static void *klu_sme2_alloc64 (size_t bytes)
+{
+    void *p = NULL ;
+    size_t sz = (bytes < 64u) ? 64u : ((bytes + 63u) & ~(size_t) 63u) ;
+    if (posix_memalign (&p, 64u, sz) != 0) return NULL ;
+    return p ;
+}
+
+static void klu_sme2_dense_tail_free (KLUDenseTailSME2 *dt)
+{
+    if (dt == NULL) return ;
+    if (dt->prof_calls > 0 && getenv ("NGSPICE_KLU_PROF") != NULL)
+    {
+        fprintf (stderr,
+            "[KLU_SME2_PROF] S=%d K_heavy=%d calls=%llu | 2B1(L11+sp)=%.3fs 2B2(L21*U12)=%.3fs 2B3(LU_D)=%.3fs 2B4(copy)=%.3fs (sum=%.3fs)\n",
+            (int) dt->S, (int) dt->K_heavy, dt->prof_calls,
+            dt->prof_t2b1, dt->prof_t2b2, dt->prof_t2b3, dt->prof_t2b4,
+            dt->prof_t2b1 + dt->prof_t2b2 + dt->prof_t2b3 + dt->prof_t2b4) ;
+    }
+    free (dt->u_ext_len) ;
+    free (dt->j_c21_split) ;
+    free (dt->heavy_j_slot) ;
+    free (dt->heavy_j_list) ;
+    free (dt->D) ;
+    free (dt->L21_strip) ;
+    free (dt->U12_heavy) ;
+    free (dt->B_pack_all) ;
+    free (dt) ;
+}
+
+/* UB-free dense/sparse scatter into D_col[0..S-1] for rows >= k_d */
+static inline void klu_scatter_sub_sorted_off
+(
+    double * restrict D_col, const Int * restrict Lir,
+    const double * restrict Lxr, double ujk, Int llen, Int row_off
+)
+{
+    Int p = 0 ;
+    while (p + 7 < llen)
+    {
+        Int i0 = Lir [p] - row_off ;
+        if (Lir [p + 7] - Lir [p] == 7)
+        {
+            while (p + 31 < llen && Lir [p + 31] - Lir [p] == 31)
+            {
+                double * restrict xp = D_col + (Lir [p] - row_off) ;
+                const double * restrict lp = Lxr + p ;
+                for (Int m = 0 ; m < 32 ; m++)
+                    xp [m] -= lp [m] * ujk ;
+                p += 32 ;
+            }
+            while (p + 7 < llen && Lir [p + 7] - Lir [p] == 7)
+            {
+                double * restrict xp = D_col + (Lir [p] - row_off) ;
+                const double * restrict lp = Lxr + p ;
+                for (Int m = 0 ; m < 8 ; m++)
+                    xp [m] -= lp [m] * ujk ;
+                p += 8 ;
+            }
+            continue ;
+        }
+        Int i1 = Lir [p + 1] - row_off, i2 = Lir [p + 2] - row_off, i3 = Lir [p + 3] - row_off ;
+        Int i4 = Lir [p + 4] - row_off, i5 = Lir [p + 5] - row_off, i6 = Lir [p + 6] - row_off, i7 = Lir [p + 7] - row_off ;
+        D_col [i0] -= Lxr [p]     * ujk ;
+        D_col [i1] -= Lxr [p + 1] * ujk ;
+        D_col [i2] -= Lxr [p + 2] * ujk ;
+        D_col [i3] -= Lxr [p + 3] * ujk ;
+        D_col [i4] -= Lxr [p + 4] * ujk ;
+        D_col [i5] -= Lxr [p + 5] * ujk ;
+        D_col [i6] -= Lxr [p + 6] * ujk ;
+        D_col [i7] -= Lxr [p + 7] * ujk ;
+        p += 8 ;
+    }
+    for ( ; p < llen ; p++)
+    {
+        D_col [Lir [p] - row_off] -= Lxr [p] * ujk ;
+    }
+}
+
+/* 16x16 SME2 FP64 micro-kernel: C(M x nb, col-major, ldc) -= A(M x K, col-major, lda) * B_pack(K x 16, row-major) */
+__arm_locally_streaming __arm_new("za") __attribute__((noinline))
+static void klu_sme2_dgemm_sub_tile16
+(
+    double * restrict C, Int ldc,
+    const double * restrict A, Int lda,
+    const double * restrict B_pack,
+    Int M, Int K, Int nb
+)
+{
+    svbool_t pg_n0 = svwhilelt_b64 ((int64_t) 0, (int64_t) nb) ;
+    svbool_t pg_n1 = svwhilelt_b64 ((int64_t) 8, (int64_t) nb) ;
+    Int n0 = (nb < 8) ? nb : 8 ;
+
+    for (Int i = 0 ; i < M ; i += 16)
+    {
+        svbool_t pg_m0 = svwhilelt_b64 ((int64_t) i, (int64_t) M) ;
+        svbool_t pg_m1 = svwhilelt_b64 ((int64_t) (i + 8), (int64_t) M) ;
+        svzero_za () ;
+
+        Int k = 0 ;
+        for ( ; k + 1 < K ; k += 2)
+        {
+            const double *ak0 = A + (size_t) k * (size_t) lda + i ;
+            const double *ak1 = ak0 + lda ;
+            const double *bk0 = B_pack + (size_t) k * 16u ;
+            const double *bk1 = bk0 + 16 ;
+
+            svfloat64_t a0 = svld1_f64 (pg_m0, ak0) ;
+            svfloat64_t a1 = svld1_f64 (pg_m1, ak0 + 8) ;
+            svfloat64_t b0 = svld1_f64 (pg_n0, bk0) ;
+            svfloat64_t b1 = svld1_f64 (pg_n1, bk0 + 8) ;
+            svmops_za64_f64_m (0, pg_m0, pg_n0, a0, b0) ;
+            svmops_za64_f64_m (1, pg_m0, pg_n1, a0, b1) ;
+            svmops_za64_f64_m (2, pg_m1, pg_n0, a1, b0) ;
+            svmops_za64_f64_m (3, pg_m1, pg_n1, a1, b1) ;
+
+            svfloat64_t a2 = svld1_f64 (pg_m0, ak1) ;
+            svfloat64_t a3 = svld1_f64 (pg_m1, ak1 + 8) ;
+            svfloat64_t b2 = svld1_f64 (pg_n0, bk1) ;
+            svfloat64_t b3 = svld1_f64 (pg_n1, bk1 + 8) ;
+            svmops_za64_f64_m (0, pg_m0, pg_n0, a2, b2) ;
+            svmops_za64_f64_m (1, pg_m0, pg_n1, a2, b3) ;
+            svmops_za64_f64_m (2, pg_m1, pg_n0, a3, b2) ;
+            svmops_za64_f64_m (3, pg_m1, pg_n1, a3, b3) ;
+        }
+        if (k < K)
+        {
+            const double *ak0 = A + (size_t) k * (size_t) lda + i ;
+            const double *bk0 = B_pack + (size_t) k * 16u ;
+            svfloat64_t a0 = svld1_f64 (pg_m0, ak0) ;
+            svfloat64_t a1 = svld1_f64 (pg_m1, ak0 + 8) ;
+            svfloat64_t b0 = svld1_f64 (pg_n0, bk0) ;
+            svfloat64_t b1 = svld1_f64 (pg_n1, bk0 + 8) ;
+            svmops_za64_f64_m (0, pg_m0, pg_n0, a0, b0) ;
+            svmops_za64_f64_m (1, pg_m0, pg_n1, a0, b1) ;
+            svmops_za64_f64_m (2, pg_m1, pg_n0, a1, b0) ;
+            svmops_za64_f64_m (3, pg_m1, pg_n1, a1, b1) ;
+        }
+
+        int has_m1 = (i + 8 < M) ;
+        for (Int j = 0 ; j < n0 ; j++)
+        {
+            double *cj = C + (size_t) j * (size_t) ldc + i ;
+            svfloat64_t c0 = svld1_f64 (pg_m0, cj) ;
+            svfloat64_t z0 = svread_ver_za64_f64_m (svundef_f64 (), pg_m0, 0, (uint32_t) j) ;
+            svst1_f64 (pg_m0, cj, svadd_f64_x (pg_m0, c0, z0)) ;
+            if (has_m1)
+            {
+                svfloat64_t c1 = svld1_f64 (pg_m1, cj + 8) ;
+                svfloat64_t z2 = svread_ver_za64_f64_m (svundef_f64 (), pg_m1, 2, (uint32_t) j) ;
+                svst1_f64 (pg_m1, cj + 8, svadd_f64_x (pg_m1, c1, z2)) ;
+            }
+        }
+        for (Int j = 8 ; j < nb ; j++)
+        {
+            double *cj = C + (size_t) j * (size_t) ldc + i ;
+            svfloat64_t c0 = svld1_f64 (pg_m0, cj) ;
+            svfloat64_t z1 = svread_ver_za64_f64_m (svundef_f64 (), pg_m0, 1, (uint32_t) (j - 8)) ;
+            svst1_f64 (pg_m0, cj, svadd_f64_x (pg_m0, c0, z1)) ;
+            if (has_m1)
+            {
+                svfloat64_t c1 = svld1_f64 (pg_m1, cj + 8) ;
+                svfloat64_t z3 = svread_ver_za64_f64_m (svundef_f64 (), pg_m1, 3, (uint32_t) (j - 8)) ;
+                svst1_f64 (pg_m1, cj + 8, svadd_f64_x (pg_m1, c1, z3)) ;
+            }
+        }
+    }
+}
+
+/* Detect and pre-allocate dense / semi-dense trailing block S x S for a giant separator */
+static KLUDenseTailSME2 *klu_sme2_dense_tail_build
+(
+    Unit *LU, const Int *Lip, const Int *Llen, const Int *Uip, const Int *Ulen,
+    Int nk, Int n_sep, const Int *sep_cols, int all_sorted, int max_threads
+)
+{
+    if (!all_sorted || n_sep < KLU_SME2_MIN_TAIL || getenv ("NGSPICE_NO_APPLE_SME2_KLU") != NULL)
+        return NULL ;
+
+    /* 1. Find maximal trailing consecutive columns with >= 50% per-column L density
+     *    and >= 75% cumulative lower-triangle density (capped at KLU_SME2_MAX_TAIL). */
+    Int S = 0 ;
+    long long cum_l_nnz = 0 ;
+    Int best_S = 0 ;
+    for (Int si = n_sep - 1 ; si >= 0 && S < KLU_SME2_MAX_TAIL ; si--)
+    {
+        Int k = sep_cols [si] ;
+        Int expected_k = nk - 1 - S ;
+        if (k != expected_k) break ;
+        Int rem = nk - 1 - k ;
+        Int ll = Llen [k] ;
+        if (rem > 0 && ll * 2 < rem) break ;
+        cum_l_nnz += ll ;
+        S++ ;
+        if (S >= KLU_SME2_MIN_TAIL)
+        {
+            long long tri = (long long) S * (long long) (S - 1) / 2LL ;
+            if (tri > 0 && cum_l_nnz * 100LL >= tri * 75LL)
+                best_S = S ;
+        }
+    }
+    S = best_S ;
+    if (S < KLU_SME2_MIN_TAIL) return NULL ;
+
+    Int k_d = nk - S ;
+    Int si_start = n_sep - S ;
+
+    /* 2. Verify Ui is partitioned cleanly (all < k_d before all >= k_d) and U_22 >= 75% dense */
+    Int *u_ext_len = (Int *) malloc ((size_t) S * sizeof (Int)) ;
+    if (u_ext_len == NULL) return NULL ;
+
+    long long cum_u_nnz = 0 ;
+    for (Int c = 0 ; c < S ; c++)
+    {
+        Int k = k_d + c ;
+        Int *Ui, ulen ;
+        double *Ux ;
+        GET_POINTER (LU, Uip, Ulen, Ui, Ux, k, ulen) ;
+        (void) Ux ;
+        Int split = ulen ;
+        for (Int up = 0 ; up < ulen ; up++)
+        {
+            if (Ui [up] >= k_d) { split = up ; break ; }
+        }
+        /* Verify all entries from split..ulen-1 are strictly in [k_d .. k-1] */
+        for (Int up = split ; up < ulen ; up++)
+        {
+            if (Ui [up] < k_d || Ui [up] >= k)
+            {
+                free (u_ext_len) ;
+                return NULL ;
+            }
+        }
+        u_ext_len [c] = split ;
+        cum_u_nnz += (ulen - split) ;
+    }
+    {
+        long long tri = (long long) S * (long long) (S - 1) / 2LL ;
+        if (tri > 0 && cum_u_nnz * 100LL < tri * 75LL)
+        {
+            free (u_ext_len) ;
+            return NULL ;
+        }
+    }
+
+    KLUDenseTailSME2 *dt = (KLUDenseTailSME2 *) calloc (1, sizeof (KLUDenseTailSME2)) ;
+    if (dt == NULL) { free (u_ext_len) ; return NULL ; }
+    dt->S = S ;
+    dt->k_d = k_d ;
+    dt->si_start = si_start ;
+    dt->u_ext_len = u_ext_len ;
+
+    /* 3. Compute exact L_11 / L_21 split for every column j < k_d, and find heavy GEMM columns */
+    dt->j_c21_split  = (Int *) malloc ((size_t) (k_d > 0 ? k_d : 1) * sizeof (Int)) ;
+    dt->heavy_j_slot = (Int *) malloc ((size_t) (k_d > 0 ? k_d : 1) * sizeof (Int)) ;
+    Int *deg_u12     = (Int *) calloc ((size_t) (k_d > 0 ? k_d : 1), sizeof (Int)) ;
+    if (!dt->j_c21_split || !dt->heavy_j_slot || !deg_u12)
+    {
+        free (deg_u12) ;
+        klu_sme2_dense_tail_free (dt) ;
+        return NULL ;
+    }
+
+    for (Int c = 0 ; c < S ; c++)
+    {
+        Int k = k_d + c ;
+        Int *Ui, ulen ;
+        double *Ux ;
+        GET_POINTER (LU, Uip, Ulen, Ui, Ux, k, ulen) ;
+        (void) Ux ; (void) ulen ;
+        Int u_ext = u_ext_len [c] ;
+        for (Int up = 0 ; up < u_ext ; up++)
+            deg_u12 [Ui [up]]++ ;
+    }
+
+    /* Threshold: offload columns j < k_d with >= max(64, S/5) rows in L_21 AND cols in U_12 */
+    Int heavy_th = S / 5 ;
+    if (heavy_th < 64) heavy_th = 64 ;
+    Int K_heavy = 0 ;
+    for (Int j = 0 ; j < k_d ; j++)
+    {
+        Int *Li_j, ll_j ;
+        double *Lx_j ;
+        GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, ll_j) ;
+        (void) Lx_j ;
+        Int lo = 0, hi = ll_j ;
+        while (lo < hi)
+        {
+            Int mid = lo + ((hi - lo) >> 1) ;
+            if (Li_j [mid] < k_d) lo = mid + 1 ;
+            else hi = mid ;
+        }
+        dt->j_c21_split [j] = lo ;
+        Int c21 = ll_j - lo ;
+        if (deg_u12 [j] >= heavy_th && c21 >= heavy_th)
+            dt->heavy_j_slot [j] = K_heavy++ ;
+        else
+            dt->heavy_j_slot [j] = -1 ;
+    }
+    free (deg_u12) ;
+
+    dt->K_heavy = K_heavy ;
+    dt->heavy_j_list = (Int *) malloc ((size_t) (K_heavy > 0 ? K_heavy : 1) * sizeof (Int)) ;
+    if (dt->heavy_j_list == NULL)
+    {
+        klu_sme2_dense_tail_free (dt) ;
+        return NULL ;
+    }
+    for (Int j = 0 ; j < k_d ; j++)
+    {
+        Int sl = dt->heavy_j_slot [j] ;
+        if (sl >= 0) dt->heavy_j_list [sl] = j ;
+    }
+
+    int mt = (max_threads > 0) ? max_threads : 1 ;
+    dt->D          = (double *) klu_sme2_alloc64 ((size_t) S * (size_t) S * sizeof (double)) ;
+    dt->L21_strip  = (double *) klu_sme2_alloc64 ((size_t) S * (size_t) KLU_SME2_KC * sizeof (double)) ;
+    dt->U12_heavy  = (K_heavy > 0)
+                     ? (double *) klu_sme2_alloc64 ((size_t) K_heavy * (size_t) S * sizeof (double))
+                     : NULL ;
+    dt->B_pack_all = (double *) klu_sme2_alloc64 ((size_t) mt * (size_t) KLU_SME2_KC * 16u * sizeof (double)) ;
+
+    if (!dt->D || !dt->L21_strip || (K_heavy > 0 && !dt->U12_heavy) || !dt->B_pack_all)
+    {
+        klu_sme2_dense_tail_free (dt) ;
+        return NULL ;
+    }
+
+    return dt ;
+}
+
+/* Execute exact dense trailing block refactor (2B-1..2B-4) INSIDE caller's #pragma omp parallel */
+static void klu_sme2_dense_tail_exec_omp
+(
+    KLUDenseTailSME2 *dt, int tid, int eff_threads,
+    Int k1, Int nk, Unit *LU,
+    const Int *Lip, const Int *Llen, const Int *Uip, const Int *Ulen,
+    const Int * restrict ref_blk_col, const Int * restrict ref_blk_p, const Int * restrict ref_blk_row,
+    const Int * restrict Ai, const double * restrict Az_eff, const double * restrict invRs,
+    int scale_pos, double * restrict Udiag, double * restrict ref_inv_udiag,
+    unsigned char * restrict col_dirty, Int * restrict L_first_dirty_row_blk,
+    double * restrict sep_Ux_prev, const size_t * restrict sep_ux_off,
+    uint32_t * restrict sep_done, uint32_t cur_epoch,
+    double * restrict Xr,
+    int halt_if_sing, volatile int *abort_sing_p, Int *min_sing_col_p, int *has_nan_p
+)
+{
+    const Int S        = dt->S ;
+    const Int k_d      = dt->k_d ;
+    const Int si_start = dt->si_start ;
+    const Int K_heavy  = dt->K_heavy ;
+    const Int * restrict u_ext_len    = dt->u_ext_len ;
+    const Int * restrict j_c21_split  = dt->j_c21_split ;
+    const Int * restrict heavy_j_slot = dt->heavy_j_slot ;
+    const Int * restrict heavy_j_list = dt->heavy_j_list ;
+    double * restrict D         = dt->D ;
+    double * restrict L21_strip = dt->L21_strip ;
+    double * restrict U12_heavy = dt->U12_heavy ;
+    double * restrict Bp        = dt->B_pack_all + (size_t) tid * (size_t) KLU_SME2_KC * 16u ;
+
+    int lc = ngspice_apple_large_cores () ;
+    int sme_t = eff_threads ;
+    if (lc > 0 && sme_t > lc) sme_t = lc ;
+    if (sme_t < 1) sme_t = 1 ;
+
+    double t_s0 = (tid == 0) ? omp_get_wtime () : 0.0 ;
+
+    /* ---------------------------------------------------------------------- */
+    /* Step 2B-1: Embarrassingly parallel L_11 \ A_12 + sparse L_21 scatter   */
+    /* All columns j < k_d are 100% done -> ZERO sep_done spin-waits!         */
+    /* ---------------------------------------------------------------------- */
+    #pragma omp for schedule(dynamic, 8)
+    for (Int c = 0 ; c < S ; c++)
+    {
+        Int k = k_d + c ;
+        double * restrict dc = D + (size_t) c * (size_t) S ;
+        memset (dc, 0, (size_t) S * sizeof (double)) ;
+        double * restrict u12_c = (K_heavy > 0) ? (U12_heavy + (size_t) c * (size_t) K_heavy) : NULL ;
+        if (u12_c != NULL)
+            memset (u12_c, 0, (size_t) K_heavy * sizeof (double)) ;
+
+        /* Gather column A(:, k1 + k) into Xr[0..k_d-1] and dc[0..S-1] */
+        Int t0 = ref_blk_col [k1 + k], t1 = ref_blk_col [k1 + k + 1] ;
+        if (scale_pos)
+        {
+            for (Int t = t0 ; t < t1 ; t++)
+            {
+                Int idx = ref_blk_p [t] ;
+                Int row = ref_blk_row [t] ;
+                double val = Az_eff [idx] * invRs [Ai [idx]] ;
+                if (row < k_d) Xr [row] = val ;
+                else           dc [row - k_d] = val ;
+            }
+        }
+        else
+        {
+            for (Int t = t0 ; t < t1 ; t++)
+            {
+                Int row = ref_blk_row [t] ;
+                double val = Az_eff [ref_blk_p [t]] ;
+                if (row < k_d) Xr [row] = val ;
+                else           dc [row - k_d] = val ;
+            }
+        }
+
+        Int *Ui, ulen ;
+        double *Ux ;
+        GET_POINTER (LU, Uip, Ulen, Ui, Ux, k, ulen) ;
+        (void) ulen ;
+        Int u_ext = u_ext_len [c] ;
+
+        for (Int up = 0 ; up < u_ext ; up++)
+        {
+            Int j = Ui [up] ;
+            double ujk = Xr [j] ;
+            Xr [j] = 0.0 ;
+            Ux [up] = ujk ;
+            if (ujk == 0.0) continue ;
+
+            Int *Li_j, ll_j ;
+            double *Lx_j ;
+            GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, ll_j) ;
+            Int p_sp = j_c21_split [j] ;
+            if (p_sp > 0)
+            {
+                klu_scatter_sub_sorted (Xr, Li_j, Lx_j, ujk, p_sp) ;
+            }
+            if (p_sp < ll_j)
+            {
+                Int hslot = heavy_j_slot [j] ;
+                if (hslot >= 0)
+                {
+                    u12_c [hslot] = ujk ;
+                }
+                else
+                {
+                    klu_scatter_sub_sorted_off (dc, Li_j + p_sp, Lx_j + p_sp, ujk, ll_j - p_sp, k_d) ;
+                }
+            }
+        }
+    }
+    /* Implicit barrier */
+    double t_s1 = (tid == 0) ? omp_get_wtime () : 0.0 ;
+
+    /* ---------------------------------------------------------------------- */
+    /* Step 2B-2: External Schur GEMM D -= L21_heavy * U12_heavy (KC=256)     */
+    /* ---------------------------------------------------------------------- */
+    for (Int k0 = 0 ; k0 < K_heavy ; k0 += KLU_SME2_KC)
+    {
+        Int kb = (k0 + KLU_SME2_KC <= K_heavy) ? KLU_SME2_KC : (K_heavy - k0) ;
+
+        #pragma omp for schedule(static)
+        for (Int kk = 0 ; kk < kb ; kk++)
+        {
+            Int j = heavy_j_list [k0 + kk] ;
+            double * restrict dst = L21_strip + (size_t) kk * (size_t) S ;
+            memset (dst, 0, (size_t) S * sizeof (double)) ;
+            Int *Li_j, ll_j ;
+            double *Lx_j ;
+            GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, ll_j) ;
+            for (Int p = j_c21_split [j] ; p < ll_j ; p++)
+                dst [Li_j [p] - k_d] = Lx_j [p] ;
+        }
+        /* Implicit barrier */
+
+        #pragma omp single
+        {
+            dt->panel_cursor = 0 ;
+        }
+        /* Implicit barrier */
+
+        if (tid < sme_t)
+        {
+            Int n_panels = (S + 15) / 16 ;
+            for (;;)
+            {
+                Int p = __atomic_fetch_add (&dt->panel_cursor, 1, __ATOMIC_RELAXED) ;
+                if (p >= n_panels) break ;
+                Int j0 = p * 16 ;
+                Int nb = (j0 + 16 <= S) ? 16 : (S - j0) ;
+                for (Int kk = 0 ; kk < kb ; kk++)
+                {
+                    double *b_row = Bp + (size_t) kk * 16u ;
+                    for (Int jj = 0 ; jj < nb ; jj++)
+                        b_row [jj] = U12_heavy [(size_t) (j0 + jj) * (size_t) K_heavy + (k0 + kk)] ;
+                    for (Int jj = nb ; jj < 16 ; jj++)
+                        b_row [jj] = 0.0 ;
+                }
+                klu_sme2_dgemm_sub_tile16 (D + (size_t) j0 * (size_t) S, S,
+                                           L21_strip, S, Bp, S, kb, nb) ;
+            }
+        }
+        #pragma omp barrier
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Step 2B-3: Exact non-pivoting blocked dense LU of D(S x S) via SME2    */
+    /* ---------------------------------------------------------------------- */
+    double t_s2 = (tid == 0) ? omp_get_wtime () : 0.0 ;
+    #pragma omp single
+    {
+        dt->panel_abort = 0 ;
+    }
+
+    for (Int kb0 = 0 ; kb0 < S ; kb0 += KLU_SME2_LU_NB)
+    {
+        Int kb = (kb0 + KLU_SME2_LU_NB <= S) ? KLU_SME2_LU_NB : (S - kb0) ;
+
+        #pragma omp single
+        {
+            for (Int j = 0 ; j < kb ; j++)
+            {
+                Int col = kb0 + j ;
+                double * restrict dc = D + (size_t) col * (size_t) S ;
+                double piv = dc [col] ;
+                if (piv == 0.0)
+                {
+                    Int gcol = k1 + k_d + col ;
+                    if (gcol < *min_sing_col_p) *min_sing_col_p = gcol ;
+                    if (halt_if_sing)
+                    {
+                        __atomic_store_n (abort_sing_p, 1, __ATOMIC_RELAXED) ;
+                        dt->panel_abort = 1 ;
+                        break ;
+                    }
+                    continue ;
+                }
+                if (SCALAR_IS_NAN (piv))
+                {
+                    __atomic_store_n (has_nan_p, 1, __ATOMIC_RELAXED) ;
+                }
+                double inv_piv = 1.0 / piv ;
+                for (Int i = col + 1 ; i < S ; i++)
+                    dc [i] *= inv_piv ;
+                for (Int j2 = j + 1 ; j2 < kb ; j2++)
+                {
+                    double * restrict dc2 = D + (size_t) (kb0 + j2) * (size_t) S ;
+                    double u = dc2 [col] ;
+                    if (u != 0.0)
+                    {
+                        for (Int i = col + 1 ; i < S ; i++)
+                            dc2 [i] -= dc [i] * u ;
+                    }
+                }
+            }
+            dt->panel_cursor = 0 ;
+        }
+        /* Implicit barrier */
+
+        if (dt->panel_abort) break ;
+
+        Int rem = S - (kb0 + kb) ;
+        if (rem <= 0) break ;
+
+        /* 2. Parallel DTRSM: L11 * U12 = D12 (large cores only so E-cores stay asleep across LU panels) */
+        if (tid < sme_t)
+        {
+            Int chunk = (rem + sme_t - 1) / sme_t ;
+            Int c_lo = kb0 + kb + tid * chunk ;
+            Int c_hi = c_lo + chunk ;
+            if (c_hi > S) c_hi = S ;
+            for (Int col = c_lo ; col < c_hi ; col++)
+            {
+                double * restrict dc = D + (size_t) col * (size_t) S ;
+                for (Int j = 0 ; j < kb ; j++)
+                {
+                    double u = dc [kb0 + j] ;
+                    if (u == 0.0) continue ;
+                    const double * restrict lj = D + (size_t) (kb0 + j) * (size_t) S ;
+                    for (Int i = j + 1 ; i < kb ; i++)
+                        dc [kb0 + i] -= lj [kb0 + i] * u ;
+                }
+            }
+        }
+        #pragma omp barrier
+
+        /* 3. Trailing Schur complement D22 -= L21 * U12 via SME2 FMOPA */
+        if (tid < sme_t)
+        {
+            Int n_panels = (rem + 15) / 16 ;
+            const double *A_pan = D + (size_t) kb0 * (size_t) S + (kb0 + kb) ;
+            const double *B_pan = D + (size_t) (kb0 + kb) * (size_t) S + kb0 ;
+            double *C_pan       = D + (size_t) (kb0 + kb) * (size_t) S + (kb0 + kb) ;
+
+            for (;;)
+            {
+                Int p = __atomic_fetch_add (&dt->panel_cursor, 1, __ATOMIC_RELAXED) ;
+                if (p >= n_panels) break ;
+                Int j0 = p * 16 ;
+                Int nb = (j0 + 16 <= rem) ? 16 : (rem - j0) ;
+                for (Int kk = 0 ; kk < kb ; kk++)
+                {
+                    double *b_row = Bp + (size_t) kk * 16u ;
+                    for (Int jj = 0 ; jj < nb ; jj++)
+                        b_row [jj] = B_pan [(size_t) (j0 + jj) * (size_t) S + kk] ;
+                    for (Int jj = nb ; jj < 16 ; jj++)
+                        b_row [jj] = 0.0 ;
+                }
+                klu_sme2_dgemm_sub_tile16 (C_pan + (size_t) j0 * (size_t) S, S,
+                                           A_pan, S, Bp, rem, kb, nb) ;
+            }
+        }
+        #pragma omp barrier
+    }
+
+    /* ---------------------------------------------------------------------- */
+    /* Step 2B-4: Copy factored D(S x S) back to LUbx, Udiag, & Wave-3B state */
+    /* ---------------------------------------------------------------------- */
+    double t_s3 = (tid == 0) ? omp_get_wtime () : 0.0 ;
+    if (!dt->panel_abort)
+    {
+        #pragma omp for schedule(static)
+        for (Int c = 0 ; c < S ; c++)
+        {
+            Int k = k_d + c ;
+            const double * restrict dc = D + (size_t) c * (size_t) S ;
+            Int *Ui, ulen, *Li, llen ;
+            double *Ux, *Lx ;
+            GET_POINTER (LU, Uip, Ulen, Ui, Ux, k, ulen) ;
+            GET_POINTER (LU, Lip, Llen, Li, Lx, k, llen) ;
+
+            Int u_ext = u_ext_len [c] ;
+            Int u_int = ulen - u_ext ;
+            if (u_int == c && c > 0)
+            {
+                memcpy (Ux + u_ext, dc, (size_t) c * sizeof (double)) ;
+            }
+            else
+            {
+                for (Int up = u_ext ; up < ulen ; up++)
+                    Ux [up] = dc [Ui [up] - k_d] ;
+            }
+
+            double ukk = dc [c] ;
+            Udiag [k1 + k] = ukk ;
+            if (ref_inv_udiag != NULL)
+                ref_inv_udiag [k1 + k] = (ukk != 0.0) ? (1.0 / ukk) : 0.0 ;
+
+            if (llen == S - 1 - c && llen > 0)
+            {
+                memcpy (Lx, dc + (c + 1), (size_t) llen * sizeof (double)) ;
+            }
+            else
+            {
+                for (Int p = 0 ; p < llen ; p++)
+                    Lx [p] = dc [Li [p] - k_d] ;
+            }
+
+            if (col_dirty != NULL)
+                col_dirty [k] = 3u ;
+            if (L_first_dirty_row_blk != NULL)
+                L_first_dirty_row_blk [k] = k + 1 ;
+            if (sep_Ux_prev != NULL && sep_ux_off != NULL && ulen > 0)
+                memcpy (sep_Ux_prev + sep_ux_off [si_start + c], Ux, (size_t) ulen * sizeof (double)) ;
+            __atomic_store_n (&sep_done [(size_t) (si_start + c) * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+        }
+    }
+    else
+    {
+        #pragma omp for schedule(static)
+        for (Int c = 0 ; c < S ; c++)
+            __atomic_store_n (&sep_done [(size_t) (si_start + c) * 16u], cur_epoch, __ATOMIC_RELEASE) ;
+    }
+    if (tid == 0)
+    {
+        double t_s4 = omp_get_wtime () ;
+        dt->prof_t2b1 += (t_s1 - t_s0) ;
+        dt->prof_t2b2 += (t_s2 - t_s1) ;
+        dt->prof_t2b3 += (t_s3 - t_s2) ;
+        dt->prof_t2b4 += (t_s4 - t_s3) ;
+        dt->prof_calls++ ;
+    }
+}
+
+#endif /* Apple SME2 + locally streaming + real double + OpenMP */
+#endif /* KLU_APPLE_SME2_H */
