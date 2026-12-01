@@ -480,6 +480,7 @@ static int s_apple_qos_nt = 0;
 static int s_apple_large_cores = -1;
 static int s_apple_super_cores = 0;
 static int s_apple_qos_allowed = 1;
+extern void kmp_set_blocktime(int) __attribute__((weak));
 
 int
 ngspice_apple_large_cores(void)
@@ -555,6 +556,15 @@ ngspice_apple_ensure_omp_qos(int nt)
         return;
     int large = ngspice_apple_large_cores();
     int super = s_apple_super_cores;
+    /* Set libomp blocktime to 1 ms on Apple Silicon for all multi-threaded runs
+     * unless the user explicitly configured KMP_BLOCKTIME/OMP_WAIT_POLICY:
+     * keeps barriers hot across sub-ms BSIM4/KLU loops while letting idle threads
+     * (e.g. E-core workers during large-core-clamped KLU SpTRSV/IR/Chord solves)
+     * sleep promptly instead of burning turbo/power headroom for 200 ms. */
+    if (kmp_set_blocktime != NULL &&
+        getenv("KMP_BLOCKTIME") == NULL && getenv("OMP_WAIT_POLICY") == NULL) {
+        kmp_set_blocktime(1);
+    }
     #pragma omp parallel num_threads(nt)
     {
         ngspice_apple_set_tid_qos(omp_get_thread_num(), large, super);

@@ -17,6 +17,29 @@
 #include <sched.h>
 #endif
 
+#if defined(__x86_64__)
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
+    __builtin_ia32_pause () ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#elif defined(__APPLE__) && defined(__aarch64__)
+/* On Apple Silicon, ARM64 yield is a 1-cycle NOP and macOS sched_yield() calls
+ * swtch_pri(0) which depresses thread priority. SpTRSV is already clamped to
+ * large cores, so use ISB (~15-cycle low-power pause) with a high safety-net
+ * yield threshold to avoid premature kernel traps and E-core preemption. */
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
+    __asm__ __volatile__ ("isb" ::: "memory") ; \
+    if ((++(cnt) & 65535u) == 0u) sched_yield () ; \
+} while (0)
+#elif defined(__aarch64__)
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { \
+    __asm__ __volatile__ ("yield" ::: "memory") ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#else
+#define KLU_SPTRSV_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
+#endif
+
 #define KLU_SPTRSV_WIDE_ROWS 256
 #define KLU_SPTRSV_WAVE_NNZ  4096
 
@@ -1117,14 +1140,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                             uint32_t sp_cnt = 0 ;
                             do
                             {
-#if defined(__x86_64__)
-                                __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                                __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                                KLU_SPTRSV_SPIN_PAUSE (sp_cnt) ;
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_L) ;
                         }
@@ -1221,14 +1237,7 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
                             uint32_t sp_cnt = 0 ;
                             do
                             {
-#if defined(__x86_64__)
-                                __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                                __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                                KLU_SPTRSV_SPIN_PAUSE (sp_cnt) ;
                             }
                             while (__atomic_load_n (&row_done [c], __ATOMIC_ACQUIRE) != ep_U) ;
                         }

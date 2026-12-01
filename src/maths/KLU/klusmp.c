@@ -1552,6 +1552,13 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
 
     int ir_t = omp_get_max_threads () ;
     if (ir_t > 32) ir_t = 32 ;
+#if defined(__APPLE__)
+    {
+        extern int ngspice_apple_large_cores (void) ;
+        int lc = ngspice_apple_large_cores () ;
+        if (lc > 0 && ir_t > lc) ir_t = lc ;
+    }
+#endif
     if (ir_t < 1) ir_t = 1 ;
 
     double * restrict b_sv = cc->b_save ;

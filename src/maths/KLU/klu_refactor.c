@@ -16,6 +16,31 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <sched.h>
 #endif
+#if defined(__x86_64__)
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
+    __builtin_ia32_pause () ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#elif defined(__APPLE__) && defined(__aarch64__)
+/* On Apple Silicon, ARM64 yield is a 1-cycle NOP and macOS sched_yield() calls
+ * swtch_pri(0) which depresses thread priority. Use ISB (~15-cycle low-power pause)
+ * with an adaptive yield mask: 16383u when running strictly on large cores (avoids
+ * premature priority depression on fast Super/P waits), and 2047u when E-cores are
+ * active so large cores promptly yield when waiting on slower E-core columns. */
+extern int ngspice_apple_large_cores (void) ;
+static uint32_t g_klu_apple_spin_mask = 16383u ;
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
+    __asm__ __volatile__ ("isb" ::: "memory") ; \
+    if ((++(cnt) & g_klu_apple_spin_mask) == 0u) sched_yield () ; \
+} while (0)
+#elif defined(__aarch64__)
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { \
+    __asm__ __volatile__ ("yield" ::: "memory") ; \
+    if ((++(cnt) & 2047u) == 0u) sched_yield () ; \
+} while (0)
+#else
+#define KLU_REFACTOR_SPIN_PAUSE(cnt) do { (void) ++(cnt) ; } while (0)
+#endif
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -999,14 +1024,7 @@ static inline int klu_par_refactor_col
                         uint32_t sp_cnt = 0 ;
                         while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                         {
-#if defined(__x86_64__)
-                            __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                            __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                            if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                            KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                         }
                     }
                 }
@@ -1099,14 +1117,7 @@ static inline int klu_par_refactor_col
                             uint32_t sp_cnt = 0 ;
                             while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                             {
-#if defined(__x86_64__)
-                                __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                                __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                                KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                             }
                         }
                     }
@@ -1188,14 +1199,7 @@ static inline int klu_par_refactor_col
                 uint32_t sp_cnt = 0 ;
                 while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                 {
-#if defined(__x86_64__)
-                    __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                    __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                    if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                    KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                 }
             }
             double ujk = Xr [j] ;
@@ -1238,14 +1242,7 @@ static inline int klu_par_refactor_col
                 uint32_t sp_cnt = 0 ;
                 while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
                 {
-#if defined(__x86_64__)
-                    __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                    __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                    if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                    KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
                 }
             }
             double ujk = Xr [j] ;
@@ -1521,14 +1518,7 @@ static inline int klu_par_refactor_col_delta
             uint32_t sp_cnt = 0 ;
             while (__atomic_load_n (flagp, __ATOMIC_ACQUIRE) != cur_epoch)
             {
-#if defined(__x86_64__)
-                __builtin_ia32_pause () ;
-#elif defined(__aarch64__)
-                __asm__ __volatile__ ("yield" ::: "memory") ;
-#endif
-#if defined(__linux__) || defined(__APPLE__)
-                if ((++sp_cnt & 2047u) == 0u) sched_yield () ;
-#endif
+                KLU_REFACTOR_SPIN_PAUSE (sp_cnt) ;
             }
         }
         double du = Xr [j] ;
@@ -1789,6 +1779,12 @@ static Int klu_refactor_parallel_exec
     int prof = ps->prof_enabled ;
     double t_p0 = prof ? omp_get_wtime () : 0.0 ;
     double t_p1 = 0.0, t_p2 = 0.0, t_p3 = 0.0 ;
+#if defined(__APPLE__) && defined(__aarch64__)
+    {
+        int lc = ngspice_apple_large_cores () ;
+        g_klu_apple_spin_mask = (lc > 0 && eff_threads > lc) ? 2047u : 16383u ;
+    }
+#endif
 
     #pragma omp parallel num_threads(eff_threads) \
         reduction(min:min_sing_col) \
