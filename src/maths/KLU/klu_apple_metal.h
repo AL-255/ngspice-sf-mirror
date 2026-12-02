@@ -516,6 +516,7 @@ static const char *KLU_MTL_OZAKI_MSL =
 "        auto sB = tB.slice(0, tx * 256);\n"
 "        auto sC = tC.slice(tx * 256, ty * 128);\n"
 "        op.run(sA, sB, sC);\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    }\n"
 "}\n"
 "template<int M, int S>\n"
