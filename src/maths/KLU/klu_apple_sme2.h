@@ -1071,7 +1071,17 @@ static void klu_sme2_dense_tail_exec_omp
             /* -------------------------------------------------------------- */
             double * restrict L21_d = dt->L21_dense ;
             int b_bits = (K_heavy <= 256) ? 53 : ((K_heavy <= 4096) ? 52 : 51) ;
+            int mtl_gc = klu_metal_gpu_cores () ;
+            int gpu_full_2b2 = (mtl_gc >= 4) ? 1 : 0 ;
             Int S_half = ((S + 1) / 2) & ~63 ;
+            if (!gpu_full_2b2)
+            {
+                int pct = 12 * mtl_gc + 14 ;
+                if (pct > 50) pct = 50 ;
+                S_half = ((S * pct) / 100) & ~63 ;
+                if (S_half < 64) S_half = 64 ;
+                if (S_half > dt->metal->N_half) S_half = dt->metal->N_half & ~63 ;
+            }
 
             #pragma omp for schedule(static)
             for (Int kk = 0 ; kk < K_heavy ; kk++)
@@ -1236,31 +1246,99 @@ static void klu_sme2_dense_tail_exec_omp
             /* Implicit barrier */
             t_s1 = (tid == 0) ? omp_get_wtime () : 0.0 ;
 
-            /* Wait Half 1 (likely already done!), launch GPU Half 2 async */
-            #pragma omp single
+            if (gpu_full_2b2)
             {
-                klu_metal_wait (dt->mtl_cb1) ;
-                dt->mtl_cb1 = NULL ;
-                dt->mtl_cb2 = klu_metal_gemm_sub_Dprev_async (
-                    dt->metal, (int) S, (int) K_heavy, (int) K_heavy, (int) S_half, (int) (S - S_half), b_bits) ;
-                dt->prof_gpu_2b2_calls++ ;
-            }
-            /* Implicit barrier: Half 1 of D_prev is finalized -> copy Half 1 to D while GPU finishes Half 2! */
-            #pragma omp for schedule(static)
-            for (Int c = 0 ; c < S_half ; c++)
-                memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
+                /* Wait Half 1 (likely already done!), launch GPU Half 2 async */
+                #pragma omp single
+                {
+                    klu_metal_wait (dt->mtl_cb1) ;
+                    dt->mtl_cb1 = NULL ;
+                    dt->mtl_cb2 = klu_metal_gemm_sub_Dprev_async (
+                        dt->metal, (int) S, (int) K_heavy, (int) K_heavy, (int) S_half, (int) (S - S_half), b_bits) ;
+                    dt->prof_gpu_2b2_calls++ ;
+                }
+                /* Implicit barrier: Half 1 of D_prev is finalized -> copy Half 1 to D while GPU finishes Half 2! */
+                #pragma omp for schedule(static)
+                for (Int c = 0 ; c < S_half ; c++)
+                    memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
 
-            #pragma omp single
-            {
-                klu_metal_wait (dt->mtl_cb2) ;
-                dt->mtl_cb2 = NULL ;
-                dt->d_prev_valid = 1 ;
-                dt->d_inc_streak = 0 ;
+                #pragma omp single
+                {
+                    klu_metal_wait (dt->mtl_cb2) ;
+                    dt->mtl_cb2 = NULL ;
+                    dt->d_prev_valid = 1 ;
+                    dt->d_inc_streak = 0 ;
+                }
+                #pragma omp for schedule(static)
+                for (Int c = S_half ; c < S ; c++)
+                    memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
+                d_copied = 1 ;
             }
-            #pragma omp for schedule(static)
-            for (Int c = S_half ; c < S ; c++)
-                memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
-            d_copied = 1 ;
+            else
+            {
+                /* Heterogeneous capped-GPU mode (1..11 GPU cores): CPU SME2 computes
+                 * columns S_half..S-1 concurrently with GPU's mtl_cb1 on 0..S_half-1! */
+                Int cpu_rem = S - S_half ;
+                for (Int k0 = 0 ; k0 < K_heavy ; k0 += KLU_SME2_KC)
+                {
+                    Int kb = (k0 + KLU_SME2_KC <= K_heavy) ? KLU_SME2_KC : (K_heavy - k0) ;
+                    #pragma omp for schedule(static)
+                    for (Int mb = 0 ; mb < n_mb_S ; mb++)
+                        memset (Apack + (size_t) mb * (size_t) kb * 16u, 0, (size_t) kb * 16u * sizeof (double)) ;
+                    #pragma omp for schedule(static)
+                    for (Int kk = 0 ; kk < kb ; kk++)
+                    {
+                        Int j = heavy_j_list [k0 + kk] ;
+                        Int *Li_j, ll_j ;
+                        double *Lx_j ;
+                        GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, ll_j) ;
+                        const double *Lx_eff = (!use_lx_eff_full || (col_dirty [j] & 1u) != 0)
+                                               ? Lx_j : (lx_prev_arr + loff_arr [k1 + j]) ;
+                        size_t k_off = (size_t) kk * 16u ;
+                        size_t mb_stride = (size_t) kb * 16u ;
+                        for (Int p = j_c21_split [j] ; p < ll_j ; p++)
+                        {
+                            Int r = Li_j [p] - k_d ;
+                            Apack [(size_t) (r >> 4) * mb_stride + k_off + (r & 15)] = Lx_eff [p] ;
+                        }
+                    }
+                    #pragma omp single
+                    {
+                        dt->panel_cursor = 0 ;
+                    }
+                    if (tid < large_t)
+                    {
+                        Int n_panels = (cpu_rem + 15) / 16 ;
+                        for (;;)
+                        {
+                            Int p = __atomic_fetch_add (&dt->panel_cursor, 1, __ATOMIC_RELAXED) ;
+                            if (p >= n_panels) break ;
+                            Int j0 = p * 16 ;
+                            Int nb = (j0 + 16 <= cpu_rem) ? 16 : (cpu_rem - j0) ;
+                            Int col_base = S_half + j0 ;
+                            for (Int kk = 0 ; kk < kb ; kk++)
+                            {
+                                double *b_row = Bp + (size_t) kk * 16u ;
+                                for (Int jj = 0 ; jj < nb ; jj++)
+                                    b_row [jj] = U12_heavy [(size_t) (col_base + jj) * (size_t) K_heavy + (k0 + kk)] ;
+                                for (Int jj = nb ; jj < 16 ; jj++)
+                                    b_row [jj] = 0.0 ;
+                            }
+                            klu_sme2_dgemm_packA_contig (D_prev + (size_t) col_base * (size_t) S, S,
+                                                         Apack, Bp, S, kb, nb) ;
+                        }
+                    }
+                    #pragma omp barrier
+                }
+                #pragma omp single
+                {
+                    klu_metal_wait (dt->mtl_cb1) ;
+                    dt->mtl_cb1 = NULL ;
+                    dt->prof_gpu_2b2_calls++ ;
+                    dt->d_prev_valid = 1 ;
+                    dt->d_inc_streak = 0 ;
+                }
+            }
 #endif
         }
         else
@@ -1433,7 +1511,17 @@ static void klu_sme2_dense_tail_exec_omp
 #ifdef KLU_HAVE_APPLE_METAL
             double * restrict L21_d = dt->L21_dense ;
             int b_bits = (K_dl <= 256) ? 53 : ((K_dl <= 4096) ? 52 : 51) ;
+            int mtl_gc = klu_metal_gpu_cores () ;
+            int gpu_full_g1 = (mtl_gc >= 4) ? 1 : 0 ;
             Int S_half = ((S + 1) / 2) & ~63 ;
+            if (!gpu_full_g1)
+            {
+                int pct = 12 * mtl_gc + 14 ;
+                if (pct > 50) pct = 50 ;
+                S_half = ((S * pct) / 100) & ~63 ;
+                if (S_half < 64) S_half = 64 ;
+                if (S_half > dt->metal->N_half) S_half = dt->metal->N_half & ~63 ;
+            }
 
             /* Phase 0: Pack dL_21 into L21_dense + launch async GPU quant_A */
             #pragma omp for schedule(static)
@@ -1490,81 +1578,168 @@ static void klu_sme2_dense_tail_exec_omp
             /* Implicit barrier */
             t_s1 = (tid == 0) ? omp_get_wtime () : 0.0 ;
 
-            /* Phase 3: Wait GEMM 1 Half 1 (likely already done!), launch GEMM 1 Half 2 async,
-             * and compact du_h_list / du_c_list on CPU! */
-            #pragma omp single
+            if (gpu_full_g1)
             {
-                klu_metal_wait (dt->mtl_cb1) ;
-                dt->mtl_cb1 = NULL ;
-                dt->mtl_cb2 = klu_metal_gemm_sub_Dprev_kidx_async (
-                    dt->metal, (int) S, (int) K_dl, (int) K_heavy,
-                    NULL, (int) S_half, (int) (S - S_half), b_bits) ;
-                dt->prof_gpu_2b2_calls++ ;
-
-                Int k_du = 0, n_du = 0 ;
-                for (Int h = 0 ; h < K_heavy ; h++)
-                {
-                    if (du_h_dirty [h])
-                    {
-                        du_h_dirty [h] = 0 ;
-                        dt->du_h_list [k_du++] = h ;
-                    }
-                }
-                for (Int c = 0 ; c < S ; c++)
-                {
-                    if (du_c_dirty [c])
-                    {
-                        du_c_dirty [c] = 0 ;
-                        dt->du_c_list [n_du++] = c ;
-                    }
-                }
-                dt->cur_K_du = k_du ;
-                dt->cur_N_du = n_du ;
-                dt->d_inc_streak++ ;
-            }
-            /* Implicit barrier: Half 1 of D_prev is done & L21_dense is free! */
-            if (dt->cur_K_du == 0 || dt->cur_N_du == 0)
-            {
-                #pragma omp for schedule(static)
-                for (Int c = 0 ; c < S_half ; c++)
-                    memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
+                /* Phase 3: Wait GEMM 1 Half 1 (likely already done!), launch GEMM 1 Half 2 async,
+                 * and compact du_h_list / du_c_list on CPU! */
                 #pragma omp single
                 {
-                    klu_metal_wait (dt->mtl_cb2) ;
-                    dt->mtl_cb2 = NULL ;
+                    klu_metal_wait (dt->mtl_cb1) ;
+                    dt->mtl_cb1 = NULL ;
+                    dt->mtl_cb2 = klu_metal_gemm_sub_Dprev_kidx_async (
+                        dt->metal, (int) S, (int) K_dl, (int) K_heavy,
+                        NULL, (int) S_half, (int) (S - S_half), b_bits) ;
+                    dt->prof_gpu_2b2_calls++ ;
+
+                    Int k_du = 0, n_du = 0 ;
+                    for (Int h = 0 ; h < K_heavy ; h++)
+                    {
+                        if (du_h_dirty [h])
+                        {
+                            du_h_dirty [h] = 0 ;
+                            dt->du_h_list [k_du++] = h ;
+                        }
+                    }
+                    for (Int c = 0 ; c < S ; c++)
+                    {
+                        if (du_c_dirty [c])
+                        {
+                            du_c_dirty [c] = 0 ;
+                            dt->du_c_list [n_du++] = c ;
+                        }
+                    }
+                    dt->cur_K_du = k_du ;
+                    dt->cur_N_du = n_du ;
+                    dt->d_inc_streak++ ;
                 }
-                #pragma omp for schedule(static)
-                for (Int c = S_half ; c < S ; c++)
-                    memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
-                d_copied = 1 ;
+                /* Implicit barrier: Half 1 of D_prev is done & L21_dense is free! */
+                if (dt->cur_K_du == 0 || dt->cur_N_du == 0)
+                {
+                    #pragma omp for schedule(static)
+                    for (Int c = 0 ; c < S_half ; c++)
+                        memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
+                    #pragma omp single
+                    {
+                        klu_metal_wait (dt->mtl_cb2) ;
+                        dt->mtl_cb2 = NULL ;
+                    }
+                    #pragma omp for schedule(static)
+                    for (Int c = S_half ; c < S ; c++)
+                        memcpy (D + (size_t) c * (size_t) S, D_prev + (size_t) c * (size_t) S, (size_t) S * sizeof (double)) ;
+                    d_copied = 1 ;
+                }
+                else
+                {
+                    if (dt->cur_K_du >= 128 && dt->cur_N_du >= 512)
+                    {
+                        Int K_du_loc = dt->cur_K_du ;
+                        const Int * restrict du_h_loc = dt->du_h_list ;
+                        #pragma omp for schedule(static)
+                        for (Int kk = 0 ; kk < K_du_loc ; kk++)
+                        {
+                            Int h = du_h_loc [kk] ;
+                            Int j = heavy_j_list [h] ;
+                            double * restrict lcol = L21_d + (size_t) kk * (size_t) S ;
+                            memset (lcol, 0, (size_t) S * sizeof (double)) ;
+                            Int *Li_j, ll_j ;
+                            double *Lx_dummy ;
+                            GET_POINTER (LU, Lip, Llen, Li_j, Lx_dummy, j, ll_j) ;
+                            (void) Lx_dummy ;
+                            const double *Lx_prev_j = lx_prev_arr + loff_arr [k1 + j] ;
+                            for (Int p = j_c21_split [j] ; p < ll_j ; p++)
+                                lcol [Li_j [p] - k_d] = Lx_prev_j [p] ;
+                        }
+                        g2_l21_packed = 1 ;
+                    }
+                    #pragma omp single
+                    {
+                        klu_metal_wait (dt->mtl_cb2) ;
+                        dt->mtl_cb2 = NULL ;
+                    }
+                }
             }
             else
             {
-                if (dt->cur_K_du >= 128 && dt->cur_N_du >= 512)
+                /* Heterogeneous capped-GPU mode: CPU SME2 computes S_half..S-1
+                 * concurrently with GPU mtl_cb1 on 0..S_half-1! */
+                Int cpu_rem = S - S_half ;
+                for (Int k0 = 0 ; k0 < K_dl ; k0 += KLU_SME2_KC)
                 {
-                    Int K_du_loc = dt->cur_K_du ;
-                    const Int * restrict du_h_loc = dt->du_h_list ;
+                    Int kb = (k0 + KLU_SME2_KC <= K_dl) ? KLU_SME2_KC : (K_dl - k0) ;
                     #pragma omp for schedule(static)
-                    for (Int kk = 0 ; kk < K_du_loc ; kk++)
+                    for (Int mb = 0 ; mb < n_mb_S ; mb++)
+                        memset (Apack + (size_t) mb * (size_t) kb * 16u, 0, (size_t) kb * 16u * sizeof (double)) ;
+                    #pragma omp for schedule(static)
+                    for (Int kk = 0 ; kk < kb ; kk++)
                     {
-                        Int h = du_h_loc [kk] ;
+                        Int h = dt->dl_list [k0 + kk] ;
                         Int j = heavy_j_list [h] ;
-                        double * restrict lcol = L21_d + (size_t) kk * (size_t) S ;
-                        memset (lcol, 0, (size_t) S * sizeof (double)) ;
                         Int *Li_j, ll_j ;
-                        double *Lx_dummy ;
-                        GET_POINTER (LU, Lip, Llen, Li_j, Lx_dummy, j, ll_j) ;
-                        (void) Lx_dummy ;
+                        double *Lx_j ;
+                        GET_POINTER (LU, Lip, Llen, Li_j, Lx_j, j, ll_j) ;
                         const double *Lx_prev_j = lx_prev_arr + loff_arr [k1 + j] ;
+                        size_t k_off = (size_t) kk * 16u ;
+                        size_t mb_stride = (size_t) kb * 16u ;
                         for (Int p = j_c21_split [j] ; p < ll_j ; p++)
-                            lcol [Li_j [p] - k_d] = Lx_prev_j [p] ;
+                        {
+                            Int r = Li_j [p] - k_d ;
+                            Apack [(size_t) (r >> 4) * mb_stride + k_off + (r & 15)] = Lx_j [p] - Lx_prev_j [p] ;
+                        }
                     }
-                    g2_l21_packed = 1 ;
+                    #pragma omp single
+                    {
+                        dt->panel_cursor = 0 ;
+                    }
+                    if (tid < large_t)
+                    {
+                        Int n_panels = (cpu_rem + 15) / 16 ;
+                        for (;;)
+                        {
+                            Int p = __atomic_fetch_add (&dt->panel_cursor, 1, __ATOMIC_RELAXED) ;
+                            if (p >= n_panels) break ;
+                            Int j0 = p * 16 ;
+                            Int nb = (j0 + 16 <= cpu_rem) ? 16 : (cpu_rem - j0) ;
+                            Int col_base = S_half + j0 ;
+                            for (Int kk = 0 ; kk < kb ; kk++)
+                            {
+                                Int h = dt->dl_list [k0 + kk] ;
+                                double *b_row = Bp + (size_t) kk * 16u ;
+                                for (Int jj = 0 ; jj < nb ; jj++)
+                                    b_row [jj] = U12_heavy [(size_t) (col_base + jj) * (size_t) K_heavy + h] ;
+                                for (Int jj = nb ; jj < 16 ; jj++)
+                                    b_row [jj] = 0.0 ;
+                            }
+                            klu_sme2_dgemm_packA_contig (D_prev + (size_t) col_base * (size_t) S, S,
+                                                         Apack, Bp, S, kb, nb) ;
+                        }
+                    }
+                    #pragma omp barrier
                 }
                 #pragma omp single
                 {
-                    klu_metal_wait (dt->mtl_cb2) ;
-                    dt->mtl_cb2 = NULL ;
+                    Int k_du = 0, n_du = 0 ;
+                    for (Int h = 0 ; h < K_heavy ; h++)
+                    {
+                        if (du_h_dirty [h])
+                        {
+                            du_h_dirty [h] = 0 ;
+                            dt->du_h_list [k_du++] = h ;
+                        }
+                    }
+                    for (Int c = 0 ; c < S ; c++)
+                    {
+                        if (du_c_dirty [c])
+                        {
+                            du_c_dirty [c] = 0 ;
+                            dt->du_c_list [n_du++] = c ;
+                        }
+                    }
+                    dt->cur_K_du = k_du ;
+                    dt->cur_N_du = n_du ;
+                    dt->d_inc_streak++ ;
+                    klu_metal_wait (dt->mtl_cb1) ;
+                    dt->mtl_cb1 = NULL ;
+                    dt->prof_gpu_2b2_calls++ ;
                 }
             }
 #endif
@@ -1674,7 +1849,10 @@ static void klu_sme2_dense_tail_exec_omp
             const Int * restrict du_h_list = dt->du_h_list ;
             const Int * restrict du_c_list = dt->du_c_list ;
 #ifdef KLU_HAVE_APPLE_METAL
-            int use_mtl_inc_g2 = (dt->metal != NULL && K_du >= 128 && N_du >= 512) ? 1 : 0 ;
+            int mtl_gc_g2 = klu_metal_gpu_cores () ;
+            int use_mtl_inc_g2 = (dt->metal != NULL &&
+                                  ((mtl_gc_g2 >= 4 && K_du >= 128 && N_du >= 512) ||
+                                   (mtl_gc_g2 >= 2 && K_du >= 256 && N_du >= 1024))) ? 1 : 0 ;
 #else
             int use_mtl_inc_g2 = 0 ;
 #endif
@@ -1837,7 +2015,8 @@ static void klu_sme2_dense_tail_exec_omp
 #ifdef KLU_HAVE_APPLE_METAL
         if (dt->metal != NULL && S >= 1280 && large_t >= 4 && getenv ("NGSPICE_NO_APPLE_METAL_LU") == NULL)
         {
-            int gpu_pct = 45 ;
+            int mtl_gc_lu = klu_metal_gpu_cores () ;
+            int gpu_pct = (mtl_gc_lu >= 12) ? 45 : (14 + mtl_gc_lu * 3) ;
             const char *epct = getenv ("NGSPICE_METAL_LU_GPU_PCT") ;
             if (epct != NULL && atoi (epct) > 0 && atoi (epct) < 80)
                 gpu_pct = atoi (epct) ;

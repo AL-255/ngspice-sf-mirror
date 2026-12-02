@@ -51,6 +51,7 @@ typedef struct
 {
     int initialized ;
     int available ;
+    int max_gpu_cores ;         /* 0 = unconstrained (all GPU cores), 1..11 = persistent TG cap */
     void *lib_metal ;
     void *lib_found ;
     void *(*pool_push) (void) ;
@@ -65,8 +66,11 @@ typedef struct
     id pso_qb_kidx ;
     id pso_qb_kc ;
     id pso_mm ;
+    id pso_mm_cap ;
     id pso_crt ;
+    id pso_crt_cap ;
     id pso_crt_cidx ;
+    id pso_crt_cidx_cap ;
     KLUMetalCRT crt ;
     /* Cached selectors */
     SEL sel_release ;
@@ -258,45 +262,48 @@ static const char *KLU_MTL_OZAKI_MSL =
 "                             constant int &K [[buffer(4)]],\n"
 "                             constant int &lda [[buffer(5)]],\n"
 "                             constant int &B_BITS [[buffer(6)]],\n"
-"                             uint row [[threadgroup_position_in_grid]],\n"
+"                             uint tg_id [[threadgroup_position_in_grid]],\n"
+"                             uint n_tg [[threadgroups_per_grid]],\n"
 "                             uint tid [[thread_index_in_threadgroup]]) {\n"
-"    if (int(row) >= M) return;\n"
 "    threadgroup int tg_max[128];\n"
-"    int local_max = -2000;\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = A_u64[size_t(k) * size_t(lda) + size_t(row)];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        if (e > 0) local_max = max(local_max, e - 1023);\n"
-"    }\n"
-"    tg_max[tid] = local_max;\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = 64; s > 0; s >>= 1) {\n"
-"        if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    }\n"
-"    int emax = tg_max[0];\n"
-"    if (tid == 0) expA[row] = emax;\n"
 "    size_t stride = size_t(M) * size_t(K);\n"
-"    if (emax <= -1500) {\n"
+"    for (int row = int(tg_id); row < M; row += int(n_tg)) {\n"
+"        int local_max = -2000;\n"
 "        for (int k = int(tid); k < K; k += 128) {\n"
-"            device int8_t *dst = A_i8 + size_t(row) * size_t(K) + size_t(k);\n"
-"            for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            ulong b = A_u64[size_t(k) * size_t(lda) + size_t(row)];\n"
+"            int e = int((b >> 52) & 0x7FFUL);\n"
+"            if (e > 0) local_max = max(local_max, e - 1023);\n"
 "        }\n"
-"        return;\n"
-"    }\n"
-"    int shift_base = (B_BITS - 1) - emax;\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = A_u64[size_t(k) * size_t(lda) + size_t(row)];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        ulong uq = 0UL; bool neg = false;\n"
-"        if (e > 0) {\n"
-"            ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
-"            int sh = (e - 1023 - 52) + shift_base;\n"
-"            if (sh >= 0) uq = mant << min(sh, 10);\n"
-"            else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
-"            neg = ((b >> 63) != 0);\n"
+"        tg_max[tid] = local_max;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 64; s > 0; s >>= 1) {\n"
+"            if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
+"            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "        }\n"
-"        emit_all_mods(uq, neg, A_i8 + size_t(row) * size_t(K) + size_t(k), stride);\n"
+"        int emax = tg_max[0];\n"
+"        if (tid == 0) expA[row] = emax;\n"
+"        if (emax <= -1500) {\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                device int8_t *dst = A_i8 + size_t(row) * size_t(K) + size_t(k);\n"
+"                for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            }\n"
+"        } else {\n"
+"            int shift_base = (B_BITS - 1) - emax;\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                ulong b = A_u64[size_t(k) * size_t(lda) + size_t(row)];\n"
+"                int e = int((b >> 52) & 0x7FFUL);\n"
+"                ulong uq = 0UL; bool neg = false;\n"
+"                if (e > 0) {\n"
+"                    ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
+"                    int sh = (e - 1023 - 52) + shift_base;\n"
+"                    if (sh >= 0) uq = mant << min(sh, 10);\n"
+"                    else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
+"                    neg = ((b >> 63) != 0);\n"
+"                }\n"
+"                emit_all_mods(uq, neg, A_i8 + size_t(row) * size_t(K) + size_t(k), stride);\n"
+"            }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    }\n"
 "}\n"
 "kernel void quant_B_colmajor_T(device const ulong *B_u64 [[buffer(0)]],\n"
@@ -306,46 +313,49 @@ static const char *KLU_MTL_OZAKI_MSL =
 "                               constant int &N [[buffer(4)]],\n"
 "                               constant int &ldb [[buffer(5)]],\n"
 "                               constant int &B_BITS [[buffer(6)]],\n"
-"                               uint col [[threadgroup_position_in_grid]],\n"
+"                               uint tg_id [[threadgroup_position_in_grid]],\n"
+"                               uint n_tg [[threadgroups_per_grid]],\n"
 "                               uint tid [[thread_index_in_threadgroup]]) {\n"
-"    if (int(col) >= N) return;\n"
 "    threadgroup int tg_max[128];\n"
-"    int local_max = -2000;\n"
-"    device const ulong *bcol = B_u64 + size_t(col) * size_t(ldb);\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = bcol[k];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        if (e > 0) local_max = max(local_max, e - 1023);\n"
-"    }\n"
-"    tg_max[tid] = local_max;\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = 64; s > 0; s >>= 1) {\n"
-"        if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    }\n"
-"    int emax = tg_max[0];\n"
-"    if (tid == 0) expB[col] = emax;\n"
 "    size_t stride = size_t(N) * size_t(K);\n"
-"    if (emax <= -1500) {\n"
+"    for (int col = int(tg_id); col < N; col += int(n_tg)) {\n"
+"        int local_max = -2000;\n"
+"        device const ulong *bcol = B_u64 + size_t(col) * size_t(ldb);\n"
 "        for (int k = int(tid); k < K; k += 128) {\n"
-"            device int8_t *dst = B_i8_T + size_t(col) * size_t(K) + size_t(k);\n"
-"            for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            ulong b = bcol[k];\n"
+"            int e = int((b >> 52) & 0x7FFUL);\n"
+"            if (e > 0) local_max = max(local_max, e - 1023);\n"
 "        }\n"
-"        return;\n"
-"    }\n"
-"    int shift_base = (B_BITS - 1) - emax;\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = bcol[k];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        ulong uq = 0UL; bool neg = false;\n"
-"        if (e > 0) {\n"
-"            ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
-"            int sh = (e - 1023 - 52) + shift_base;\n"
-"            if (sh >= 0) uq = mant << min(sh, 10);\n"
-"            else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
-"            neg = ((b >> 63) != 0);\n"
+"        tg_max[tid] = local_max;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 64; s > 0; s >>= 1) {\n"
+"            if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
+"            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "        }\n"
-"        emit_all_mods(uq, neg, B_i8_T + size_t(col) * size_t(K) + size_t(k), stride);\n"
+"        int emax = tg_max[0];\n"
+"        if (tid == 0) expB[col] = emax;\n"
+"        if (emax <= -1500) {\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                device int8_t *dst = B_i8_T + size_t(col) * size_t(K) + size_t(k);\n"
+"                for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            }\n"
+"        } else {\n"
+"            int shift_base = (B_BITS - 1) - emax;\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                ulong b = bcol[k];\n"
+"                int e = int((b >> 52) & 0x7FFUL);\n"
+"                ulong uq = 0UL; bool neg = false;\n"
+"                if (e > 0) {\n"
+"                    ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
+"                    int sh = (e - 1023 - 52) + shift_base;\n"
+"                    if (sh >= 0) uq = mant << min(sh, 10);\n"
+"                    else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
+"                    neg = ((b >> 63) != 0);\n"
+"                }\n"
+"                emit_all_mods(uq, neg, B_i8_T + size_t(col) * size_t(K) + size_t(k), stride);\n"
+"            }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    }\n"
 "}\n"
 "kernel void quant_B_kidx_T(device const ulong *B_u64 [[buffer(0)]],\n"
@@ -356,46 +366,49 @@ static const char *KLU_MTL_OZAKI_MSL =
 "                           constant int &N [[buffer(5)]],\n"
 "                           constant int &ldb [[buffer(6)]],\n"
 "                           constant int &B_BITS [[buffer(7)]],\n"
-"                           uint col [[threadgroup_position_in_grid]],\n"
+"                           uint tg_id [[threadgroup_position_in_grid]],\n"
+"                           uint n_tg [[threadgroups_per_grid]],\n"
 "                           uint tid [[thread_index_in_threadgroup]]) {\n"
-"    if (int(col) >= N) return;\n"
 "    threadgroup int tg_max[128];\n"
-"    int local_max = -2000;\n"
-"    device const ulong *bcol = B_u64 + size_t(col) * size_t(ldb);\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = bcol[kidx[k]];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        if (e > 0) local_max = max(local_max, e - 1023);\n"
-"    }\n"
-"    tg_max[tid] = local_max;\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = 64; s > 0; s >>= 1) {\n"
-"        if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    }\n"
-"    int emax = tg_max[0];\n"
-"    if (tid == 0) expB[col] = emax;\n"
 "    size_t stride = size_t(N) * size_t(K);\n"
-"    if (emax <= -1500) {\n"
+"    for (int col = int(tg_id); col < N; col += int(n_tg)) {\n"
+"        int local_max = -2000;\n"
+"        device const ulong *bcol = B_u64 + size_t(col) * size_t(ldb);\n"
 "        for (int k = int(tid); k < K; k += 128) {\n"
-"            device int8_t *dst = B_i8_T + size_t(col) * size_t(K) + size_t(k);\n"
-"            for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            ulong b = bcol[kidx[k]];\n"
+"            int e = int((b >> 52) & 0x7FFUL);\n"
+"            if (e > 0) local_max = max(local_max, e - 1023);\n"
 "        }\n"
-"        return;\n"
-"    }\n"
-"    int shift_base = (B_BITS - 1) - emax;\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = bcol[kidx[k]];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        ulong uq = 0UL; bool neg = false;\n"
-"        if (e > 0) {\n"
-"            ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
-"            int sh = (e - 1023 - 52) + shift_base;\n"
-"            if (sh >= 0) uq = mant << min(sh, 10);\n"
-"            else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
-"            neg = ((b >> 63) != 0);\n"
+"        tg_max[tid] = local_max;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 64; s > 0; s >>= 1) {\n"
+"            if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
+"            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "        }\n"
-"        emit_all_mods(uq, neg, B_i8_T + size_t(col) * size_t(K) + size_t(k), stride);\n"
+"        int emax = tg_max[0];\n"
+"        if (tid == 0) expB[col] = emax;\n"
+"        if (emax <= -1500) {\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                device int8_t *dst = B_i8_T + size_t(col) * size_t(K) + size_t(k);\n"
+"                for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            }\n"
+"        } else {\n"
+"            int shift_base = (B_BITS - 1) - emax;\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                ulong b = bcol[kidx[k]];\n"
+"                int e = int((b >> 52) & 0x7FFUL);\n"
+"                ulong uq = 0UL; bool neg = false;\n"
+"                if (e > 0) {\n"
+"                    ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
+"                    int sh = (e - 1023 - 52) + shift_base;\n"
+"                    if (sh >= 0) uq = mant << min(sh, 10);\n"
+"                    else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
+"                    neg = ((b >> 63) != 0);\n"
+"                }\n"
+"                emit_all_mods(uq, neg, B_i8_T + size_t(col) * size_t(K) + size_t(k), stride);\n"
+"            }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    }\n"
 "}\n"
 "kernel void quant_B_kidx_cidx_T(device const ulong *B_u64 [[buffer(0)]],\n"
@@ -407,46 +420,49 @@ static const char *KLU_MTL_OZAKI_MSL =
 "                                constant int &N [[buffer(6)]],\n"
 "                                constant int &ldb [[buffer(7)]],\n"
 "                                constant int &B_BITS [[buffer(8)]],\n"
-"                                uint col [[threadgroup_position_in_grid]],\n"
+"                                uint tg_id [[threadgroup_position_in_grid]],\n"
+"                                uint n_tg [[threadgroups_per_grid]],\n"
 "                                uint tid [[thread_index_in_threadgroup]]) {\n"
-"    if (int(col) >= N) return;\n"
 "    threadgroup int tg_max[128];\n"
-"    int local_max = -2000;\n"
-"    device const ulong *bcol = B_u64 + size_t(cidx[col]) * size_t(ldb);\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = bcol[kidx[k]];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        if (e > 0) local_max = max(local_max, e - 1023);\n"
-"    }\n"
-"    tg_max[tid] = local_max;\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint s = 64; s > 0; s >>= 1) {\n"
-"        if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
-"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    }\n"
-"    int emax = tg_max[0];\n"
-"    if (tid == 0) expB[col] = emax;\n"
 "    size_t stride = size_t(N) * size_t(K);\n"
-"    if (emax <= -1500) {\n"
+"    for (int col = int(tg_id); col < N; col += int(n_tg)) {\n"
+"        int local_max = -2000;\n"
+"        device const ulong *bcol = B_u64 + size_t(cidx[col]) * size_t(ldb);\n"
 "        for (int k = int(tid); k < K; k += 128) {\n"
-"            device int8_t *dst = B_i8_T + size_t(col) * size_t(K) + size_t(k);\n"
-"            for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            ulong b = bcol[kidx[k]];\n"
+"            int e = int((b >> 52) & 0x7FFUL);\n"
+"            if (e > 0) local_max = max(local_max, e - 1023);\n"
 "        }\n"
-"        return;\n"
-"    }\n"
-"    int shift_base = (B_BITS - 1) - emax;\n"
-"    for (int k = int(tid); k < K; k += 128) {\n"
-"        ulong b = bcol[kidx[k]];\n"
-"        int e = int((b >> 52) & 0x7FFUL);\n"
-"        ulong uq = 0UL; bool neg = false;\n"
-"        if (e > 0) {\n"
-"            ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
-"            int sh = (e - 1023 - 52) + shift_base;\n"
-"            if (sh >= 0) uq = mant << min(sh, 10);\n"
-"            else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
-"            neg = ((b >> 63) != 0);\n"
+"        tg_max[tid] = local_max;\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"        for (uint s = 64; s > 0; s >>= 1) {\n"
+"            if (tid < s) tg_max[tid] = max(tg_max[tid], tg_max[tid + s]);\n"
+"            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "        }\n"
-"        emit_all_mods(uq, neg, B_i8_T + size_t(col) * size_t(K) + size_t(k), stride);\n"
+"        int emax = tg_max[0];\n"
+"        if (tid == 0) expB[col] = emax;\n"
+"        if (emax <= -1500) {\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                device int8_t *dst = B_i8_T + size_t(col) * size_t(K) + size_t(k);\n"
+"                for (int s = 0; s < P_MOD; s++) dst[size_t(s) * stride] = 0;\n"
+"            }\n"
+"        } else {\n"
+"            int shift_base = (B_BITS - 1) - emax;\n"
+"            for (int k = int(tid); k < K; k += 128) {\n"
+"                ulong b = bcol[kidx[k]];\n"
+"                int e = int((b >> 52) & 0x7FFUL);\n"
+"                ulong uq = 0UL; bool neg = false;\n"
+"                if (e > 0) {\n"
+"                    ulong mant = (b & 0x000FFFFFFFFFFFFFUL) | 0x0010000000000000UL;\n"
+"                    int sh = (e - 1023 - 52) + shift_base;\n"
+"                    if (sh >= 0) uq = mant << min(sh, 10);\n"
+"                    else if (-sh < 63) uq = (mant + (1UL << (-sh - 1))) >> (-sh);\n"
+"                    neg = ((b >> 63) != 0);\n"
+"                }\n"
+"                emit_all_mods(uq, neg, B_i8_T + size_t(col) * size_t(K) + size_t(k), stride);\n"
+"            }\n"
+"        }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 "    }\n"
 "}\n"
 "kernel void mm_i8_NT(device int8_t *A_ptr [[buffer(0)]],\n"
@@ -471,6 +487,36 @@ static const char *KLU_MTL_OZAKI_MSL =
 "    auto sB = tB.slice(0, int(tg.x) * 128);\n"
 "    auto sC = tC.slice(int(tg.x) * 128, int(tg.y) * 64);\n"
 "    op.run(sA, sB, sC);\n"
+"}\n"
+"kernel void mm_i8_NT_cap(device int8_t *A_ptr [[buffer(0)]],\n"
+"                         device int8_t *BT_ptr [[buffer(1)]],\n"
+"                         device int *C_ptr [[buffer(2)]],\n"
+"                         constant int &M [[buffer(3)]],\n"
+"                         constant int &N [[buffer(4)]],\n"
+"                         constant int &K [[buffer(5)]],\n"
+"                         uint tg_id [[threadgroup_position_in_grid]],\n"
+"                         uint n_tg [[threadgroups_per_grid]]) {\n"
+"    constexpr auto desc = matmul2d_descriptor(128, 256, dynamic_length_v<int>,\n"
+"                                              false, true, false,\n"
+"                                              matmul2d_descriptor::mode::multiply);\n"
+"    matmul2d<desc, execution_simdgroups<16>> op;\n"
+"    int gx = (N + 255) / 256, gy = (M + 127) / 128;\n"
+"    int total = gx * gy * P_MOD;\n"
+"    for (int t = int(tg_id); t < total; t += int(n_tg)) {\n"
+"        int s = t / (gx * gy);\n"
+"        int rem = t - s * (gx * gy);\n"
+"        int ty = rem / gx, tx = rem - ty * gx;\n"
+"        device int8_t *Ap = A_ptr  + size_t(s) * size_t(M) * size_t(K);\n"
+"        device int8_t *Bp = BT_ptr + size_t(s) * size_t(N) * size_t(K);\n"
+"        device int    *Cp = C_ptr  + size_t(s) * size_t(M) * size_t(N);\n"
+"        tensor<device int8_t, dextents<int, 2>, tensor_inline> tA(Ap, dextents<int, 2>(K, M));\n"
+"        tensor<device int8_t, dextents<int, 2>, tensor_inline> tB(Bp, dextents<int, 2>(K, N));\n"
+"        tensor<device int,    dextents<int, 2>, tensor_inline> tC(Cp, dextents<int, 2>(N, M));\n"
+"        auto sA = tA.slice(0, ty * 128);\n"
+"        auto sB = tB.slice(0, tx * 256);\n"
+"        auto sC = tC.slice(tx * 256, ty * 128);\n"
+"        op.run(sA, sB, sC);\n"
+"    }\n"
 "}\n"
 "template<int M, int S>\n"
 "static inline void crt_acc(device const int *base, size_t stride, constant MetalCRT &crt,\n"
@@ -595,6 +641,119 @@ static const char *KLU_MTL_OZAKI_MSL =
 "    else neg_val = ((sign_bit ^ 1UL) << 63) | (ulong(biased_exp) << 52) | (mant53 & 0x000FFFFFFFFFFFFFUL);\n"
 "    size_t d_idx = size_t(cidx[col]) * size_t(ldc) + size_t(row);\n"
 "    D_u64[d_idx] = fp64_add_u64(D_u64[d_idx], neg_val);\n"
+"}\n"
+"kernel void crt_sub_colmajor_cap(device const int *C_i32 [[buffer(0)]],\n"
+"                                 device const int *expA [[buffer(1)]],\n"
+"                                 device const int *expB [[buffer(2)]],\n"
+"                                 device ulong *D_u64 [[buffer(3)]],\n"
+"                                 constant MetalCRT &crt [[buffer(4)]],\n"
+"                                 constant int &M [[buffer(5)]],\n"
+"                                 constant int &N [[buffer(6)]],\n"
+"                                 constant int &ldc [[buffer(7)]],\n"
+"                                 constant int &B_BITS [[buffer(8)]],\n"
+"                                 uint gid [[thread_position_in_grid]],\n"
+"                                 uint gsz [[threads_per_grid]]) {\n"
+"    size_t total = size_t(M) * size_t(N);\n"
+"    for (size_t idx = size_t(gid); idx < total; idx += size_t(gsz)) {\n"
+"        int row = int(idx / size_t(N)), col = int(idx - size_t(row) * size_t(N));\n"
+"        int eA = expA[row], eB = expB[col];\n"
+"        if (eA <= -1500 || eB <= -1500) continue;\n"
+"        device const int *base = C_i32 + idx;\n"
+"        ulong acc_lo = 0UL, acc_hi = 0UL;\n"
+"        crt_acc<256,  0>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<255,  1>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<253,  2>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<251,  3>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<247,  4>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<241,  5>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<239,  6>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<233,  7>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<229,  8>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<227,  9>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<223, 10>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<211, 11>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<199, 12>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<197, 13>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<193, 14>(base, total, crt, acc_lo, acc_hi);\n"
+"        ulong sign_bit = (acc_hi >> 63);\n"
+"        if (sign_bit) { acc_lo = ~acc_lo + 1UL; acc_hi = ~acc_hi + ulong(acc_lo == 0UL); }\n"
+"        if (acc_hi == 0UL && acc_lo == 0UL) continue;\n"
+"        int lz; ulong norm_hi;\n"
+"        if (acc_hi != 0UL) { lz = int(clz(acc_hi)); norm_hi = (acc_hi << lz) | ((lz > 0) ? (acc_lo >> (64 - lz)) : 0UL); }\n"
+"        else { int lz2 = int(clz(acc_lo)); lz = 64 + lz2; norm_hi = acc_lo << lz2; }\n"
+"        ulong M_norm = (ulong(crt.M_hi) << 32) | ulong(crt.M_lo);\n"
+"        ulong prod_hi = mulhi(norm_hi, M_norm);\n"
+"        ulong prod_lo = norm_hi * M_norm;\n"
+"        int extra_bit = int(prod_hi >> 63);\n"
+"        ulong top64 = extra_bit ? prod_hi : ((prod_hi << 1) | (prod_lo >> 63));\n"
+"        int final_exp = crt.M_exp - 1 - lz + extra_bit + eA + eB - 2 * (B_BITS - 1);\n"
+"        ulong mant53 = (top64 + (1UL << 10)) >> 11;\n"
+"        if (mant53 >= (1UL << 53)) { mant53 >>= 1; final_exp += 1; }\n"
+"        int biased_exp = final_exp + 1023;\n"
+"        if (biased_exp <= 0) continue;\n"
+"        ulong neg_val;\n"
+"        if (biased_exp >= 2047) neg_val = ((sign_bit ^ 1UL) << 63) | (0x7FFUL << 52);\n"
+"        else neg_val = ((sign_bit ^ 1UL) << 63) | (ulong(biased_exp) << 52) | (mant53 & 0x000FFFFFFFFFFFFFUL);\n"
+"        size_t d_idx = size_t(col) * size_t(ldc) + size_t(row);\n"
+"        D_u64[d_idx] = fp64_add_u64(D_u64[d_idx], neg_val);\n"
+"    }\n"
+"}\n"
+"kernel void crt_sub_cidx_cap(device const int *C_i32 [[buffer(0)]],\n"
+"                             device const int *expA [[buffer(1)]],\n"
+"                             device const int *expB [[buffer(2)]],\n"
+"                             device ulong *D_u64 [[buffer(3)]],\n"
+"                             device const int *cidx [[buffer(4)]],\n"
+"                             constant MetalCRT &crt [[buffer(5)]],\n"
+"                             constant int &M [[buffer(6)]],\n"
+"                             constant int &N [[buffer(7)]],\n"
+"                             constant int &ldc [[buffer(8)]],\n"
+"                             constant int &B_BITS [[buffer(9)]],\n"
+"                             uint gid [[thread_position_in_grid]],\n"
+"                             uint gsz [[threads_per_grid]]) {\n"
+"    size_t total = size_t(M) * size_t(N);\n"
+"    for (size_t idx = size_t(gid); idx < total; idx += size_t(gsz)) {\n"
+"        int row = int(idx / size_t(N)), col = int(idx - size_t(row) * size_t(N));\n"
+"        int eA = expA[row], eB = expB[col];\n"
+"        if (eA <= -1500 || eB <= -1500) continue;\n"
+"        device const int *base = C_i32 + idx;\n"
+"        ulong acc_lo = 0UL, acc_hi = 0UL;\n"
+"        crt_acc<256,  0>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<255,  1>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<253,  2>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<251,  3>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<247,  4>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<241,  5>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<239,  6>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<233,  7>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<229,  8>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<227,  9>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<223, 10>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<211, 11>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<199, 12>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<197, 13>(base, total, crt, acc_lo, acc_hi);\n"
+"        crt_acc<193, 14>(base, total, crt, acc_lo, acc_hi);\n"
+"        ulong sign_bit = (acc_hi >> 63);\n"
+"        if (sign_bit) { acc_lo = ~acc_lo + 1UL; acc_hi = ~acc_hi + ulong(acc_lo == 0UL); }\n"
+"        if (acc_hi == 0UL && acc_lo == 0UL) continue;\n"
+"        int lz; ulong norm_hi;\n"
+"        if (acc_hi != 0UL) { lz = int(clz(acc_hi)); norm_hi = (acc_hi << lz) | ((lz > 0) ? (acc_lo >> (64 - lz)) : 0UL); }\n"
+"        else { int lz2 = int(clz(acc_lo)); lz = 64 + lz2; norm_hi = acc_lo << lz2; }\n"
+"        ulong M_norm = (ulong(crt.M_hi) << 32) | ulong(crt.M_lo);\n"
+"        ulong prod_hi = mulhi(norm_hi, M_norm);\n"
+"        ulong prod_lo = norm_hi * M_norm;\n"
+"        int extra_bit = int(prod_hi >> 63);\n"
+"        ulong top64 = extra_bit ? prod_hi : ((prod_hi << 1) | (prod_lo >> 63));\n"
+"        int final_exp = crt.M_exp - 1 - lz + extra_bit + eA + eB - 2 * (B_BITS - 1);\n"
+"        ulong mant53 = (top64 + (1UL << 10)) >> 11;\n"
+"        if (mant53 >= (1UL << 53)) { mant53 >>= 1; final_exp += 1; }\n"
+"        int biased_exp = final_exp + 1023;\n"
+"        if (biased_exp <= 0) continue;\n"
+"        ulong neg_val;\n"
+"        if (biased_exp >= 2047) neg_val = ((sign_bit ^ 1UL) << 63) | (0x7FFUL << 52);\n"
+"        else neg_val = ((sign_bit ^ 1UL) << 63) | (ulong(biased_exp) << 52) | (mant53 & 0x000FFFFFFFFFFFFFUL);\n"
+"        size_t d_idx = size_t(cidx[col]) * size_t(ldc) + size_t(row);\n"
+"        D_u64[d_idx] = fp64_add_u64(D_u64[d_idx], neg_val);\n"
+"    }\n"
 "}\n" ;
 
 static int klu_mtl_init_once (void)
@@ -604,6 +763,19 @@ static int klu_mtl_init_once (void)
     g_klu_mtl.available = 0 ;
 
     if (getenv ("NGSPICE_NO_APPLE_METAL_KLU") != NULL) return 0 ;
+    {
+        const char *egc = getenv ("NGSPICE_METAL_MAX_GPU_CORES") ;
+        if (egc != NULL && egc [0] != '\0')
+        {
+            int gc = atoi (egc) ;
+            if (gc <= 0) return 0 ;
+            g_klu_mtl.max_gpu_cores = (gc < 12) ? gc : 0 ;
+        }
+        else
+        {
+            g_klu_mtl.max_gpu_cores = 0 ;
+        }
+    }
 
     void *lib_f = dlopen ("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY) ;
     void *lib_m = dlopen ("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY) ;
@@ -654,15 +826,17 @@ static int klu_mtl_init_once (void)
         return 0 ;
     }
 
-    const char *knames [7] = {
+    const char *knames [10] = {
         "quant_A_colmajor", "quant_B_colmajor_T", "quant_B_kidx_T", "quant_B_kidx_cidx_T",
-        "mm_i8_NT", "crt_sub_colmajor", "crt_sub_cidx"
+        "mm_i8_NT", "mm_i8_NT_cap",
+        "crt_sub_colmajor", "crt_sub_colmajor_cap",
+        "crt_sub_cidx", "crt_sub_cidx_cap"
     } ;
-    id psos [7] = { nil, nil, nil, nil, nil, nil, nil } ;
+    id psos [10] = { nil, nil, nil, nil, nil, nil, nil, nil, nil, nil } ;
     SEL sel_newFn = g_klu_mtl.reg_name ("newFunctionWithName:") ;
     SEL sel_newPso = g_klu_mtl.reg_name ("newComputePipelineStateWithFunction:error:") ;
     SEL sel_rel = g_klu_mtl.reg_name ("release") ;
-    for (int i = 0 ; i < 7 ; i++)
+    for (int i = 0 ; i < 10 ; i++)
     {
         id nsn = ((id (*)(Class, SEL, const char *)) g_klu_mtl.msg_send) (
             cls_NSString, g_klu_mtl.reg_name ("stringWithUTF8String:"), knames [i]) ;
@@ -675,9 +849,11 @@ static int klu_mtl_init_once (void)
         }
     }
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (lib, sel_rel) ;
-    if (!psos [0] || !psos [1] || !psos [2] || !psos [3] || !psos [4] || !psos [5] || !psos [6])
+    int all_ok = 1 ;
+    for (int i = 0 ; i < 10 ; i++) if (!psos [i]) all_ok = 0 ;
+    if (!all_ok)
     {
-        for (int i = 0 ; i < 7 ; i++)
+        for (int i = 0 ; i < 10 ; i++)
             if (psos [i]) ((void (*)(id, SEL)) g_klu_mtl.msg_send) (psos [i], sel_rel) ;
         g_klu_mtl.pool_pop (pool) ;
         return 0 ;
@@ -686,20 +862,23 @@ static int klu_mtl_init_once (void)
     id queue = ((id (*)(id, SEL)) g_klu_mtl.msg_send) (dev, g_klu_mtl.reg_name ("newCommandQueue")) ;
     if (!queue)
     {
-        for (int i = 0 ; i < 7 ; i++) ((void (*)(id, SEL)) g_klu_mtl.msg_send) (psos [i], sel_rel) ;
+        for (int i = 0 ; i < 10 ; i++) ((void (*)(id, SEL)) g_klu_mtl.msg_send) (psos [i], sel_rel) ;
         g_klu_mtl.pool_pop (pool) ;
         return 0 ;
     }
 
-    g_klu_mtl.dev          = dev ;
-    g_klu_mtl.queue        = queue ;
-    g_klu_mtl.pso_qa       = psos [0] ;
-    g_klu_mtl.pso_qb       = psos [1] ;
-    g_klu_mtl.pso_qb_kidx  = psos [2] ;
-    g_klu_mtl.pso_qb_kc    = psos [3] ;
-    g_klu_mtl.pso_mm       = psos [4] ;
-    g_klu_mtl.pso_crt      = psos [5] ;
-    g_klu_mtl.pso_crt_cidx = psos [6] ;
+    g_klu_mtl.dev              = dev ;
+    g_klu_mtl.queue            = queue ;
+    g_klu_mtl.pso_qa           = psos [0] ;
+    g_klu_mtl.pso_qb           = psos [1] ;
+    g_klu_mtl.pso_qb_kidx      = psos [2] ;
+    g_klu_mtl.pso_qb_kc        = psos [3] ;
+    g_klu_mtl.pso_mm           = psos [4] ;
+    g_klu_mtl.pso_mm_cap       = psos [5] ;
+    g_klu_mtl.pso_crt          = psos [6] ;
+    g_klu_mtl.pso_crt_cap      = psos [7] ;
+    g_klu_mtl.pso_crt_cidx     = psos [8] ;
+    g_klu_mtl.pso_crt_cidx_cap = psos [9] ;
     klu_mtl_build_crt (&g_klu_mtl.crt) ;
 
     g_klu_mtl.sel_release     = g_klu_mtl.reg_name ("release") ;
@@ -820,6 +999,71 @@ static inline void klu_mtl_enc_dispatch_thr (id enc, KLUMTLSize g, KLUMTLSize t)
     ((void (*)(id, SEL, KLUMTLSize, KLUMTLSize)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_dispatchThr, g, t) ;
 }
 
+static inline int klu_metal_gpu_cores (void)
+{
+    return (g_klu_mtl.max_gpu_cores > 0) ? g_klu_mtl.max_gpu_cores : 12 ;
+}
+
+static inline unsigned long klu_mtl_cap_tgs (int natural_tgs)
+{
+    int cap = g_klu_mtl.max_gpu_cores ;
+    if (cap > 0 && natural_tgs > cap) return (unsigned long) cap ;
+    return (unsigned long) natural_tgs ;
+}
+
+static inline void klu_mtl_dispatch_mm (id enc, KLUMetalCtx *ctx, int M, int N, int K)
+{
+    int cap = g_klu_mtl.max_gpu_cores ;
+    klu_mtl_enc_set_pso (enc, (cap > 0) ? g_klu_mtl.pso_mm_cap : g_klu_mtl.pso_mm) ;
+    klu_mtl_enc_set_buf (enc, ctx->buf_Ai8, 0, 0) ;
+    klu_mtl_enc_set_buf (enc, ctx->buf_Bi8, 0, 1) ;
+    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 2) ;
+    klu_mtl_enc_set_bytes (enc, &M, 4, 3) ;
+    klu_mtl_enc_set_bytes (enc, &N, 4, 4) ;
+    klu_mtl_enc_set_bytes (enc, &K, 4, 5) ;
+    if (cap > 0)
+    {
+        KLUMTLSize gm = { (unsigned long) cap, 1, 1 } ;
+        KLUMTLSize tm_cap = { 512, 1, 1 } ;
+        klu_mtl_enc_dispatch_tg (enc, gm, tm_cap) ;
+    }
+    else
+    {
+        KLUMTLSize gm = { (unsigned long) ((N + 127) / 128), (unsigned long) ((M + 63) / 64), KLU_MTL_P_MOD } ;
+        KLUMTLSize tm = { 128, 1, 1 } ;
+        klu_mtl_enc_dispatch_tg (enc, gm, tm) ;
+    }
+}
+
+static inline void klu_mtl_dispatch_crt
+(
+    id enc, KLUMetalCtx *ctx, id dst_buf, size_t offD,
+    int M, int N, int ldc, int B_BITS
+)
+{
+    int cap = g_klu_mtl.max_gpu_cores ;
+    klu_mtl_enc_set_pso (enc, (cap > 0) ? g_klu_mtl.pso_crt_cap : g_klu_mtl.pso_crt) ;
+    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 0) ;
+    klu_mtl_enc_set_buf (enc, ctx->buf_expA, 0, 1) ;
+    klu_mtl_enc_set_buf (enc, ctx->buf_expB, 0, 2) ;
+    klu_mtl_enc_set_buf (enc, dst_buf, offD, 3) ;
+    klu_mtl_enc_set_bytes (enc, &g_klu_mtl.crt, sizeof (KLUMetalCRT), 4) ;
+    klu_mtl_enc_set_bytes (enc, &M, 4, 5) ;
+    klu_mtl_enc_set_bytes (enc, &N, 4, 6) ;
+    klu_mtl_enc_set_bytes (enc, &ldc, 4, 7) ;
+    klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 8) ;
+    if (cap > 0)
+    {
+        KLUMTLSize gc = { (unsigned long) cap, 1, 1 }, tc = { 512, 1, 1 } ;
+        klu_mtl_enc_dispatch_tg (enc, gc, tc) ;
+    }
+    else
+    {
+        KLUMTLSize gc = { (unsigned long) N, (unsigned long) M, 1 }, tc = { 16, 16, 1 } ;
+        klu_mtl_enc_dispatch_thr (enc, gc, tc) ;
+    }
+}
+
 /* Async Stage 0: Quantize L21_dense(M x K, col-major lda=M) into private buf_Ai8/buf_expA */
 static void klu_metal_quant_L21_async (KLUMetalCtx *ctx, int M, int K, int lda, int B_BITS)
 {
@@ -834,7 +1078,7 @@ static void klu_metal_quant_L21_async (KLUMetalCtx *ctx, int M, int K, int lda, 
     klu_mtl_enc_set_bytes (enc, &K, 4, 4) ;
     klu_mtl_enc_set_bytes (enc, &lda, 4, 5) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 6) ;
-    KLUMTLSize g = { (unsigned long) M, 1, 1 }, t = { 128, 1, 1 } ;
+    KLUMTLSize g = { klu_mtl_cap_tgs (M), 1, 1 }, t = { 128, 1, 1 } ;
     klu_mtl_enc_dispatch_tg (enc, g, t) ;
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_endEnc) ;
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (cb, g_klu_mtl.sel_commit) ;
@@ -865,32 +1109,11 @@ static void *klu_metal_gemm_sub_Dprev_async
     klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 4) ;
     klu_mtl_enc_set_bytes (enc, &ldb_u12, 4, 5) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 6) ;
-    KLUMTLSize gb = { (unsigned long) nb_cols, 1, 1 }, tb = { 128, 1, 1 } ;
+    KLUMTLSize gb = { klu_mtl_cap_tgs (nb_cols), 1, 1 }, tb = { 128, 1, 1 } ;
     klu_mtl_enc_dispatch_tg (enc, gb, tb) ;
 
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_mm) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ai8, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Bi8, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 2) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 3) ;
-    klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 4) ;
-    klu_mtl_enc_set_bytes (enc, &K, 4, 5) ;
-    KLUMTLSize gm = { (unsigned long) ((nb_cols + 127) / 128), (unsigned long) ((M + 63) / 64), KLU_MTL_P_MOD } ;
-    KLUMTLSize tm = { 128, 1, 1 } ;
-    klu_mtl_enc_dispatch_tg (enc, gm, tm) ;
-
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_crt) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_expA, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_expB, 0, 2) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Dprev, offD, 3) ;
-    klu_mtl_enc_set_bytes (enc, &g_klu_mtl.crt, sizeof (KLUMetalCRT), 4) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 5) ;
-    klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 6) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 7) ;
-    klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 8) ;
-    KLUMTLSize gc = { (unsigned long) nb_cols, (unsigned long) M, 1 }, tc = { 16, 16, 1 } ;
-    klu_mtl_enc_dispatch_thr (enc, gc, tc) ;
+    klu_mtl_dispatch_mm (enc, ctx, M, nb_cols, K) ;
+    klu_mtl_dispatch_crt (enc, ctx, ctx->buf_Dprev, offD, M, nb_cols, M, B_BITS) ;
 
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_endEnc) ;
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (cb, g_klu_mtl.sel_commit) ;
@@ -927,32 +1150,11 @@ static void *klu_metal_gemm_sub_Dprev_kidx_async
     klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 5) ;
     klu_mtl_enc_set_bytes (enc, &ldb_u12, 4, 6) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 7) ;
-    KLUMTLSize gb = { (unsigned long) nb_cols, 1, 1 }, tb = { 128, 1, 1 } ;
+    KLUMTLSize gb = { klu_mtl_cap_tgs (nb_cols), 1, 1 }, tb = { 128, 1, 1 } ;
     klu_mtl_enc_dispatch_tg (enc, gb, tb) ;
 
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_mm) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ai8, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Bi8, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 2) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 3) ;
-    klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 4) ;
-    klu_mtl_enc_set_bytes (enc, &K, 4, 5) ;
-    KLUMTLSize gm = { (unsigned long) ((nb_cols + 127) / 128), (unsigned long) ((M + 63) / 64), KLU_MTL_P_MOD } ;
-    KLUMTLSize tm = { 128, 1, 1 } ;
-    klu_mtl_enc_dispatch_tg (enc, gm, tm) ;
-
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_crt) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_expA, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_expB, 0, 2) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Dprev, offD, 3) ;
-    klu_mtl_enc_set_bytes (enc, &g_klu_mtl.crt, sizeof (KLUMetalCRT), 4) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 5) ;
-    klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 6) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 7) ;
-    klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 8) ;
-    KLUMTLSize gc = { (unsigned long) nb_cols, (unsigned long) M, 1 }, tc = { 16, 16, 1 } ;
-    klu_mtl_enc_dispatch_thr (enc, gc, tc) ;
+    klu_mtl_dispatch_mm (enc, ctx, M, nb_cols, K) ;
+    klu_mtl_dispatch_crt (enc, ctx, ctx->buf_Dprev, offD, M, nb_cols, M, B_BITS) ;
 
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_endEnc) ;
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (cb, g_klu_mtl.sel_commit) ;
@@ -996,21 +1198,13 @@ static void *klu_metal_gemm_sub_Dprev_kidx_cidx_async
     klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 6) ;
     klu_mtl_enc_set_bytes (enc, &ldb_u12, 4, 7) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 8) ;
-    KLUMTLSize gb = { (unsigned long) nb_cols, 1, 1 }, tb = { 128, 1, 1 } ;
+    KLUMTLSize gb = { klu_mtl_cap_tgs (nb_cols), 1, 1 }, tb = { 128, 1, 1 } ;
     klu_mtl_enc_dispatch_tg (enc, gb, tb) ;
 
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_mm) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ai8, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Bi8, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 2) ;
-    klu_mtl_enc_set_bytes (enc, &M, 4, 3) ;
-    klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 4) ;
-    klu_mtl_enc_set_bytes (enc, &K, 4, 5) ;
-    KLUMTLSize gm = { (unsigned long) ((nb_cols + 127) / 128), (unsigned long) ((M + 63) / 64), KLU_MTL_P_MOD } ;
-    KLUMTLSize tm = { 128, 1, 1 } ;
-    klu_mtl_enc_dispatch_tg (enc, gm, tm) ;
+    klu_mtl_dispatch_mm (enc, ctx, M, nb_cols, K) ;
 
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_crt_cidx) ;
+    int cap = g_klu_mtl.max_gpu_cores ;
+    klu_mtl_enc_set_pso (enc, (cap > 0) ? g_klu_mtl.pso_crt_cidx_cap : g_klu_mtl.pso_crt_cidx) ;
     klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 0) ;
     klu_mtl_enc_set_buf (enc, ctx->buf_expA, 0, 1) ;
     klu_mtl_enc_set_buf (enc, ctx->buf_expB, 0, 2) ;
@@ -1021,8 +1215,16 @@ static void *klu_metal_gemm_sub_Dprev_kidx_cidx_async
     klu_mtl_enc_set_bytes (enc, &nb_cols, 4, 7) ;
     klu_mtl_enc_set_bytes (enc, &M, 4, 8) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 9) ;
-    KLUMTLSize gc = { (unsigned long) nb_cols, (unsigned long) M, 1 }, tc = { 16, 16, 1 } ;
-    klu_mtl_enc_dispatch_thr (enc, gc, tc) ;
+    if (cap > 0)
+    {
+        KLUMTLSize gc = { (unsigned long) cap, 1, 1 }, tc = { 512, 1, 1 } ;
+        klu_mtl_enc_dispatch_tg (enc, gc, tc) ;
+    }
+    else
+    {
+        KLUMTLSize gc = { (unsigned long) nb_cols, (unsigned long) M, 1 }, tc = { 16, 16, 1 } ;
+        klu_mtl_enc_dispatch_thr (enc, gc, tc) ;
+    }
 
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_endEnc) ;
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (cb, g_klu_mtl.sel_commit) ;
@@ -1053,7 +1255,7 @@ static void klu_metal_lu_quantA_async
     klu_mtl_enc_set_bytes (enc, &kb, 4, 4) ;
     klu_mtl_enc_set_bytes (enc, &S, 4, 5) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 6) ;
-    KLUMTLSize ga = { (unsigned long) rem, 1, 1 }, ta = { 128, 1, 1 } ;
+    KLUMTLSize ga = { klu_mtl_cap_tgs (rem), 1, 1 }, ta = { 128, 1, 1 } ;
     klu_mtl_enc_dispatch_tg (enc, ga, ta) ;
 
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_endEnc) ;
@@ -1086,32 +1288,11 @@ static void *klu_metal_lu_trail_stage2_async
     klu_mtl_enc_set_bytes (enc, &gpu_cols, 4, 4) ;
     klu_mtl_enc_set_bytes (enc, &S, 4, 5) ;
     klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 6) ;
-    KLUMTLSize gb = { (unsigned long) gpu_cols, 1, 1 }, tb = { 128, 1, 1 } ;
+    KLUMTLSize gb = { klu_mtl_cap_tgs (gpu_cols), 1, 1 }, tb = { 128, 1, 1 } ;
     klu_mtl_enc_dispatch_tg (enc, gb, tb) ;
 
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_mm) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ai8, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Bi8, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 2) ;
-    klu_mtl_enc_set_bytes (enc, &rem, 4, 3) ;
-    klu_mtl_enc_set_bytes (enc, &gpu_cols, 4, 4) ;
-    klu_mtl_enc_set_bytes (enc, &kb, 4, 5) ;
-    KLUMTLSize gm = { (unsigned long) ((gpu_cols + 127) / 128), (unsigned long) ((rem + 63) / 64), KLU_MTL_P_MOD } ;
-    KLUMTLSize tm = { 128, 1, 1 } ;
-    klu_mtl_enc_dispatch_tg (enc, gm, tm) ;
-
-    klu_mtl_enc_set_pso (enc, g_klu_mtl.pso_crt) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_Ci32, 0, 0) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_expA, 0, 1) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_expB, 0, 2) ;
-    klu_mtl_enc_set_buf (enc, ctx->buf_D, offC, 3) ;
-    klu_mtl_enc_set_bytes (enc, &g_klu_mtl.crt, sizeof (KLUMetalCRT), 4) ;
-    klu_mtl_enc_set_bytes (enc, &rem, 4, 5) ;
-    klu_mtl_enc_set_bytes (enc, &gpu_cols, 4, 6) ;
-    klu_mtl_enc_set_bytes (enc, &S, 4, 7) ;
-    klu_mtl_enc_set_bytes (enc, &B_BITS, 4, 8) ;
-    KLUMTLSize gc = { (unsigned long) gpu_cols, (unsigned long) rem, 1 }, tc = { 16, 16, 1 } ;
-    klu_mtl_enc_dispatch_thr (enc, gc, tc) ;
+    klu_mtl_dispatch_mm (enc, ctx, rem, gpu_cols, kb) ;
+    klu_mtl_dispatch_crt (enc, ctx, ctx->buf_D, offC, rem, gpu_cols, S, B_BITS) ;
 
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (enc, g_klu_mtl.sel_endEnc) ;
     ((void (*)(id, SEL)) g_klu_mtl.msg_send) (cb, g_klu_mtl.sel_commit) ;
