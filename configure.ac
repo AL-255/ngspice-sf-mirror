@@ -1383,6 +1383,54 @@ else
     AC_MSG_RESULT([Apple Silicon / ARM64 NEON optimizations (NGSPICE_OPT_APPLE): auto])
 fi
 
+# Apple Silicon ARMv9.2+ SME2 optimizations (M4 / M5 / M6+, default: auto-detect SME2)
+AC_ARG_ENABLE([opt-apple-sme2],
+    [AS_HELP_STRING([--enable-opt-apple-sme2],
+        [Enable Apple Silicon ARMv9.2+ SME2 FMOPA optimizations (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple_sme2=auto])
+if test "x$enable_opt_apple_sme2" = xyes ; then
+    AC_DEFINE([CONFIG_OPT_APPLE_SME2], [1], [Enable Apple Silicon SME2 FMOPA optimizations])
+    AC_MSG_RESULT([Apple Silicon SME2 optimizations (NGSPICE_OPT_APPLE_SME2) enabled])
+elif test "x$enable_opt_apple_sme2" = xno ; then
+    AC_DEFINE([CONFIG_OPT_APPLE_SME2], [0], [Disable Apple Silicon SME2 FMOPA optimizations])
+    AC_MSG_RESULT([Apple Silicon SME2 optimizations (NGSPICE_OPT_APPLE_SME2) disabled])
+else
+    AC_MSG_RESULT([Apple Silicon SME2 optimizations (NGSPICE_OPT_APPLE_SME2): auto])
+fi
+
+# Apple Silicon M5+ ISA optimizations (default: auto)
+AC_ARG_ENABLE([opt-apple-m5],
+    [AS_HELP_STRING([--enable-opt-apple-m5],
+        [Enable Apple Silicon M5+ ISA optimizations (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple_m5=auto])
+if test "x$enable_opt_apple_m5" = xyes ; then
+    AC_DEFINE([CONFIG_OPT_APPLE_M5], [1], [Enable Apple Silicon M5+ ISA optimizations])
+    AC_MSG_RESULT([Apple Silicon M5+ optimizations (NGSPICE_OPT_APPLE_M5) enabled])
+elif test "x$enable_opt_apple_m5" = xno ; then
+    AC_DEFINE([CONFIG_OPT_APPLE_M5], [0], [Disable Apple Silicon M5+ ISA optimizations])
+    AC_MSG_RESULT([Apple Silicon M5+ optimizations (NGSPICE_OPT_APPLE_M5) disabled])
+else
+    AC_MSG_RESULT([Apple Silicon M5+ optimizations (NGSPICE_OPT_APPLE_M5): auto])
+fi
+
+# Apple Silicon M6+ ISA optimizations (default: auto)
+AC_ARG_ENABLE([opt-apple-m6],
+    [AS_HELP_STRING([--enable-opt-apple-m6],
+        [Enable Apple Silicon M6+ ISA optimizations (yes|no|auto, default: auto)])],
+    [],
+    [enable_opt_apple_m6=auto])
+if test "x$enable_opt_apple_m6" = xyes ; then
+    AC_DEFINE([CONFIG_OPT_APPLE_M6], [1], [Enable Apple Silicon M6+ ISA optimizations])
+    AC_MSG_RESULT([Apple Silicon M6+ optimizations (NGSPICE_OPT_APPLE_M6) enabled])
+elif test "x$enable_opt_apple_m6" = xno ; then
+    AC_DEFINE([CONFIG_OPT_APPLE_M6], [0], [Disable Apple Silicon M6+ ISA optimizations])
+    AC_MSG_RESULT([Apple Silicon M6+ optimizations (NGSPICE_OPT_APPLE_M6) disabled])
+else
+    AC_MSG_RESULT([Apple Silicon M6+ optimizations (NGSPICE_OPT_APPLE_M6): auto])
+fi
+
 # Output Files
 # ------------
 

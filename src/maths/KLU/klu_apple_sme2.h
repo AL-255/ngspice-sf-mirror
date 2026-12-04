@@ -16,7 +16,9 @@
 #ifndef KLU_APPLE_SME2_H
 #define KLU_APPLE_SME2_H
 
-#if defined(__APPLE__) && defined(__ARM_FEATURE_SME2) && defined(__ARM_FEATURE_LOCALLY_STREAMING) && \
+#include "ngspice/opt_config.h"
+
+#if NGSPICE_OPT_APPLE_SME2 && defined(__APPLE__) && defined(__ARM_FEATURE_SME2) && defined(__ARM_FEATURE_LOCALLY_STREAMING) && \
     !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
 
 #define KLU_HAVE_APPLE_SME2 1
