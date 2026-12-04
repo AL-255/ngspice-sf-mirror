@@ -1542,7 +1542,8 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
     }
 
     int ir_t = omp_get_max_threads () ;
-    if (ir_t > 32) ir_t = 32 ;
+    int ir_cap = (ir_t > 64 && cc->n_bands >= 64) ? 64 : 32 ;
+    if (ir_t > ir_cap) ir_t = ir_cap ;
     if (ir_t < 1) ir_t = 1 ;
 
     double * restrict b_sv = cc->b_save ;
@@ -1685,7 +1686,8 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             }
             else
             {
-                if (chord_t > 32) chord_t = 32 ;
+                int chord_cap = (max_t > 64 && cc->n_bands >= 64) ? 64 : 32 ;
+                if (chord_t > chord_cap) chord_t = chord_cap ;
             }
 
             if (km->KLUmatrixIdentityMap < 0)

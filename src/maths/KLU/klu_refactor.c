@@ -3101,7 +3101,8 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                 }
                 else if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
                 else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
-                else if (eff_t > 64) eff_t = 64 ;
+                else if (ps->total_work < 4000000000LL && eff_t > 64) eff_t = 64 ;
+                else if (eff_t > 128) eff_t = 128 ;
                 return klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
                     Common, ps, eff_t, use_partial, inc_disabled, partial_disabled) ;
             }
