@@ -270,7 +270,7 @@ static const BSIM4Avx512Block *B4P(AvxF32ReadyBlocks) = NULL;
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
-    const int want_f32 = (ckt->CKTexpFast != 0);
+    const int want_f32 = (ckt->CKTexpFast != 0 && head->B4P(InstCount) >= 8192);
     double *ax = NULL;
     unsigned int nz = 0;
 #ifdef KLU
@@ -3395,7 +3395,7 @@ B4P(evalAvxRangeList)(
     /* Use 16-wide fp32 on normal transient NR steps (iter < 4, dt >= ~1 ps -> ag0 <= 1.5e12);
      * automatically polish in exact fp64 on sub-ps breakpoint seed steps or NR iter >= 4! */
     const int use_f32x16 = (!dc_only && !need_aos && ckt->CKTexpFast != 0 &&
-                            f32_allow && blocks != NULL &&
+                            nBlocks >= 1024 && f32_allow && blocks != NULL &&
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_step_iter < 4 && ckt->CKTag[0] <= 1.5e12);
     const double eff_vtol = (use_f32x16 && vtol > 0.0 && vtol < 1.0e-5) ? 1.0e-5 : vtol;
@@ -4025,7 +4025,7 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         act_list = lat->activeList;
         n_iter = lat->nActive;
     }
-    const int use_curv_cv = (ckt->CKTexpFast != 0 && B4P(isAvxEligibleTran)(ckt));
+    const int use_curv_cv = (ckt->CKTexpFast != 0 && nBlocks >= 1024 && B4P(isAvxEligibleTran)(ckt));
     for (int ii = 0; ii < n_iter; ii++) {
         int bi = act_list ? act_list[ii] : ii;
         const BSIM4Avx512Dyn *d = &dyn[bi];
