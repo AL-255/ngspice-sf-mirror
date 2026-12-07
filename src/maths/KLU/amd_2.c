@@ -16,6 +16,11 @@
 
 #include "amd_internal.h"
 
+#if !defined(DLONG)
+__thread const unsigned char *klu_amd_nl_mask = NULL ;
+__thread int klu_amd_nl_bias = 0 ;
+#endif
+
 /* ========================================================================= */
 /* === clear_flag ========================================================== */
 /* ========================================================================= */
@@ -636,6 +641,16 @@ GLOBAL void AMD_2
     /* --------------------------------------------------------------------- */
 
     ndense = 0 ;
+#if !defined(DLONG)
+    const unsigned char *is_nl = klu_amd_nl_mask ;
+    Int nl_bias = (is_nl != NULL && klu_amd_nl_bias > 0) ? (Int) klu_amd_nl_bias : 0 ;
+    Int *Bucket = (nl_bias > 0) ? (Int *) malloc ((size_t) n * sizeof (Int)) : NULL ;
+    if (Bucket == NULL)
+    {
+        is_nl = NULL ;
+        nl_bias = 0 ;
+    }
+#endif
 
     for (i = 0 ; i < n ; i++)
     {
@@ -681,12 +696,19 @@ GLOBAL void AMD_2
 	    /* -------------------------------------------------------------
 	     * place i in the degree list corresponding to its degree
 	     * ------------------------------------------------------------- */
-
-	    inext = Head [deg] ;
-	    ASSERT (inext >= EMPTY && inext < n) ;
-	    if (inext != EMPTY) Last [inext] = i ;
-	    Next [i] = inext ;
-	    Head [deg] = i ;
+	    {
+		Int bdeg = deg ;
+#if !defined(DLONG)
+		if (nl_bias > 0 && is_nl [i] && deg <= 14)
+		    bdeg = MIN (n - 1, deg + nl_bias) ;
+		if (Bucket != NULL) Bucket [i] = bdeg ;
+#endif
+		inext = Head [bdeg] ;
+		ASSERT (inext >= EMPTY && inext < n) ;
+		if (inext != EMPTY) Last [inext] = i ;
+		Next [i] = inext ;
+		Head [bdeg] = i ;
+	    }
 
 	}
     }
@@ -806,7 +828,11 @@ GLOBAL void AMD_2
 		    {
 			/* i is at the head of the degree list */
 			ASSERT (Degree [i] >= 0 && Degree [i] < n) ;
+#if !defined(DLONG)
+			Head [(Bucket != NULL) ? Bucket [i] : Degree [i]] = inext ;
+#else
 			Head [Degree [i]] = inext ;
+#endif
 		    }
 		}
 	    }
@@ -965,7 +991,11 @@ GLOBAL void AMD_2
 			{
 			    /* i is at the head of the degree list */
 			    ASSERT (Degree [i] >= 0 && Degree [i] < n) ;
+#if !defined(DLONG)
+			    Head [(Bucket != NULL) ? Bucket [i] : Degree [i]] = inext ;
+#else
 			    Head [Degree [i]] = inext ;
+#endif
 			}
 		    }
 		}
@@ -1387,6 +1417,9 @@ GLOBAL void AMD_2
 			ASSERT (Len [j] >= 0 && Elen [j] >= 0) ;
 			ASSERT (Pe [j] >= 0 && Pe [j] < iwlen) ;
 			ok = (Len [j] == ln) && (Elen [j] == eln) ;
+#if !defined(DLONG)
+			if (ok && is_nl != NULL && is_nl [i] != is_nl [j]) ok = 0 ;
+#endif
 			/* skip the first element in the list (me) */
 			for (p = Pe [j] + 1 ; ok && p <= Pe [j] + ln - 1 ; p++)
 			{
@@ -1466,20 +1499,27 @@ GLOBAL void AMD_2
 		/* --------------------------------------------------------- */
 		/* place the supervariable at the head of the degree list */
 		/* --------------------------------------------------------- */
+		{
+		    Int bdeg = deg ;
+#if !defined(DLONG)
+		    if (nl_bias > 0 && is_nl [i] && deg <= 14)
+			bdeg = MIN (n - 1, deg + nl_bias) ;
+		    if (Bucket != NULL) Bucket [i] = bdeg ;
+#endif
+		    inext = Head [bdeg] ;
+		    ASSERT (inext >= EMPTY && inext < n) ;
+		    if (inext != EMPTY) Last [inext] = i ;
+		    Next [i] = inext ;
+		    Last [i] = EMPTY ;
+		    Head [bdeg] = i ;
 
-		inext = Head [deg] ;
-		ASSERT (inext >= EMPTY && inext < n) ;
-		if (inext != EMPTY) Last [inext] = i ;
-		Next [i] = inext ;
-		Last [i] = EMPTY ;
-		Head [deg] = i ;
+		    /* ----------------------------------------------------- */
+		    /* save the new degree, and find the minimum degree */
+		    /* ----------------------------------------------------- */
 
-		/* --------------------------------------------------------- */
-		/* save the new degree, and find the minimum degree */
-		/* --------------------------------------------------------- */
-
-		mindeg = MIN (mindeg, deg) ;
-		Degree [i] = deg ;
+		    mindeg = MIN (mindeg, bdeg) ;
+		    Degree [i] = deg ;
+		}
 
 		/* --------------------------------------------------------- */
 		/* place the supervariable in the element pattern */
@@ -1555,6 +1595,9 @@ GLOBAL void AMD_2
 /* ========================================================================= */
 /* DONE SELECTING PIVOTS */
 /* ========================================================================= */
+#if !defined(DLONG)
+    free (Bucket) ;
+#endif
 
     if (Info != (double *) NULL)
     {

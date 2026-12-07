@@ -1,19 +1,21 @@
 /* ========================================================================== */
 /* === klu_jit_x64.h ======================================================== */
 /* ========================================================================== */
-/* Runtime x86-64 Machine-Code "Matrix Compiler" for KLU:
+/* Runtime x86-64 Machine-Code "Matrix Compiler" (Wave 2) for KLU:
  *   - Post-first-refactor sparsity-specific x86-64 AVX2/FMA3 machine-code
- *     generator (mmap RW -> mprotect PROT_READ|PROT_EXEC).
- *   - Guarded Dead-Fill Pruning (algebraic reachability over active A entries,
- *     with O(K) zero-guard check & automatic one-time re-JIT if a dormant MNA
- *     stamp ever wakes up).
- *   - Register-promoted & 2/4-wide packed SIMD branchless sparse LU
- *     factorization directly inside a contiguous L2-resident lu_val[] buffer,
- *     partitioned into <= 128 topological DAG units for instant incremental
- *     dirty-unit skipping on same-timestep NR iterations.
- *   - Branchless unrolled SpTRSV (forward L + fused backward U + BTF Off)
- *     with 8-column AVX2 Active-RHS cache-line skipping and precomputed
- *     reciprocal pivots (1.0 / U_kk), plus single-pass fused SMPsolve permute.
+ *     generator (mmap RW -> mprotect PROT_READ|PROT_EXEC, up to 32 MiB).
+ *   - Flop-guarded Linear-First AMD Symbolic Re-Analysis: identifies passive
+ *     G + ag0*C subnetworks from KLUmatrixAxResConst / KLUmatrixAxCapUnit and
+ *     eliminates low-degree passive RC nodes first into a pure-linear DAG
+ *     prefix (Layer 0).
+ *   - Two-Layer Topological Code Split (layer0_fn + layer1_fn) + Transitive-
+ *     Reduced Column DAG + 2-Level (64-col word + 1-col shrq/jnc) Dirty
+ *     Bitmask Skipping + Direct C-side Off/Singleton updates: skips 100% of
+ *     Layer 0 passive RC columns (0 cycles, 0 I-cache touches) on same-ag0
+ *     Newton iterations & constant-dt steps, plus quiescent Layer 1 subtrees.
+ *   - Hybrid CSC-L / Row-Major CSR-(U, Off) lu_val[] layout + L1d-resident
+ *     col_scratch (%rdx disp8) + dual-accumulator row-dot `jit_sptrsv` +
+ *     single-pass fused `SMPsolve`.
  */
 
 #ifndef _KLU_JIT_X64_H
@@ -29,6 +31,20 @@ extern "C" {
 
 #if defined(__x86_64__) && defined(__linux__) && !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL
 #define KLU_JIT_X64_AVAILABLE 1
+
+/* Observe transient passive R+C base vs nonlinear device stamps on KLUmatrix
+ * and perform a one-time flop-guarded Linear-First AMD Symbolic + Numeric
+ * re-order so passive G + ag0*C subnetworks eliminate first into Layer 0. */
+void klu_jit_maybe_reorder_linear_first
+(
+    KLUmatrix *km
+) ;
+
+/* Release any KLUmatrix linear-first tracking entry when KLUmatrix is freed. */
+void klu_jit_forget_km
+(
+    KLUmatrix *km
+) ;
 
 /* Attempt JIT-compiled refactorization.
  * Returns:

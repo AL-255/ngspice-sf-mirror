@@ -787,6 +787,11 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
         if (Matrix->SMPkluMatrix->KLUloadDiagGmin) {
             LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
         }
+#if defined(KLU_JIT_X64_AVAILABLE)
+        if (Gmin == 0.0) {
+            klu_jit_maybe_reorder_linear_first (Matrix->SMPkluMatrix) ;
+        }
+#endif
 
         ret = klu_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAx,
                             Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
@@ -3369,6 +3374,9 @@ SMPdestroy (SMPmatrix *Matrix)
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
 #endif
+#if defined(KLU_JIT_X64_AVAILABLE)
+        klu_jit_forget_km (Matrix->SMPkluMatrix) ;
+#endif
         free (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         free (Matrix->SMPkluMatrix) ;
     } else {
@@ -3418,6 +3426,9 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
 #endif
+#if defined(KLU_JIT_X64_AVAILABLE)
+        klu_jit_forget_km (Matrix->SMPkluMatrix) ;
+#endif
         free (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         free (Matrix->SMPkluMatrix) ;
     } else {
@@ -3440,6 +3451,9 @@ SMPpreOrder (SMPmatrix *Matrix)
           return 0 ;
         }
 
+#if defined(KLU_JIT_X64_AVAILABLE)
+        klu_jit_forget_km (Matrix->SMPkluMatrix) ;
+#endif
         Matrix->SMPkluMatrix->KLUmatrixSymbolic = klu_analyze ((int)Matrix->SMPkluMatrix->KLUmatrixN, Matrix->SMPkluMatrix->KLUmatrixAp,
                                                                Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
