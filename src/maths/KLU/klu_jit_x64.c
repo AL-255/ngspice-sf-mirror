@@ -45,7 +45,8 @@ extern __thread const unsigned char *klu_amd_nl_mask ;
 extern __thread int klu_amd_nl_bias ;
 
 #define KLU_JIT_MAX_CODE_BYTES   ((size_t)32u << 20)
-#define KLU_JIT_MAX_UNITS        128
+#define KLU_JIT_MAX_UNITS        512
+#define KLU_JIT_MASK_WORDS       8
 #define KLU_JIT_HEADER_DOUBLES   8    /* 64-byte header before lu_val[0] */
 #define KLU_JIT_HEADER_FLOATS    16   /* 64-byte header before lu_val_f32[0] */
 
@@ -66,9 +67,8 @@ typedef void (*klu_jit_sptrsv_fn_t)(const void *lu_val, void *X) ;
 
 typedef struct
 {
-    uint64_t lo ;
-    uint64_t hi ;
-} KluMask128 ;
+    uint64_t w [KLU_JIT_MASK_WORDS] ;
+} KluMask512 ;
 
 /* -------------------------------------------------------------------------- */
 /* Growable bytecode buffer + jump patch helpers                              */
@@ -134,6 +134,12 @@ static inline void jb_put_i32 (JitBuf *b, int32_t v)
     if (!jb_ensure (b, 4)) return ;
     memcpy (b->data + b->len, &v, 4) ;
     b->len += 4 ;
+}
+
+static inline void jb_align16 (JitBuf *b)
+{
+    while ((b->len & 15u) != 0 && !b->oom)
+        jb_put (b, 0x90) ;
 }
 
 static inline void jb_align64 (JitBuf *b)
@@ -296,6 +302,8 @@ static inline void emit_vfnmadd213ps_mem (JitBuf *b, int L, int dst, int mul, in
 { emit_vex_mem (b, 2, 0, L, 1, dst, mul, base, disp, 0xAC) ; }
 
 /* Shared control & GP emitters */
+static inline void emit_vmovaps_rr (JitBuf *b, int dst, int src)
+{ emit_vex_reg (b, 1, 0, 0, 0, dst, 0, src, 0x28) ; }
 static inline void emit_vptest256_rr (JitBuf *b, int s1, int s2)
 { emit_vex_reg (b, 2, 0, 1, 1, s1, 0, s2, 0x17) ; }
 static inline void emit_vmovq_rax_xmm (JitBuf *b, int xmm_src)
@@ -500,15 +508,14 @@ typedef struct
     double    cached_inv_rs0 ;
     int       az_prev_valid ;
 
-    /* Zero-branch 128-unit non-interleaved DAG (for Unrolled JIT tier) */
+    /* Zero-branch 512-unit (AVX-512 zmm bitmask) non-interleaved DAG */
     int        n_layer0 ;
     int        n_layer1 ;
     int        n_units ;
     int        n_l0_units ;
-    uint64_t   l0_mask_lo ;
-    uint64_t   l0_mask_hi ;
-    uint8_t   *unit_of_az ;
-    KluMask128 dep_mask [KLU_JIT_MAX_UNITS] ;
+    KluMask512 l0_mask ;
+    uint16_t  *unit_of_az ;
+    KluMask512 dep_mask [KLU_JIT_MAX_UNITS] ;
 
     /* L1i-resident Contiguous-CSC / Flat-CSR Engines */
     int          has_flat_lu ;
@@ -741,12 +748,10 @@ static inline int klu_jit_decide_fp32 (int n, int is_submatrix, int exp_fast)
     if (is_submatrix || n < 64 || g_jit_fp32_mode <= 0) return 0 ;
     if (g_jit_fp32_mode >= 2) return 1 ;
     (void) exp_fast ;
-    /* On VLSI matrices (n >= 10,000, e.g. riscv_picorv32_120ns), LU exceeds L2
-     * and Factor is >70% of total runtime: equilibrated FP32 LU + 1-step FP64
-     * iterative refinement cuts L3 bandwidth 2x & uses 16-wide zmm vfmadd231ps
-     * while preserving 1e-14 FP64 Newton steps (zero extra CKTload iterations!).
-     * On <10k analog/mixed-signal matrices, lu_val already fits in 1 MiB L2 in
-     * FP64 with zero SpMV / refinement overhead. */
+    /* Enable Equilibrated FP32 Contiguous-CSC AVX-512 LU + FP64 Delta-Residual IR
+     * on VLSI matrices (n >= 10,000, e.g. riscv_picorv32_120ns), where LU spills L2
+     * into L3 and Factor is >70% of runtime. On <10k matrices, lu_val fits in 1 MiB L2
+     * in FP64 with Belady-cached Unrolled x86-64 JIT and zero SpMV/IR overhead. */
     return (n >= 10000) ? 1 : 0 ;
 }
 
@@ -1156,8 +1161,7 @@ static void klu_jit_release_compiled (KluJitState *st)
     memset (st->unit_fn, 0, sizeof (st->unit_fn)) ;
     st->n_units       = 0 ;
     st->n_l0_units    = 0 ;
-    st->l0_mask_lo    = 0ULL ;
-    st->l0_mask_hi    = 0ULL ;
+    memset (&st->l0_mask, 0, sizeof (st->l0_mask)) ;
 
     free (st->z_guard) ;           st->z_guard = NULL ; st->n_z_guard = 0 ;
     free (st->lu_alloc) ;          st->lu_alloc = NULL ; st->lu_val = NULL ; st->lu_val_f32 = NULL ; st->lu_len = 0 ;
@@ -3173,28 +3177,243 @@ void klu_jit_sync_numeric (klu_numeric *Numeric)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Dual-Accumulator Row Dot-Product Helper for Unrolled `jit_sptrsv`          */
+/* Dual-Accumulator + 11-Register (`xmm4..xmm14`) Belady Optimal Row Dot      */
 /* -------------------------------------------------------------------------- */
 
-static void emit_row_dot_into_xmm0
+#define KLU_SPTRSV_CACHE_SLOTS 11
+
+typedef struct
+{
+    int      col  [KLU_SPTRSV_CACHE_SLOTS] ;
+    int      kind [KLU_SPTRSV_CACHE_SLOTS] ; /* 0=empty, 1=final x[col], 2=block y[col] */
+    uint32_t written_mask ;
+} JitSptrsvCache ;
+
+static inline void sptrsv_cache_init (JitSptrsvCache *c)
+{
+    for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+    {
+        c->col  [s] = -1 ;
+        c->kind [s] = 0 ;
+    }
+    c->written_mask = 0u ;
+}
+
+static inline int sptrsv_cache_find (const JitSptrsvCache *c, int col, int kind_mask)
+{
+    for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+    {
+        if (c->col [s] == col && (c->kind [s] & kind_mask) != 0)
+            return 4 + s ;
+    }
+    return -1 ;
+}
+
+static inline void sptrsv_cache_reclaim_down
+(
+    JitSptrsvCache *c,
+    int cur_r,
+    const int *x_min_reader
+)
+{
+    for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+    {
+        if (c->kind [s] == 1 && x_min_reader [c->col [s]] > cur_r)
+        {
+            c->col  [s] = -1 ;
+            c->kind [s] = 0 ;
+        }
+        else if (c->kind [s] == 2 && c->col [s] > cur_r)
+        {
+            c->col  [s] = -1 ;
+            c->kind [s] = 0 ;
+        }
+    }
+}
+
+static inline void sptrsv_cache_reclaim_up
+(
+    JitSptrsvCache *c,
+    int cur_r,
+    int k2,
+    const int *l_max_reader,
+    const int *x_min_reader
+)
+{
+    for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+    {
+        if (c->kind [s] == 2 && l_max_reader [c->col [s]] < cur_r && c->col [s] < k2 - KLU_SPTRSV_CACHE_SLOTS)
+        {
+            c->col  [s] = -1 ;
+            c->kind [s] = 0 ;
+        }
+        else if (c->kind [s] == 1 && x_min_reader [c->col [s]] >= k2)
+        {
+            c->col  [s] = -1 ;
+            c->kind [s] = 0 ;
+        }
+    }
+}
+
+static inline int sptrsv_cache_find_free (const JitSptrsvCache *c)
+{
+    for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+    {
+        if (c->kind [s] == 0) return s ;
+    }
+    return -1 ;
+}
+
+static inline int sptrsv_cache_alloc_belady
+(
+    JitSptrsvCache *c,
+    int phase_up,
+    int cur_r,
+    int k1,
+    const int *l_max_reader,
+    const int *x_min_reader
+)
+{
+    int free_s = sptrsv_cache_find_free (c) ;
+    if (free_s >= 0) return free_s ;
+
+    int best_s = 0 ;
+    if (!phase_up)
+    {
+        /* Walking downward: evict dead y != cur_r first, else x with smallest x_min_reader (farthest future) */
+        int best_score = INT_MAX ;
+        for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+        {
+            int sc ;
+            if (c->kind [s] == 2)
+                sc = (c->col [s] >= cur_r) ? -2000000000 : (-1000000000 + c->col [s]) ;
+            else
+                sc = x_min_reader [c->col [s]] ;
+            if (sc < best_score)
+            {
+                best_score = sc ;
+                best_s     = s ;
+            }
+        }
+    }
+    else
+    {
+        /* Walking upward in [k1, k2): prefer x needed only in much earlier blocks < k1, or y with largest l_max_reader */
+        int best_score = -1 ;
+        for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+        {
+            int sc ;
+            if (c->kind [s] == 1)
+                sc = (x_min_reader [c->col [s]] < k1) ? (1000000000 - x_min_reader [c->col [s]]) : 500000000 ;
+            else
+                sc = (l_max_reader [c->col [s]] >= cur_r) ? l_max_reader [c->col [s]] : 2000000000 ;
+            if (sc > best_score)
+            {
+                best_score = sc ;
+                best_s     = s ;
+            }
+        }
+    }
+    return best_s ;
+}
+
+static inline int sptrsv_load_or_cache_term
+(
+    JitBuf *b,
+    JitAnchor *ax_anchor,
+    JitSptrsvCache *cache,
+    int col,
+    int kind_mask,
+    int phase_up,
+    int cur_r,
+    int k2,
+    const int *l_max_reader,
+    const int *x_min_reader,
+    int scratch_xmm,
+    int is_fp32
+)
+{
+    int hit = sptrsv_cache_find (cache, col, kind_mask) ;
+    if (hit >= 4) return hit ;
+
+    int esz = is_fp32 ? 4 : 8 ;
+    int xb ; int32_t xd ;
+    anchor_resolve (b, ax_anchor, col * esz, 0, &xb, &xd) ;
+
+    /* Promote miss into a free xmm4..xmm14 slot if column has future readers! */
+    int will_reuse = (!phase_up)
+        ? (x_min_reader [col] < cur_r)
+        : ((col >= k2) ? (x_min_reader [col] < cur_r) : (l_max_reader [col] > cur_r)) ;
+    if (will_reuse)
+    {
+        int fs = sptrsv_cache_find_free (cache) ;
+        if (fs >= 0)
+        {
+            int dst = 4 + fs ;
+            if (is_fp32) emit_vmovss_ld (b, dst, xb, xd) ;
+            else         emit_vmovsd_ld (b, dst, xb, xd) ;
+            cache->col  [fs] = col ;
+            cache->kind [fs] = (phase_up && col < k2) ? 2 : 1 ;
+            cache->written_mask |= (1u << fs) ;
+            return dst ;
+        }
+    }
+
+    if (is_fp32) emit_vmovss_ld (b, scratch_xmm, xb, xd) ;
+    else         emit_vmovsd_ld (b, scratch_xmm, xb, xd) ;
+    return scratch_xmm ;
+}
+
+static void emit_row_dot_into_reg
 (
     JitBuf *b,
     JitAnchor *ax_anchor,
     JitAnchor *lu_anchor,
+    JitSptrsvCache *cache,
     int row_r,
     int row_walk_dir,
     const CsrTerm *terms,
     int deg,
     int csr_base_slot,
-    int is_fp32
+    int is_fp32,
+    int kind_mask,
+    int phase_up,
+    int k2,
+    const int *l_max_reader,
+    const int *x_min_reader,
+    int init_cached_reg,
+    int out_reg
 )
 {
     int esz = is_fp32 ? 4 : 8 ;
-    int xb ; int32_t xd ;
-    anchor_resolve (b, ax_anchor, row_r * esz, row_walk_dir, &xb, &xd) ;
-    if (is_fp32) emit_vmovss_ld (b, 0, xb, xd) ;
-    else         emit_vmovsd_ld (b, 0, xb, xd) ;
-    if (deg <= 0) return ;
+    if (deg <= 0)
+    {
+        if (init_cached_reg >= 4)
+        {
+            if (out_reg != init_cached_reg)
+                emit_vmovaps_rr (b, out_reg, init_cached_reg) ;
+        }
+        else
+        {
+            int xb ; int32_t xd ;
+            anchor_resolve (b, ax_anchor, row_r * esz, row_walk_dir, &xb, &xd) ;
+            if (is_fp32) emit_vmovss_ld (b, out_reg, xb, xd) ;
+            else         emit_vmovsd_ld (b, out_reg, xb, xd) ;
+        }
+        return ;
+    }
+
+    if (init_cached_reg >= 4)
+    {
+        emit_vmovaps_rr (b, 0, init_cached_reg) ;
+    }
+    else
+    {
+        int xb ; int32_t xd ;
+        anchor_resolve (b, ax_anchor, row_r * esz, row_walk_dir, &xb, &xd) ;
+        if (is_fp32) emit_vmovss_ld (b, 0, xb, xd) ;
+        else         emit_vmovsd_ld (b, 0, xb, xd) ;
+    }
 
     if (deg >= 4)
     {
@@ -3203,51 +3422,53 @@ static void emit_row_dot_into_xmm0
         int m = 0 ;
         for ( ; m + 1 < deg ; m += 2)
         {
-            int xb0, xb1, lb0, lb1 ;
-            int32_t xd0, xd1, ld0, ld1 ;
+            int lb0, lb1 ;
+            int32_t ld0, ld1 ;
             int s0 = (terms [m].lu_slot     >= csr_base_slot) ? 1 : 0 ;
             int s1 = (terms [m + 1].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            anchor_resolve (b, ax_anchor, terms [m].col * esz,         0,  &xb0, &xd0) ;
-            if (is_fp32) emit_vmovss_ld (b, 2, xb0, xd0) ;
-            else         emit_vmovsd_ld (b, 2, xb0, xd0) ;
-            anchor_resolve (b, ax_anchor, terms [m + 1].col * esz,     0,  &xb1, &xd1) ;
-            if (is_fp32) emit_vmovss_ld (b, 3, xb1, xd1) ;
-            else         emit_vmovsd_ld (b, 3, xb1, xd1) ;
+            int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                kind_mask, phase_up, row_r, k2,
+                                                l_max_reader, x_min_reader, 2, is_fp32) ;
+            int m1 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m + 1].col,
+                                                kind_mask, phase_up, row_r, k2,
+                                                l_max_reader, x_min_reader, 3, is_fp32) ;
 
             anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz,     s0, &lb0, &ld0) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, 2, lb0, ld0) ;
-            else         emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
+            else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
             anchor_resolve (b, lu_anchor, terms [m + 1].lu_slot * esz, s1, &lb1, &ld1) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 1, 3, lb1, ld1) ;
-            else         emit_vfnmadd231sd_mem (b, 1, 3, lb1, ld1) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 1, m1, lb1, ld1) ;
+            else         emit_vfnmadd231sd_mem (b, 1, m1, lb1, ld1) ;
         }
         if (m < deg)
         {
-            int xb0, lb0 ; int32_t xd0, ld0 ;
+            int lb0 ; int32_t ld0 ;
             int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            anchor_resolve (b, ax_anchor, terms [m].col * esz,     0,  &xb0, &xd0) ;
-            if (is_fp32) emit_vmovss_ld (b, 2, xb0, xd0) ;
-            else         emit_vmovsd_ld (b, 2, xb0, xd0) ;
+            int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                kind_mask, phase_up, row_r, k2,
+                                                l_max_reader, x_min_reader, 2, is_fp32) ;
             anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, 2, lb0, ld0) ;
-            else         emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
+            else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
         }
-        if (is_fp32) emit_vaddss_rr (b, 0, 0, 1) ;
-        else         emit_vaddsd_rr (b, 0, 0, 1) ;
+        if (is_fp32) emit_vaddss_rr (b, out_reg, 0, 1) ;
+        else         emit_vaddsd_rr (b, out_reg, 0, 1) ;
     }
     else
     {
         for (int m = 0 ; m < deg ; m++)
         {
-            int xb0, lb0 ; int32_t xd0, ld0 ;
+            int lb0 ; int32_t ld0 ;
             int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            anchor_resolve (b, ax_anchor, terms [m].col * esz,     0,  &xb0, &xd0) ;
-            if (is_fp32) emit_vmovss_ld (b, 2, xb0, xd0) ;
-            else         emit_vmovsd_ld (b, 2, xb0, xd0) ;
+            int m0 = sptrsv_load_or_cache_term (b, ax_anchor, cache, terms [m].col,
+                                                kind_mask, phase_up, row_r, k2,
+                                                l_max_reader, x_min_reader, 2, is_fp32) ;
             anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
-            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, 2, lb0, ld0) ;
-            else         emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, m0, lb0, ld0) ;
+            else         emit_vfnmadd231sd_mem (b, 0, m0, lb0, ld0) ;
         }
+        if (out_reg != 0)
+            emit_vmovaps_rr (b, out_reg, 0) ;
     }
 }
 
@@ -3414,16 +3635,18 @@ static void emit_lu_unit_cols_fn
             for (int lp = 0 ; lp < llen ; lp++)
             {
                 int lb ; int32_t ld ;
+                int reg_l = 2 + ulen + 1 + lp ;
+                int tmp_r = (reg_l < 8) ? reg_l : (1 + (lp & 1)) ;
                 anchor_resolve (jb, &lu_anc, (l_base_slot + lp) * esz, allow_l_out, &lb, &ld) ;
                 if (is_fp32)
                 {
-                    emit_vmulss_rr (jb, 1, 0, 2 + ulen + 1 + lp) ;
-                    emit_vmovss_st (jb, lb, ld, 1) ;
+                    emit_vmulss_rr (jb, tmp_r, 0, reg_l) ;
+                    emit_vmovss_st (jb, lb, ld, tmp_r) ;
                 }
                 else
                 {
-                    emit_vmulsd_rr (jb, 1, 0, 2 + ulen + 1 + lp) ;
-                    emit_vmovsd_st (jb, lb, ld, 1) ;
+                    emit_vmulsd_rr (jb, tmp_r, 0, reg_l) ;
+                    emit_vmovsd_st (jb, lb, ld, tmp_r) ;
                 }
             }
         }
@@ -3449,9 +3672,9 @@ static void emit_lu_unit_cols_fn
                 }
             }
 
-            slot_pin [ulen] = 3 ;
+            slot_pin [ulen] = 2 ;
             int min_pin_thresh = (total_slots <= 24) ? 0 : ((total_slots <= 48) ? 1 : 5) ;
-            for (int pr = 4 ; pr <= 12 ; pr++)
+            for (int pr = 3 ; pr <= 12 ; pr++)
             {
                 int best_s = -1, best_c = min_pin_thresh ;
                 for (int s = 0 ; s < total_slots ; s++)
@@ -3710,14 +3933,14 @@ static void emit_lu_unit_cols_fn
 
             if (is_fp32)
             {
-                emit_vdivss_rr (jb, 0, 13, 3) ;
+                emit_vdivss_rr (jb, 0, 13, 2) ;
                 emit_vsubss_rr (jb, 1, 0, 0) ;
                 emit_vorps_rr  (jb, 0, 14, 14, 1) ;
                 emit_vmovss_st (jb, GP_RDI, kg * 4, 0) ;
             }
             else
             {
-                emit_vdivsd_rr (jb, 0, 13, 3) ;
+                emit_vdivsd_rr (jb, 0, 13, 2) ;
                 emit_vsubsd_rr (jb, 1, 0, 0) ;
                 emit_vorpd_rr  (jb, 0, 14, 14, 1) ;
                 emit_vmovsd_st (jb, GP_RDI, kg * 8, 0) ;
@@ -4208,7 +4431,7 @@ static int klu_jit_compile
     size_t est_lu_bytes = (size_t) act_flops * (is_fp32 ? 5u : 7u)
                         + ((size_t) off_act_total + pool_len + (size_t) u_act_total) * 8u
                         + (size_t) n * 24u ;
-    size_t est_sptrsv_bytes = ((size_t) off_act_total + pool_len + (size_t) u_act_total) * (is_fp32 ? 12u : 15u)
+    size_t est_sptrsv_bytes = ((size_t) off_act_total + pool_len + (size_t) u_act_total) * (is_fp32 ? 11u : 15u)
                             + (size_t) n * 24u ;
     int use_flat_lu  = (g_jit_avx512_ok && (est_lu_bytes > g_jit_flat_lu_b || n >= 10000)) ? 1 : 0 ;
     int use_flat_csr = (!use_flat_lu && est_sptrsv_bytes > g_jit_flat_slv_b) ? 1 : 0 ;
@@ -4525,9 +4748,10 @@ static int klu_jit_compile
     /* ---------------------------------------------------------------------- */
     /* 4A. Build Contiguous-CSC Per-Column Incremental Flat Engine            */
     /* ---------------------------------------------------------------------- */
-    uint8_t *unit_of_az = NULL ;
+    uint16_t *unit_of_az = NULL ;
     int n_units = 0, n_l0_units = 0 ;
-    uint64_t l0_mask_lo = 0ULL, l0_mask_hi = 0ULL ;
+    KluMask512 l0_mask ;
+    memset (&l0_mask, 0, sizeof (l0_mask)) ;
     long long fma_reg_1w = 0, fma_mem_1w = 0, fma_mem_2w = 0, fma_mem_4w = 0 ;
     size_t l0_bytes = 0, l1_bytes = 0, sptrsv_bytes = 0 ;
     void *exec_mem = NULL ;
@@ -4652,11 +4876,11 @@ static int klu_jit_compile
     else
     {
         /* ------------------------------------------------------------------ */
-        /* 4B. Build L2-Resident 128-Unit Unrolled x86-64 Machine-Code Tier   */
+        /* 4B. Build L2-Resident 512-Unit Unrolled x86-64 Machine-Code Tier   */
         /* ------------------------------------------------------------------ */
         free (off_col_rows) ;
         int *col_to_unit = (int *) malloc ((size_t) n * sizeof (int)) ;
-        unit_of_az       = (uint8_t *) malloc ((size_t) nz_a) ;
+        unit_of_az       = (uint16_t *) malloc ((size_t) nz_a * sizeof (uint16_t)) ;
         int *col_rows_tmp  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
         int *col_a_az_idx  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
         int *dst_slots_tmp = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
@@ -4682,7 +4906,7 @@ static int klu_jit_compile
             return 0 ;
         }
 
-        memset (unit_of_az, 0xFF, (size_t) nz_a) ;
+        memset (unit_of_az, 0xFF, (size_t) nz_a * sizeof (uint16_t)) ;
         for (int k = 0 ; k < n ; k++) col_to_unit [k] = -1 ;
 
         int reserve_leaf = (n_sing_lin > 0 ? 1 : 0)
@@ -4697,7 +4921,7 @@ static int klu_jit_compile
             long long w1 = l1_flops + 12LL * n_layer1 ;
             int est0 = (int) ((w0 * avail_lu + (w0 + w1) / 2) / (w0 + w1)) ;
             if (est0 < 1) est0 = 1 ;
-            if (est0 > 32) est0 = 32 ;
+            if (est0 > 128) est0 = 128 ;
             if (est0 > n_layer0) est0 = n_layer0 ;
             if (avail_lu - est0 > n_layer1)
                 est0 = (n_layer0 < (avail_lu - n_layer1)) ? n_layer0 : (avail_lu - n_layer1) ;
@@ -4723,18 +4947,16 @@ static int klu_jit_compile
         if (n_sing_lin > 0)
         {
             u_sing_lin = n_units++ ;
-            if (u_sing_lin < 64) l0_mask_lo |= (1ULL << u_sing_lin) ;
-            else                 l0_mask_hi |= (1ULL << (u_sing_lin - 64)) ;
+            l0_mask.w [u_sing_lin >> 6] |= (1ULL << (u_sing_lin & 63)) ;
             for (int i = 0 ; i < n_sing_lin ; i++)
-                unit_of_az [sing_lin_list [i].az_idx] = (uint8_t) u_sing_lin ;
+                unit_of_az [sing_lin_list [i].az_idx] = (uint16_t) u_sing_lin ;
         }
 
         int u_l0_base = n_units ;
         for (int s = 0 ; s < n_u0 ; s++)
         {
             int u = n_units++ ;
-            if (u < 64) l0_mask_lo |= (1ULL << u) ;
-            else        l0_mask_hi |= (1ULL << (u - 64)) ;
+            l0_mask.w [u >> 6] |= (1ULL << (u & 63)) ;
             for (int idx = u0_slice [s] ; idx < u0_slice [s + 1] ; idx++)
                 col_to_unit [layer0_cols [idx]] = u ;
         }
@@ -4752,13 +4974,13 @@ static int klu_jit_compile
         {
             u_sing_nl = n_units++ ;
             for (int i = 0 ; i < n_sing_nl ; i++)
-                unit_of_az [sing_nl_list [i].az_idx] = (uint8_t) u_sing_nl ;
+                unit_of_az [sing_nl_list [i].az_idx] = (uint16_t) u_sing_nl ;
         }
         if (off_act_total > 0)
         {
             u_off = n_units++ ;
             for (int i = 0 ; i < off_act_total ; i++)
-                unit_of_az [off_col_az [i]] = (uint8_t) u_off ;
+                unit_of_az [off_col_az [i]] = (uint16_t) u_off ;
         }
 
         for (int b = 0 ; b < nblocks ; b++)
@@ -4767,7 +4989,7 @@ static int klu_jit_compile
             if (k2 - k1 <= 1) continue ;
             for (int kg = k1 ; kg < k2 ; kg++)
             {
-                uint8_t u = (uint8_t) col_to_unit [kg] ;
+                uint16_t u = (uint16_t) col_to_unit [kg] ;
                 for (int p = ref_blk_col [kg] ; p < ref_blk_col [kg + 1] ; p++)
                 {
                     int az_idx = ref_blk_p [p] ;
@@ -4779,10 +5001,8 @@ static int klu_jit_compile
 
         memset (st->dep_mask, 0, sizeof (st->dep_mask)) ;
         for (int u = 0 ; u < n_units ; u++)
-        {
-            st->dep_mask [u].lo = (u < 64)  ? (1ULL << u) : 0ULL ;
-            st->dep_mask [u].hi = (u >= 64) ? (1ULL << (u - 64)) : 0ULL ;
-        }
+            st->dep_mask [u].w [u >> 6] = (1ULL << (u & 63)) ;
+
         for (int b = 0 ; b < nblocks ; b++)
         {
             int k1 = R [b], k2 = R [b + 1] ;
@@ -4798,27 +5018,20 @@ static int klu_jit_compile
                     if (cols [jg].l_len <= 0) continue ;
                     int uj = col_to_unit [jg] ;
                     if (uj >= 0 && uj < u)
-                    {
-                        if (u < 64) st->dep_mask [uj].lo |= (1ULL << u) ;
-                        else        st->dep_mask [uj].hi |= (1ULL << (u - 64)) ;
-                    }
+                        st->dep_mask [uj].w [u >> 6] |= (1ULL << (u & 63)) ;
                 }
             }
         }
         for (int u = u_l1_base + n_u1 - 1 ; u >= 0 ; u--)
         {
-            uint64_t mlo = st->dep_mask [u].lo, mhi = st->dep_mask [u].hi ;
             for (int v = u + 1 ; v < u_l1_base + n_u1 ; v++)
             {
-                int bit = (v < 64) ? ((int) ((mlo >> v) & 1ULL)) : ((int) ((mhi >> (v - 64)) & 1ULL)) ;
-                if (bit)
+                if ((st->dep_mask [u].w [v >> 6] >> (v & 63)) & 1ULL)
                 {
-                    mlo |= st->dep_mask [v].lo ;
-                    mhi |= st->dep_mask [v].hi ;
+                    for (int q = 0 ; q < KLU_JIT_MASK_WORDS ; q++)
+                        st->dep_mask [u].w [q] |= st->dep_mask [v].w [q] ;
                 }
             }
-            st->dep_mask [u].lo = mlo ;
-            st->dep_mask [u].hi = mhi ;
         }
         free (col_to_unit) ;
         free (col_flops) ;
@@ -4831,7 +5044,7 @@ static int klu_jit_compile
 
         for (int u = 0 ; u < n_units && !jb.oom ; u++)
         {
-            jb_align64 (&jb) ;
+            jb_align16 (&jb) ;
             unit_code_off [u] = jb.len ;
             size_t u_start = jb.len ;
 
@@ -4948,12 +5161,44 @@ static int klu_jit_compile
 
         if (!use_flat_csr && !jb.oom)
         {
+            int *l_max_reader = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
+            int *x_min_reader = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
+            if (!l_max_reader || !x_min_reader)
+            {
+                free (l_max_reader) ; free (x_min_reader) ;
+                jb.oom = 1 ;
+            }
+            else
+            {
+                for (int c = 0 ; c < n ; c++)
+                {
+                    int b_c = block_of_col [c] ;
+                    l_max_reader [c] = (cols [c].l_len > 0) ? (R [b_c] + cols [c].l_max_row) : -1 ;
+                    x_min_reader [c] = INT_MAX ;
+                }
+                for (int r = 0 ; r < n ; r++)
+                {
+                    for (int pos = off_rp [r] ; pos < off_rp [r + 1] ; pos++)
+                    {
+                        int c = off_csr [pos].col ;
+                        if (r < x_min_reader [c]) x_min_reader [c] = r ;
+                    }
+                    for (int pos = u_rp [r] ; pos < u_rp [r + 1] ; pos++)
+                    {
+                        int c = u_csr [pos].col ;
+                        if (r < x_min_reader [c]) x_min_reader [c] = r ;
+                    }
+                }
+            }
+
             jb_align64 (&jb) ;
             sptrsv_off = jb.len ;
             JitAnchor ax_anc = { GP_RSI, GP_RAX, 0, 0 } ;
             JitAnchor lu_anc = { GP_RDI, GP_RCX, 0, 0 } ;
             JitAnchor ud_anc = { GP_RDI, GP_RDX, 0, 0 } ;
             int loaded_absmask = 0 ;
+            JitSptrsvCache scache ;
+            sptrsv_cache_init (&scache) ;
 
             for (int b = nblocks - 1 ; b >= 0 && !jb.oom ; )
             {
@@ -4969,6 +5214,7 @@ static int klu_jit_compile
                     {
                         if (is_fp32 && r - 7 >= r_lo && off_rp [r + 1] == off_rp [r - 7])
                         {
+                            sptrsv_cache_reclaim_down (&scache, r, x_min_reader) ;
                             int xb, db ; int32_t xd, dd ;
                             anchor_resolve (&jb, &ax_anc, (r - 7) * 4, -1, &xb, &xd) ;
                             anchor_resolve (&jb, &ud_anc, (r - 7) * 4, -1, &db, &dd) ;
@@ -4981,6 +5227,7 @@ static int klu_jit_compile
                         }
                         if (r - 3 >= r_lo && off_rp [r + 1] == off_rp [r - 3])
                         {
+                            sptrsv_cache_reclaim_down (&scache, r, x_min_reader) ;
                             int xb, db ; int32_t xd, dd ;
                             anchor_resolve (&jb, &ax_anc, (r - 3) * esz, -1, &xb, &xd) ;
                             anchor_resolve (&jb, &ud_anc, (r - 3) * esz, -1, &db, &dd) ;
@@ -5001,26 +5248,41 @@ static int klu_jit_compile
                             continue ;
                         }
 
+                        sptrsv_cache_reclaim_down (&scache, r, x_min_reader) ;
                         int o0 = off_rp [r], o1 = off_rp [r + 1] ;
-                        emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, -1,
-                                                off_csr + o0, o1 - o0, csr_base_slot, is_fp32) ;
+                        emit_row_dot_into_reg (&jb, &ax_anc, &lu_anc, &scache, r, -1,
+                                               off_csr + o0, o1 - o0, csr_base_slot, is_fp32,
+                                               1, 0, k2, l_max_reader, x_min_reader, -1, 0) ;
+                        int dst_r = 0 ;
+                        if (x_min_reader [r] < r)
+                        {
+                            int sl = sptrsv_cache_alloc_belady (&scache, 0, r, k1, l_max_reader, x_min_reader) ;
+                            dst_r = 4 + sl ;
+                            scache.col  [sl] = r ;
+                            scache.kind [sl] = 1 ;
+                            scache.written_mask |= (1u << sl) ;
+                        }
                         int db, xb ; int32_t dd, xd ;
                         anchor_resolve (&jb, &ud_anc, r * esz, -1, &db, &dd) ;
-                        if (is_fp32) emit_vmulss_mem (&jb, 0, 0, db, dd) ;
-                        else         emit_vmulsd_mem (&jb, 0, 0, db, dd) ;
+                        if (is_fp32) emit_vmulss_mem (&jb, dst_r, 0, db, dd) ;
+                        else         emit_vmulsd_mem (&jb, dst_r, 0, db, dd) ;
                         anchor_resolve (&jb, &ax_anc, r * esz, -1, &xb, &xd) ;
-                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, 0) ;
-                        else         emit_vmovsd_st (&jb, xb, xd, 0) ;
+                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, dst_r) ;
+                        else         emit_vmovsd_st (&jb, xb, xd, dst_r) ;
                         r-- ;
                     }
                     b = b_lo - 1 ;
                     continue ;
                 }
 
-                int blk_off_nnz = off_rp [k2] - off_rp [k1] ;
+                for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+                {
+                    if (scache.kind [s] == 2) { scache.col [s] = -1 ; scache.kind [s] = 0 ; }
+                }
                 for (int r = k1 ; r < k2 && !jb.oom ; )
                 {
-                    if (blk_off_nnz == 0 && r + 8 <= k2)
+                    /* Window-local Off check: unlocks 8-row vptest zero-skip even when block has Vsource Off entries! */
+                    if (r + 8 <= k2 && off_rp [r + 8] == off_rp [r])
                     {
                         int min_l_col = r + 8, sum_l_deg = 0 ;
                         for (int w = 0 ; w < 8 ; w++)
@@ -5033,10 +5295,11 @@ static int klu_jit_compile
                         if (sum_l_deg == 0) { r += 8 ; continue ; }
                         if (min_l_col >= r && sum_l_deg >= 8)
                         {
+                            sptrsv_cache_reclaim_up (&scache, r, k2, l_max_reader, x_min_reader) ;
                             if (!loaded_absmask)
                             {
-                                if (is_fp32) emit_vmovups_ld (&jb, 1, 13, GP_RDI, -32) ;
-                                else         emit_vmovupd_ld (&jb, 1, 13, GP_RDI, -32) ;
+                                if (is_fp32) emit_vmovups_ld (&jb, 1, 15, GP_RDI, -32) ;
+                                else         emit_vmovupd_ld (&jb, 1, 15, GP_RDI, -32) ;
                                 loaded_absmask = 1 ;
                                 slv_used_ymm   = 1 ;
                             }
@@ -5053,7 +5316,9 @@ static int klu_jit_compile
                                 anchor_resolve (&jb, &ax_anc, (r + 4) * 8, 0, &xb2, &xd2) ;
                                 emit_vorpd_mem (&jb, 1, 0, 0, xb2, xd2) ;
                             }
-                            emit_vptest256_rr (&jb, 13, 0) ;
+                            emit_vptest256_rr (&jb, 15, 0) ;
+                            JitSptrsvCache saved_scache = scache ;
+                            scache.written_mask = 0u ;
                             size_t p_skip = emit_jz_rel32 (&jb) ;
                             for (int w = 0 ; w < 8 ; w++)
                             {
@@ -5061,15 +5326,38 @@ static int klu_jit_compile
                                 int l0 = l_rp [rw], l1 = l_rp [rw + 1] ;
                                 if (l1 > l0)
                                 {
-                                    emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, rw, 1,
-                                                            l_csr + l0, l1 - l0, csr_base_slot, is_fp32) ;
+                                    sptrsv_cache_reclaim_up (&scache, rw, k2, l_max_reader, x_min_reader) ;
+                                    emit_row_dot_into_reg (&jb, &ax_anc, &lu_anc, &scache, rw, 1,
+                                                           l_csr + l0, l1 - l0, csr_base_slot, is_fp32,
+                                                           3, 1, k2, l_max_reader, x_min_reader, -1, 0) ;
+                                    int dst_rw = 0 ;
+                                    if (l_max_reader [rw] > rw || rw >= k2 - KLU_SPTRSV_CACHE_SLOTS)
+                                    {
+                                        int slw = sptrsv_cache_alloc_belady (&scache, 1, rw, k1, l_max_reader, x_min_reader) ;
+                                        dst_rw = 4 + slw ;
+                                        emit_vmovaps_rr (&jb, dst_rw, 0) ;
+                                        scache.col  [slw] = rw ;
+                                        scache.kind [slw] = 2 ;
+                                        scache.written_mask |= (1u << slw) ;
+                                    }
                                     int xbw ; int32_t xdw ;
                                     anchor_resolve (&jb, &ax_anc, rw * esz, 1, &xbw, &xdw) ;
-                                    if (is_fp32) emit_vmovss_st (&jb, xbw, xdw, 0) ;
-                                    else         emit_vmovsd_st (&jb, xbw, xdw, 0) ;
+                                    if (is_fp32) emit_vmovss_st (&jb, xbw, xdw, dst_rw) ;
+                                    else         emit_vmovsd_st (&jb, xbw, xdw, dst_rw) ;
                                 }
                             }
                             patch_rel32 (&jb, p_skip) ;
+                            /* Formal dataflow join: keep untouched registers, invalidate any slot written on taken/non-taken split */
+                            uint32_t wmask = scache.written_mask ;
+                            scache = saved_scache ;
+                            for (int s = 0 ; s < KLU_SPTRSV_CACHE_SLOTS ; s++)
+                            {
+                                if (wmask & (1u << s))
+                                {
+                                    scache.col  [s] = -1 ;
+                                    scache.kind [s] = 0 ;
+                                }
+                            }
                             ax_anc.valid = 0 ;
                             r += 8 ;
                             continue ;
@@ -5081,28 +5369,43 @@ static int klu_jit_compile
                     int deg = (o1 - o0) + (l1 - l0) ;
                     if (deg > 0)
                     {
+                        sptrsv_cache_reclaim_up (&scache, r, k2, l_max_reader, x_min_reader) ;
+                        /* Note: allocate dst_r AFTER emit_row_dot_into_reg reads terms so we NEVER evict an input operand of row r! */
                         if (o1 > o0 && l1 > l0)
                         {
                             int n_o = o1 - o0, n_l = l1 - l0 ;
                             memcpy (row_buf,       off_csr + o0, (size_t) n_o * sizeof (CsrTerm)) ;
                             memcpy (row_buf + n_o, l_csr   + l0, (size_t) n_l * sizeof (CsrTerm)) ;
-                            emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
-                                                    row_buf, deg, csr_base_slot, is_fp32) ;
+                            emit_row_dot_into_reg (&jb, &ax_anc, &lu_anc, &scache, r, 1,
+                                                   row_buf, deg, csr_base_slot, is_fp32,
+                                                   3, 1, k2, l_max_reader, x_min_reader, -1, 0) ;
                         }
                         else if (o1 > o0)
                         {
-                            emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
-                                                    off_csr + o0, o1 - o0, csr_base_slot, is_fp32) ;
+                            emit_row_dot_into_reg (&jb, &ax_anc, &lu_anc, &scache, r, 1,
+                                                   off_csr + o0, o1 - o0, csr_base_slot, is_fp32,
+                                                   3, 1, k2, l_max_reader, x_min_reader, -1, 0) ;
                         }
                         else
                         {
-                            emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
-                                                    l_csr + l0, l1 - l0, csr_base_slot, is_fp32) ;
+                            emit_row_dot_into_reg (&jb, &ax_anc, &lu_anc, &scache, r, 1,
+                                                   l_csr + l0, l1 - l0, csr_base_slot, is_fp32,
+                                                   3, 1, k2, l_max_reader, x_min_reader, -1, 0) ;
+                        }
+                        int store_r = 0 ;
+                        if (l_max_reader [r] > r || r >= k2 - KLU_SPTRSV_CACHE_SLOTS)
+                        {
+                            int sl = sptrsv_cache_alloc_belady (&scache, 1, r, k1, l_max_reader, x_min_reader) ;
+                            store_r = 4 + sl ;
+                            emit_vmovaps_rr (&jb, store_r, 0) ;
+                            scache.col  [sl] = r ;
+                            scache.kind [sl] = 2 ;
+                            scache.written_mask |= (1u << sl) ;
                         }
                         int xb ; int32_t xd ;
                         anchor_resolve (&jb, &ax_anc, r * esz, 1, &xb, &xd) ;
-                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, 0) ;
-                        else         emit_vmovsd_st (&jb, xb, xd, 0) ;
+                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, store_r) ;
+                        else         emit_vmovsd_st (&jb, xb, xd, store_r) ;
                     }
                     r++ ;
                 }
@@ -5111,6 +5414,7 @@ static int klu_jit_compile
                 {
                     if (is_fp32 && r - 7 >= k1 && u_rp [r + 1] == u_rp [r - 7])
                     {
+                        sptrsv_cache_reclaim_down (&scache, r, x_min_reader) ;
                         int xb, db ; int32_t xd, dd ;
                         anchor_resolve (&jb, &ax_anc, (r - 7) * 4, -1, &xb, &xd) ;
                         anchor_resolve (&jb, &ud_anc, (r - 7) * 4, -1, &db, &dd) ;
@@ -5123,6 +5427,7 @@ static int klu_jit_compile
                     }
                     if (r - 3 >= k1 && u_rp [r + 1] == u_rp [r - 3])
                     {
+                        sptrsv_cache_reclaim_down (&scache, r, x_min_reader) ;
                         int xb, db ; int32_t xd, dd ;
                         anchor_resolve (&jb, &ax_anc, (r - 3) * esz, -1, &xb, &xd) ;
                         anchor_resolve (&jb, &ud_anc, (r - 3) * esz, -1, &db, &dd) ;
@@ -5143,21 +5448,60 @@ static int klu_jit_compile
                         continue ;
                     }
 
+                    sptrsv_cache_reclaim_down (&scache, r, x_min_reader) ;
                     int u0 = u_rp [r], u1 = u_rp [r + 1] ;
-                    emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, -1,
-                                            u_csr + u0, u1 - u0, csr_base_slot, is_fp32) ;
+                    int init_r = sptrsv_cache_find (&scache, r, 2) ;
+                    if (init_r >= 4)
+                    {
+                        /* y[r] is being consumed right now; free its slot so it can hold x[r]! */
+                        scache.col  [init_r - 4] = -1 ;
+                        scache.kind [init_r - 4] = 0 ;
+                    }
                     int db, xb ; int32_t dd, xd ;
-                    anchor_resolve (&jb, &ud_anc, r * esz, -1, &db, &dd) ;
-                    if (is_fp32) emit_vmulss_mem (&jb, 0, 0, db, dd) ;
-                    else         emit_vmulsd_mem (&jb, 0, 0, db, dd) ;
-                    anchor_resolve (&jb, &ax_anc, r * esz, -1, &xb, &xd) ;
-                    if (is_fp32) emit_vmovss_st (&jb, xb, xd, 0) ;
-                    else         emit_vmovsd_st (&jb, xb, xd, 0) ;
+                    if (u1 == u0 && init_r >= 4)
+                    {
+                        int dst_r = (x_min_reader [r] < r) ? init_r : 0 ;
+                        anchor_resolve (&jb, &ud_anc, r * esz, -1, &db, &dd) ;
+                        if (is_fp32) emit_vmulss_mem (&jb, dst_r, init_r, db, dd) ;
+                        else         emit_vmulsd_mem (&jb, dst_r, init_r, db, dd) ;
+                        if (dst_r >= 4)
+                        {
+                            scache.col  [dst_r - 4] = r ;
+                            scache.kind [dst_r - 4] = 1 ;
+                            scache.written_mask |= (1u << (dst_r - 4)) ;
+                        }
+                        anchor_resolve (&jb, &ax_anc, r * esz, -1, &xb, &xd) ;
+                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, dst_r) ;
+                        else         emit_vmovsd_st (&jb, xb, xd, dst_r) ;
+                    }
+                    else
+                    {
+                        emit_row_dot_into_reg (&jb, &ax_anc, &lu_anc, &scache, r, -1,
+                                               u_csr + u0, u1 - u0, csr_base_slot, is_fp32,
+                                               1, 0, k2, l_max_reader, x_min_reader, init_r, 0) ;
+                        int dst_r = 0 ;
+                        if (x_min_reader [r] < r)
+                        {
+                            int sl = sptrsv_cache_alloc_belady (&scache, 0, r, k1, l_max_reader, x_min_reader) ;
+                            dst_r = 4 + sl ;
+                            scache.col  [sl] = r ;
+                            scache.kind [sl] = 1 ;
+                            scache.written_mask |= (1u << sl) ;
+                        }
+                        anchor_resolve (&jb, &ud_anc, r * esz, -1, &db, &dd) ;
+                        if (is_fp32) emit_vmulss_mem (&jb, dst_r, 0, db, dd) ;
+                        else         emit_vmulsd_mem (&jb, dst_r, 0, db, dd) ;
+                        anchor_resolve (&jb, &ax_anc, r * esz, -1, &xb, &xd) ;
+                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, dst_r) ;
+                        else         emit_vmovsd_st (&jb, xb, xd, dst_r) ;
+                    }
                     r-- ;
                 }
                 b-- ;
             }
 
+            free (l_max_reader) ;
+            free (x_min_reader) ;
             if (slv_used_ymm) emit_vzeroupper (&jb) ;
             emit_ret (&jb) ;
         }
@@ -5425,8 +5769,7 @@ static int klu_jit_compile
     st->n_layer1          = n_layer1 ;
     st->n_units           = n_units ;
     st->n_l0_units        = n_l0_units ;
-    st->l0_mask_lo        = l0_mask_lo ;
-    st->l0_mask_hi        = l0_mask_hi ;
+    st->l0_mask           = l0_mask ;
     st->unit_of_az        = unit_of_az ;
     st->off_sync          = off_sync ;
     st->n_off_sync        = n_off_sync ;
@@ -5501,8 +5844,11 @@ void klu_jit_post_std_refactor
         long long raw_lu = (long long) Numeric->lnz + (long long) Numeric->unz + (long long) Numeric->nzoff ;
         if (raw_lu > 20000000LL) return ;
 
-        st = (KluJitState *) calloc (1, sizeof (KluJitState)) ;
-        if (!st) return ;
+        void *st_raw = NULL ;
+        if (posix_memalign (&st_raw, 64, sizeof (KluJitState)) != 0 || !st_raw)
+            return ;
+        memset (st_raw, 0, sizeof (KluJitState)) ;
+        st = (KluJitState *) st_raw ;
         st->owner        = Numeric ;
         st->n            = Symbolic->n ;
         st->nblocks      = Symbolic->nblocks ;
@@ -5642,15 +5988,14 @@ static void klu_jit_scan_and_scale_units_avx512
     const double * restrict az_scale,
     double * restrict az_scaled,
     float * restrict az_scaled_f32,
-    const uint8_t * restrict umap,
+    const uint16_t * restrict umap,
     int nz,
     int is_fp32,
     int has_scale,
-    uint64_t *out_lo,
-    uint64_t *out_hi
+    uint64_t * restrict out_w
 )
 {
-    uint64_t d_lo = 0ULL, d_hi = 0ULL ;
+    uint64_t dw [KLU_JIT_MASK_WORDS] = { 0ULL } ;
     const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
     uint64_t * restrict prev_u64     = (uint64_t *) az_prev ;
     int p = 0 ;
@@ -5674,9 +6019,9 @@ static void klu_jit_scan_and_scale_units_avx512
             {
                 int lane = __builtin_ctz (m) ;
                 m &= m - 1u ;
-                uint8_t u = umap [p + lane] ;
-                if (u < 64)       d_lo |= (1ULL << u) ;
-                else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+                uint16_t u = umap [p + lane] ;
+                if (u < KLU_JIT_MAX_UNITS)
+                    dw [u >> 6] |= (1ULL << (u & 63)) ;
             }
         }
     }
@@ -5689,13 +6034,78 @@ static void klu_jit_scan_and_scale_units_avx512
             double sv = (has_scale || is_fp32) ? (Az [p] * az_scale [p]) : Az [p] ;
             if (is_fp32) az_scaled_f32 [p] = (float) sv ;
             else         az_scaled [p]     = sv ;
-            uint8_t u = umap [p] ;
-            if (u < 64)       d_lo |= (1ULL << u) ;
-            else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+            uint16_t u = umap [p] ;
+            if (u < KLU_JIT_MAX_UNITS)
+                dw [u >> 6] |= (1ULL << (u & 63)) ;
         }
     }
-    *out_lo = d_lo ;
-    *out_hi = d_hi ;
+    memcpy (out_w, dw, sizeof (dw)) ;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq")))
+static void klu_jit_scan_and_scale_units_rel_avx512
+(
+    const double * restrict Az,
+    double * restrict az_prev,
+    const double * restrict az_scale,
+    double * restrict az_scaled,
+    float * restrict az_scaled_f32,
+    const uint16_t * restrict umap,
+    int nz,
+    int is_fp32,
+    int has_scale,
+    double rel_tol,
+    uint64_t * restrict out_w
+)
+{
+    uint64_t dw [KLU_JIT_MASK_WORDS] = { 0ULL } ;
+    const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
+    uint64_t * restrict prev_u64     = (uint64_t *) az_prev ;
+    __m512d vrel = _mm512_set1_pd (rel_tol) ;
+    int p = 0 ;
+    for ( ; p + 7 < nz ; p += 8)
+    {
+        __m512i cur = _mm512_loadu_si512 ((const void *) (az_u64 + p)) ;
+        __m512i old = _mm512_loadu_si512 ((const void *) (prev_u64 + p)) ;
+        unsigned int neq = (unsigned int) _mm512_cmpneq_epi64_mask (cur, old) ;
+        if (neq)
+        {
+            __m512d cd   = _mm512_castsi512_pd (cur) ;
+            __m512d od   = _mm512_castsi512_pd (old) ;
+            __m512d diff = _mm512_abs_pd (_mm512_sub_pd (cd, od)) ;
+            __m512d thr  = _mm512_mul_pd (_mm512_abs_pd (od), vrel) ;
+            unsigned int sig = neq & (~(unsigned int) _mm512_cmp_pd_mask (diff, thr, _CMP_LE_OQ) & 0xFFu) ;
+            while (sig)
+            {
+                int lane = __builtin_ctz (sig) ;
+                sig &= sig - 1u ;
+                int idx = p + lane ;
+                double c = Az [idx] ;
+                az_prev [idx] = c ;
+                double sv = (has_scale || is_fp32) ? (c * az_scale [idx]) : c ;
+                if (is_fp32) az_scaled_f32 [idx] = (float) sv ;
+                else         az_scaled [idx]     = sv ;
+                uint16_t u = umap [idx] ;
+                if (u < KLU_JIT_MAX_UNITS)
+                    dw [u >> 6] |= (1ULL << (u & 63)) ;
+            }
+        }
+    }
+    for ( ; p < nz ; p++)
+    {
+        double c = Az [p], o = az_prev [p] ;
+        if (!(fabs (c - o) <= rel_tol * fabs (o)))
+        {
+            az_prev [p] = c ;
+            double sv = (has_scale || is_fp32) ? (c * az_scale [p]) : c ;
+            if (is_fp32) az_scaled_f32 [p] = (float) sv ;
+            else         az_scaled [p]     = sv ;
+            uint16_t u = umap [p] ;
+            if (u < KLU_JIT_MAX_UNITS)
+                dw [u >> 6] |= (1ULL << (u & 63)) ;
+        }
+    }
+    memcpy (out_w, dw, sizeof (dw)) ;
 }
 
 __attribute__((target("avx2")))
@@ -5706,23 +6116,27 @@ static void klu_jit_scan_and_scale_units
     const double * restrict az_scale,
     double * restrict az_scaled,
     float * restrict az_scaled_f32,
-    const uint8_t * restrict umap,
+    const uint16_t * restrict umap,
     int nz,
     int is_fp32,
     int has_scale,
     double rel_tol,
-    uint64_t *out_lo,
-    uint64_t *out_hi
+    uint64_t * restrict out_w
 )
 {
-    if (rel_tol <= 0.0 && g_jit_avx512_ok)
+    if (g_jit_avx512_ok)
     {
-        klu_jit_scan_and_scale_units_avx512 (Az, az_prev, az_scale, az_scaled,
-                                             az_scaled_f32, umap, nz, is_fp32,
-                                             has_scale, out_lo, out_hi) ;
+        if (rel_tol <= 0.0)
+            klu_jit_scan_and_scale_units_avx512 (Az, az_prev, az_scale, az_scaled,
+                                                 az_scaled_f32, umap, nz, is_fp32,
+                                                 has_scale, out_w) ;
+        else
+            klu_jit_scan_and_scale_units_rel_avx512 (Az, az_prev, az_scale, az_scaled,
+                                                     az_scaled_f32, umap, nz, is_fp32,
+                                                     has_scale, rel_tol, out_w) ;
         return ;
     }
-    uint64_t d_lo = 0ULL, d_hi = 0ULL ;
+    uint64_t dw [KLU_JIT_MASK_WORDS] = { 0ULL } ;
     const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
     uint64_t * restrict prev_u64     = (uint64_t *) az_prev ;
     int n_vec = nz >> 2 ;
@@ -5743,19 +6157,19 @@ static void klu_jit_scan_and_scale_units
                 _mm256_storeu_si256 (&vp [v], cur) ;
                 __m256d cd = _mm256_castsi256_pd (cur) ;
                 if (has_scale || is_fp32)
-                    cd = _mm256_mul_pd (cd, _mm256_load_pd (az_scale + base)) ;
+                    cd = _mm256_mul_pd (cd, _mm256_loadu_pd (az_scale + base)) ;
                 if (is_fp32)
-                    _mm_store_ps (az_scaled_f32 + base, _mm256_cvtpd_ps (cd)) ;
+                    _mm_storeu_ps (az_scaled_f32 + base, _mm256_cvtpd_ps (cd)) ;
                 else
-                    _mm256_store_pd (az_scaled + base, cd) ;
+                    _mm256_storeu_pd (az_scaled + base, cd) ;
 
                 while (diff_mask)
                 {
                     int lane = __builtin_ctz (diff_mask) ;
                     diff_mask &= diff_mask - 1 ;
-                    uint8_t u = umap [base + lane] ;
-                    if (u < 64)       d_lo |= (1ULL << u) ;
-                    else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+                    uint16_t u = umap [base + lane] ;
+                    if (u < KLU_JIT_MAX_UNITS)
+                        dw [u >> 6] |= (1ULL << (u & 63)) ;
                 }
             }
         }
@@ -5768,9 +6182,9 @@ static void klu_jit_scan_and_scale_units
                 double sv = (has_scale || is_fp32) ? (Az [p] * az_scale [p]) : Az [p] ;
                 if (is_fp32) az_scaled_f32 [p] = (float) sv ;
                 else         az_scaled [p]     = sv ;
-                uint8_t u = umap [p] ;
-                if (u < 64)       d_lo |= (1ULL << u) ;
-                else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+                uint16_t u = umap [p] ;
+                if (u < KLU_JIT_MAX_UNITS)
+                    dw [u >> 6] |= (1ULL << (u & 63)) ;
             }
         }
     }
@@ -5796,7 +6210,6 @@ static void klu_jit_scan_and_scale_units
                 int sig_mask = (~_mm256_movemask_pd (le)) & 0xF ;
                 if (sig_mask)
                 {
-                    /* Update only lanes that exceeded rel_tol so slow drift is never lost! */
                     while (sig_mask)
                     {
                         int lane = __builtin_ctz (sig_mask) ;
@@ -5807,9 +6220,9 @@ static void klu_jit_scan_and_scale_units
                         double sv = (has_scale || is_fp32) ? (c * az_scale [idx]) : c ;
                         if (is_fp32) az_scaled_f32 [idx] = (float) sv ;
                         else         az_scaled [idx]     = sv ;
-                        uint8_t u = umap [idx] ;
-                        if (u < 64)       d_lo |= (1ULL << u) ;
-                        else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+                        uint16_t u = umap [idx] ;
+                        if (u < KLU_JIT_MAX_UNITS)
+                            dw [u >> 6] |= (1ULL << (u & 63)) ;
                     }
                 }
             }
@@ -5823,15 +6236,14 @@ static void klu_jit_scan_and_scale_units
                 double sv = (has_scale || is_fp32) ? (c * az_scale [p]) : c ;
                 if (is_fp32) az_scaled_f32 [p] = (float) sv ;
                 else         az_scaled [p]     = sv ;
-                uint8_t u = umap [p] ;
-                if (u < 64)       d_lo |= (1ULL << u) ;
-                else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+                uint16_t u = umap [p] ;
+                if (u < KLU_JIT_MAX_UNITS)
+                    dw [u >> 6] |= (1ULL << (u & 63)) ;
             }
         }
     }
 
-    *out_lo = d_lo ;
-    *out_hi = d_hi ;
+    memcpy (out_w, dw, sizeof (dw)) ;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -5957,13 +6369,15 @@ int klu_jit_try_refactor
         }
         else if (st->n_units > 1)
         {
-            uint64_t d_lo = 0ULL, d_hi = 0ULL ;
+            KluMask512 d_mask ;
             klu_jit_scan_and_scale_units (Az, st->az_prev, st->az_scale,
                                           st->az_scaled, st->az_scaled_f32,
                                           st->unit_of_az, st->nz_a, st->is_fp32,
-                                          invRs != NULL, az_rel, &d_lo, &d_hi) ;
+                                          invRs != NULL, az_rel, d_mask.w) ;
 
-            if ((d_lo | d_hi) == 0ULL)
+            uint64_t any_d = d_mask.w [0] | d_mask.w [1] | d_mask.w [2] | d_mask.w [3]
+                           | d_mask.w [4] | d_mask.w [5] | d_mask.w [6] | d_mask.w [7] ;
+            if (any_d == 0ULL)
             {
                 st->calls_ref_zero++ ;
                 Common->status = KLU_OK ;
@@ -5973,22 +6387,21 @@ int klu_jit_try_refactor
                 return 1 ;
             }
 
-            uint64_t prop_lo = d_lo, prop_hi = d_hi ;
-            uint64_t tmp = d_lo ;
-            while (tmp)
+            KluMask512 prop = d_mask ;
+            for (int q = 0 ; q < KLU_JIT_MASK_WORDS ; q++)
             {
-                int u = __builtin_ctzll (tmp) ;
-                prop_lo |= st->dep_mask [u].lo ;
-                prop_hi |= st->dep_mask [u].hi ;
-                tmp &= tmp - 1ULL ;
-            }
-            tmp = d_hi ;
-            while (tmp)
-            {
-                int u = 64 + __builtin_ctzll (tmp) ;
-                prop_lo |= st->dep_mask [u].lo ;
-                prop_hi |= st->dep_mask [u].hi ;
-                tmp &= tmp - 1ULL ;
+                uint64_t tmp = d_mask.w [q] ;
+                int base_u = q << 6 ;
+                while (tmp)
+                {
+                    int u = base_u + __builtin_ctzll (tmp) ;
+                    const uint64_t * restrict dm = st->dep_mask [u].w ;
+                    prop.w [0] |= dm [0] ; prop.w [1] |= dm [1] ;
+                    prop.w [2] |= dm [2] ; prop.w [3] |= dm [3] ;
+                    prop.w [4] |= dm [4] ; prop.w [5] |= dm [5] ;
+                    prop.w [6] |= dm [6] ; prop.w [7] |= dm [7] ;
+                    tmp &= tmp - 1ULL ;
+                }
             }
 
             void *lv_ptr = st->is_fp32 ? (void *) st->lu_val_f32 : (void *) st->lu_val ;
@@ -5997,7 +6410,10 @@ int klu_jit_try_refactor
                 ? (void *) ((float *) st->col_scratch + 32)
                 : (void *) ((double *) st->col_scratch + 16) ;
 
-            int n_dirty = __builtin_popcountll (prop_lo) + __builtin_popcountll (prop_hi) ;
+            int n_dirty = 0 ;
+            for (int q = 0 ; q < KLU_JIT_MASK_WORDS ; q++)
+                n_dirty += __builtin_popcountll (prop.w [q]) ;
+
             if (n_dirty >= st->n_units)
             {
                 bad = st->factor_all_fn (lv_ptr, az_ptr, cs_mid) ;
@@ -6005,21 +6421,21 @@ int klu_jit_try_refactor
             }
             else
             {
-                uint64_t run_lo = prop_lo, run_hi = prop_hi ;
-                while (run_lo)
+                uint64_t l0_hit = 0ULL ;
+                for (int q = 0 ; q < KLU_JIT_MASK_WORDS ; q++)
                 {
-                    int u = __builtin_ctzll (run_lo) ;
-                    bad |= st->unit_fn [u] (lv_ptr, az_ptr, cs_mid) ;
-                    run_lo &= run_lo - 1ULL ;
-                }
-                while (run_hi)
-                {
-                    int u = 64 + __builtin_ctzll (run_hi) ;
-                    bad |= st->unit_fn [u] (lv_ptr, az_ptr, cs_mid) ;
-                    run_hi &= run_hi - 1ULL ;
+                    uint64_t run_w = prop.w [q] ;
+                    l0_hit |= (run_w & st->l0_mask.w [q]) ;
+                    int base_u = q << 6 ;
+                    while (run_w)
+                    {
+                        int u = base_u + __builtin_ctzll (run_w) ;
+                        bad |= st->unit_fn [u] (lv_ptr, az_ptr, cs_mid) ;
+                        run_w &= run_w - 1ULL ;
+                    }
                 }
                 st->calls_ref_inc++ ;
-                if (((prop_lo & st->l0_mask_lo) | (prop_hi & st->l0_mask_hi)) == 0ULL)
+                if (l0_hit == 0ULL)
                     st->calls_l0_skipped++ ;
                 st->inc_cols_run += (unsigned long long) n_dirty ;
                 st->inc_cols_tot += (unsigned long long) st->n_units ;
@@ -6078,20 +6494,20 @@ static int klu_jit_solve_compressed_vec
 
     if (st->is_fp32)
     {
-        double * restrict Ytmp  = st->x_buf ;
         float  * restrict X_f32 = st->x_buf_f32 ;
         const double * restrict cs = st->cs_perm ;
         double max_in = 0.0 ;
 
+        /* Single-pass fused iRs scaling + FP32 cast directly into X_f32 */
         if (iRs)
         {
             for (int k = 0 ; k < n ; k++)
             {
                 double v = r_in [Pnum [k]] * iRs [k] ;
-                Ytmp [k] = v ;
                 double av = fabs (v) ;
-                if (!(av < 1.0e290)) return 0 ;
+                if (__builtin_expect (!(av < 1.0e290), 0)) return 0 ;
                 if (av > max_in) max_in = av ;
+                X_f32 [k] = (float) v ;
             }
         }
         else
@@ -6099,10 +6515,10 @@ static int klu_jit_solve_compressed_vec
             for (int k = 0 ; k < n ; k++)
             {
                 double v = r_in [Pnum [k]] ;
-                Ytmp [k] = v ;
                 double av = fabs (v) ;
-                if (!(av < 1.0e290)) return 0 ;
+                if (__builtin_expect (!(av < 1.0e290), 0)) return 0 ;
                 if (av > max_in) max_in = av ;
+                X_f32 [k] = (float) v ;
             }
         }
 
@@ -6113,20 +6529,23 @@ static int klu_jit_solve_compressed_vec
             return 1 ;
         }
 
-        double in_scale = 1.0, out_scale = 1.0 ;
+        double out_scale = 1.0 ;
         if (__builtin_expect (max_in < 1.0e-18 || max_in > 1.0e18, 0))
         {
             int exp2 = 0 ;
             (void) frexp (max_in, &exp2) ;
-            in_scale  = ldexp (1.0, -exp2) ;
-            out_scale = ldexp (1.0,  exp2) ;
-            for (int k = 0 ; k < n ; k++)
-                X_f32 [k] = (float) (Ytmp [k] * in_scale) ;
-        }
-        else
-        {
-            for (int k = 0 ; k < n ; k++)
-                X_f32 [k] = (float) Ytmp [k] ;
+            double in_scale = ldexp (1.0, -exp2) ;
+            out_scale       = ldexp (1.0,  exp2) ;
+            if (iRs)
+            {
+                for (int k = 0 ; k < n ; k++)
+                    X_f32 [k] = (float) ((r_in [Pnum [k]] * iRs [k]) * in_scale) ;
+            }
+            else
+            {
+                for (int k = 0 ; k < n ; k++)
+                    X_f32 [k] = (float) (r_in [Pnum [k]] * in_scale) ;
+            }
         }
 
         if (st->has_flat_csc)
@@ -6143,7 +6562,7 @@ static int klu_jit_solve_compressed_vec
             {
                 double v = (double) X_f32 [k] * cs [k] ;
                 double av = fabs (v) ;
-                if (!(av < 1.0e150)) return 0 ;
+                if (__builtin_expect (!(av < 1.0e150), 0)) return 0 ;
                 if (av > max_dx) max_dx = av ;
                 dx_out [Q [k]] = v ;
             }
@@ -6154,7 +6573,7 @@ static int klu_jit_solve_compressed_vec
             {
                 double v = (double) X_f32 [k] * (cs [k] * out_scale) ;
                 double av = fabs (v) ;
-                if (!(av < 1.0e150)) return 0 ;
+                if (__builtin_expect (!(av < 1.0e150), 0)) return 0 ;
                 if (av > max_dx) max_dx = av ;
                 dx_out [Q [k]] = v ;
             }
@@ -6628,10 +7047,9 @@ int klu_jit_try_smp_solve_delta
 
     /* 3. Adaptive 1-Step FP64 Iterative Refinement when using FP32 LU:
      *    - default mode (!ef): refine whenever max_dx > 1e-5 (-> full 1e-14 FP64 step!)
-     *    - exp_fast mode (ef): refine on large switching steps max_dx > 5e-3 so Newton
-     *      converges quadratically in 0 extra CKTload iterations; skip on polishing steps! */
-    if (st->is_fp32 && st->r2_f64 &&
-        ((!ef && max_dx > 1.0e-5) || (ef && max_dx > 5.0e-3)))
+     *    - exp_fast mode (ef): refine >5e-3 on VLSI (n>=10k) and >5e-4 on switched-cap/mixed (<10k) */
+    double ir_lim = !ef ? 1.0e-5 : ((n >= 10000) ? 5.0e-3 : 5.0e-4) ;
+    if (st->is_fp32 && st->r2_f64 && max_dx > ir_lim)
     {
         klu_jit_residual_compressed_f64 (n, Ap, Ai, Ax, r_comp, dx, st->r2_f64) ;
         double max_dx2 = 0.0 ;
