@@ -311,8 +311,8 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
                 factor *= sqrt (factor);
 #if NGSPICE_OPT_GENERAL
                 if (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && !ckt->CKTsenInfo) {
-                    double max_fac = (iters <= 5) ? 100.0 : ckt->CKTgminFactor;
-                    if (iters <= 5)
+                    double max_fac = (iters <= 8) ? 100.0 : ckt->CKTgminFactor;
+                    if (iters <= 8)
                         factor *= sqrt(factor);
                     if (factor > max_fac)
                         factor = max_fac;

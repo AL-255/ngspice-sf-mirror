@@ -3556,10 +3556,27 @@ static void rem_unused_mos_models(struct card* deck) {
     if (!cp_getvar("scale", CP_REAL, &scale, 0))
         scale = 1;
     /* the old way to remove unused models */
-    struct nscope* root = inp_add_levels(deck);
-    comment_out_unused_subckt_models(deck);
-    inp_rem_unused_models(root, deck);
-    inp_rem_levels(root);
+#if NGSPICE_OPT_GENERAL
+    bool need_scope_rem = FALSE;
+    for (tmpc = deck; tmpc; tmpc = tmpc->nextcard) {
+        const char *cl = tmpc->line;
+        if (ciprefix(".subckt", cl)) {
+            need_scope_rem = TRUE;
+            break;
+        }
+        if (ciprefix(".model", cl) && strstr(cl, " wmin=") == NULL) {
+            need_scope_rem = TRUE;
+            break;
+        }
+    }
+    if (need_scope_rem)
+#endif
+    {
+        struct nscope* root = inp_add_levels(deck);
+        comment_out_unused_subckt_models(deck);
+        inp_rem_unused_models(root, deck);
+        inp_rem_levels(root);
+    }
     /* remove unused binning models */
     for (tmpc = deck; tmpc; tmppc = tmpc, tmpc = tmpc->nextcard) {
         char* curr_line;

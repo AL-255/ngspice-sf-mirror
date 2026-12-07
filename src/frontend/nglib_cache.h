@@ -789,8 +789,8 @@ nglib_append_card(struct card **head, struct card **tail, const char *line, int 
     return c;
 }
 
-int
-nglib_precompile(const char *in_file, const char *out_file)
+static int
+nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
 {
     if (!in_file || !out_file) {
         fprintf(cp_err, "Error: precompile requires <out.nglib> <in_pdk.spice>\n");
@@ -888,6 +888,8 @@ nglib_precompile(const char *in_file, const char *out_file)
     nglib_append_card(&synth_head, &synth_tail, "* nglib_precompile_eval", 0);
     int sln = 1;
     for (struct card *c = top_head; c; c = c->nextcard) {
+        if (c->line && (ciprefix(".option", c->line) || ciprefix(".global", c->line)))
+            continue;
         struct card *sc = nglib_append_card(&synth_head, &synth_tail, c->line, sln++);
         sc->linesource = c->linesource;
     }
@@ -1079,13 +1081,15 @@ nglib_precompile(const char *in_file, const char *out_file)
     tfree(tmp_path);
 
     double dt_ms = nglib_now_ms() - t0;
-    fprintf(stdout,
-            "Precompiled library '%s' -> '%s': %u cards (%d models, %d subckts), "
-            "folded %d zero-switch exprs, eliminated %d dead local params, %.1f KiB in %.1f ms\n",
-            in_file, out_file, num_cards, n_models, n_subckts,
-            folded_exprs, dead_params,
-            (double)(sizeof(hdr) + (size_t)num_cards * 4 + total_str_bytes) / 1024.0,
-            dt_ms);
+    if (!silent) {
+        fprintf(stdout,
+                "Precompiled library '%s' -> '%s': %u cards (%d models, %d subckts), "
+                "folded %d zero-switch exprs, eliminated %d dead local params, %.1f KiB in %.1f ms\n",
+                in_file, out_file, num_cards, n_models, n_subckts,
+                folded_exprs, dead_params,
+                (double)(sizeof(hdr) + (size_t)num_cards * 4 + total_str_bytes) / 1024.0,
+                dt_ms);
+    }
 
     nglib_free_cards(top_head);
     nglib_free_cards(synth_head);
@@ -1094,6 +1098,12 @@ nglib_precompile(const char *in_file, const char *out_file)
     for (int i = 0; i < nzeros; i++) tfree(zeros[i]);
     FREE(zeros);
     return 0;
+}
+
+int
+nglib_precompile(const char *in_file, const char *out_file)
+{
+    return nglib_precompile_ex(in_file, out_file, 0);
 }
 
 #if NGSPICE_OPT_GENERAL
@@ -1510,6 +1520,84 @@ ng_scan_line_tokens_bfs(const char *line, NgTokSet *ts,
     }
 }
 
+static inline int
+ng_is_ident_ch(unsigned char c)
+{
+    return ((unsigned)((c | 0x20u) - 'a') < 26u) || ((unsigned)(c - '0') < 10u) ||
+           c == '_' || c == '$';
+}
+
+static void
+ng_scan_ident_tokens(const char *line, NgTokSet *id_ts)
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '*')
+        return;
+    char buf[128];
+    while (*p) {
+        while (*p && !ng_is_ident_ch((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && ng_is_ident_ch((unsigned char)*p)) p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0 || len >= sizeof(buf) || isdigit_c(start[0]))
+            continue;
+        for (size_t i = 0; i < len; i++)
+            buf[i] = tolower_c(start[i]);
+        buf[len] = '\0';
+        uint32_t h = ng_fnv1a_lower(buf, len);
+        (void)ng_tokset_add(id_ts, buf, len, h);
+    }
+}
+
+static int
+ng_parse_single_param_card(const char *s, char *name_out, size_t name_cap,
+                           uint32_t *hash_out, const char **rhs_out)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    if (!ciprefix(".param", s) || (s[6] != ' ' && s[6] != '\t'))
+        return 0;
+    const char *p = s + 6;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *ns = p;
+    while (*p && ng_is_ident_ch((unsigned char)*p)) p++;
+    size_t nlen = (size_t)(p - ns);
+    if (nlen == 0 || nlen >= name_cap || isdigit_c(ns[0]))
+        return -1;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '=')
+        return -1;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strchr(p, '=') != NULL)
+        return -1; /* multi-param or comparison: keep conservatively */
+    for (size_t i = 0; i < nlen; i++)
+        name_out[i] = tolower_c(ns[i]);
+    name_out[nlen] = '\0';
+    *hash_out = ng_fnv1a_lower(name_out, nlen);
+    *rhs_out = p;
+    return 1;
+}
+
+static int
+ng_rhs_has_ident(const char *p)
+{
+    for (; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '_' || c == '$')
+            return 1;
+        unsigned char lc = c | 0x20u;
+        if ((unsigned)(lc - 'a') < 26u) {
+            if (lc == 'e' && p[1] != '\0' &&
+                (isdigit_c(p[1]) || ((p[1] == '+' || p[1] == '-') && isdigit_c(p[2]))))
+                continue;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static inline struct card *
 ng_materialize_one_card(const NgDeckIndex *idx, uint32_t i,
                         char *src_tag, int *lnum)
@@ -1557,26 +1645,34 @@ ng_deck_index_splice_multi(struct card *deck_root,
     }
 
     NgTokSet ts;
+    NgTokSet id_ts;
     uint8_t **used = NULL;
+    uint8_t **keep_top = NULL;
     NgBfsItem *q = NULL;
     int q_head = 0, q_tail = 0, q_cap = 0;
 
     if (can_filter) {
         ng_tokset_init(&ts);
+        ng_tokset_init(&id_ts);
         used = TMALLOC(uint8_t *, n_anchors);
+        keep_top = TMALLOC(uint8_t *, n_anchors);
         for (int k = 0; k < n_anchors; k++) {
             int ns = indices[k]->num_subckts;
             used[k] = TMALLOC(uint8_t, ns > 0 ? ns : 1);
             memset(used[k], 0, (size_t)(ns > 0 ? ns : 1));
+            uint32_t nc = indices[k]->num_cards;
+            keep_top[k] = TMALLOC(uint8_t, nc > 0 ? nc : 1);
+            memset(keep_top[k], 0, (size_t)(nc > 0 ? nc : 1));
         }
 
         /* Seed from all non-comment lines in the user deck */
         for (struct card *c = deck_root; c; c = c->nextcard) {
             ng_scan_line_tokens_bfs(c->line, &ts, n_anchors, indices, used,
                                     &q, &q_tail, &q_cap);
+            ng_scan_ident_tokens(c->line, &id_ts);
         }
 
-        /* Also seed from any top-level non-param/non-option lines inside libraries */
+        /* Also seed from any top-level non-param lines inside libraries */
         for (int k = 0; k < n_anchors; k++) {
             const NgDeckIndex *idx = indices[k];
             for (uint32_t i = 0; i < idx->num_cards; i++) {
@@ -1586,6 +1682,17 @@ ng_deck_index_splice_multi(struct card *deck_root,
                     if (*s != '.') {
                         ng_scan_line_tokens_bfs(s, &ts, n_anchors, indices, used,
                                                 &q, &q_tail, &q_cap);
+                        ng_scan_ident_tokens(s, &id_ts);
+                        keep_top[k][i] = 1;
+                    } else {
+                        char pnm[128];
+                        uint32_t ph = 0;
+                        const char *prhs = NULL;
+                        int pk = ng_parse_single_param_card(s, pnm, sizeof(pnm), &ph, &prhs);
+                        if (pk <= 0) {
+                            keep_top[k][i] = 1;
+                            ng_scan_ident_tokens(s, &id_ts);
+                        }
                     }
                 }
             }
@@ -1596,10 +1703,61 @@ ng_deck_index_splice_multi(struct card *deck_root,
             NgBfsItem it = q[q_head++];
             const NgDeckIndex *idx = indices[it.k];
             const NgSubcktSpan *sub = &idx->subckts[it.si];
-            for (uint32_t j = sub->start + 1; j < sub->end; j++) {
-                ng_scan_line_tokens_bfs(idx->payload + idx->offsets[j], &ts,
-                                        n_anchors, indices, used,
-                                        &q, &q_tail, &q_cap);
+            for (uint32_t j = sub->start; j <= sub->end; j++) {
+                const char *sl = idx->payload + idx->offsets[j];
+                if (j > sub->start && j < sub->end) {
+                    ng_scan_line_tokens_bfs(sl, &ts,
+                                            n_anchors, indices, used,
+                                            &q, &q_tail, &q_cap);
+                }
+                ng_scan_ident_tokens(sl, &id_ts);
+            }
+        }
+
+        /* Also scan any reachable .model line that still has expressions */
+        for (int k = 0; k < n_anchors; k++) {
+            const NgDeckIndex *idx = indices[k];
+            for (uint32_t i = 0; i < idx->num_cards; i++) {
+                if (idx->card_kind[i] == 2) {
+                    int mid = idx->card_aux_id[i];
+                    const NgModelSpan *m = &idx->models[mid];
+                    if (idx->has_ako ||
+                        ng_tokset_has(&ts, m->name, m->name_hash) ||
+                        (m->base && ng_tokset_has(&ts, m->base, m->base_hash)))
+                    {
+                        const char *ml = idx->payload + idx->offsets[i];
+                        if (strchr(ml, '{') || strchr(ml, '\''))
+                            ng_scan_ident_tokens(ml, &id_ts);
+                    }
+                }
+            }
+        }
+
+        /* Backward fixed-point liveness over top-level single .param cards */
+        int p_changed = 1;
+        while (p_changed) {
+            p_changed = 0;
+            for (int k = 0; k < n_anchors; k++) {
+                const NgDeckIndex *idx = indices[k];
+                for (uint32_t i = 0; i < idx->num_cards; i++) {
+                    if (idx->card_kind[i] != 0 || keep_top[k][i])
+                        continue;
+                    const char *s = idx->payload + idx->offsets[i];
+                    char pnm[128];
+                    uint32_t ph = 0;
+                    const char *prhs = NULL;
+                    if (ng_parse_single_param_card(s, pnm, sizeof(pnm), &ph, &prhs) == 1) {
+                        if (ng_tokset_has(&id_ts, pnm, ph)) {
+                            keep_top[k][i] = 1;
+                            if (ng_rhs_has_ident(prhs)) {
+                                ng_scan_ident_tokens(prhs, &id_ts);
+                                p_changed = 1;
+                            }
+                        }
+                    } else {
+                        keep_top[k][i] = 1;
+                    }
+                }
             }
         }
     }
@@ -1620,6 +1778,8 @@ ng_deck_index_splice_multi(struct card *deck_root,
                 if (kind == 3)
                     continue;
                 if (kind == 0) {
+                    if (!keep_top[k][i])
+                        continue;
                     struct card *nc = ng_materialize_one_card(idx, i, src_tags[k], &lnum);
                     if (tail) tail->nextcard = nc; else head = nc;
                     tail = nc;
@@ -1661,9 +1821,13 @@ ng_deck_index_splice_multi(struct card *deck_root,
 
     if (can_filter) {
         ng_tokset_free(&ts);
-        for (int k = 0; k < n_anchors; k++)
+        ng_tokset_free(&id_ts);
+        for (int k = 0; k < n_anchors; k++) {
             FREE(used[k]);
+            FREE(keep_top[k]);
+        }
         FREE(used);
+        FREE(keep_top);
         FREE(q);
     }
 }

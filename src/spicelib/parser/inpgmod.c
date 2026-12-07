@@ -42,11 +42,82 @@ extern INPmodel *modtab;
 extern NGHASHPTR modtabhash;
 
 
+#if NGSPICE_OPT_GENERAL
+typedef struct {
+    const IFparm *base_ptr;
+    int           num_parms;
+    int           mask;
+    IFparm      **slots;
+} NgModParmHash;
+
+#define NG_MOD_PARM_DEV_CACHE_MAX 32
+static NgModParmHash s_mod_parm_cache[NG_MOD_PARM_DEV_CACHE_MAX];
+static int s_mod_parm_cache_cnt = 0;
+
+static inline uint32_t ng_modparm_str_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++) {
+        h ^= (uint32_t)(unsigned char)*s;
+        h *= 16777619u;
+    }
+    return h;
+}
+#endif
+
 static IFparm *
 find_model_parameter(const char *name, IFdevice *device)
 {
     IFparm *p = device->modelParms;
-    IFparm *p_end = p + *(device->numModelParms);
+    int nparms = *(device->numModelParms);
+#if NGSPICE_OPT_GENERAL
+    if (p && nparms >= 24) {
+        NgModParmHash *mh = NULL;
+        for (int i = 0; i < s_mod_parm_cache_cnt; i++) {
+            if (s_mod_parm_cache[i].base_ptr == p && s_mod_parm_cache[i].num_parms == nparms) {
+                mh = &s_mod_parm_cache[i];
+                break;
+            }
+        }
+        if (!mh && s_mod_parm_cache_cnt < NG_MOD_PARM_DEV_CACHE_MAX) {
+            int cap = 64;
+            while (cap < nparms * 2)
+                cap <<= 1;
+            IFparm **slots = TMALLOC(IFparm *, cap);
+            if (slots) {
+                memset(slots, 0, (size_t)cap * sizeof(IFparm *));
+                int mask = cap - 1;
+                for (int k = 0; k < nparms; k++) {
+                    const char *kw = p[k].keyword;
+                    if (!kw) continue;
+                    uint32_t b = ng_modparm_str_hash(kw) & (uint32_t)mask;
+                    while (slots[b] != NULL) {
+                        if (strcmp(slots[b]->keyword, kw) == 0)
+                            break;
+                        b = (b + 1u) & (uint32_t)mask;
+                    }
+                    if (slots[b] == NULL)
+                        slots[b] = &p[k];
+                }
+                mh = &s_mod_parm_cache[s_mod_parm_cache_cnt++];
+                mh->base_ptr  = p;
+                mh->num_parms = nparms;
+                mh->mask      = mask;
+                mh->slots     = slots;
+            }
+        }
+        if (mh) {
+            uint32_t b = ng_modparm_str_hash(name) & (uint32_t)mh->mask;
+            while (mh->slots[b] != NULL) {
+                if (strcmp(mh->slots[b]->keyword, name) == 0)
+                    return mh->slots[b];
+                b = (b + 1u) & (uint32_t)mh->mask;
+            }
+            return NULL;
+        }
+    }
+#endif
+    IFparm *p_end = p + nparms;
 
     for (; p < p_end; p++)
         if (strcmp(name, p->keyword) == 0)

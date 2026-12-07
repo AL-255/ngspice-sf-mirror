@@ -99,6 +99,7 @@ static struct NgDeckIndex *ng_deck_index_create_from_cards(struct card *first,
                                                            struct card *stop_excl);
 static void ng_deck_index_destroy(struct NgDeckIndex *idx);
 static const struct NgDeckIndex *nglib_get_cached_index(const char *blob_path);
+static int nglib_precompile_ex(const char *in_file, const char *out_file, int silent);
 static void ng_deck_index_splice_multi(struct card *deck_root,
                                        int n_anchors,
                                        struct card **anchors,
@@ -623,7 +624,19 @@ typedef struct {
     char    **lines;
     int      *linenum_orig;
     int      *dep_idx;
+    bool      is_pure_pdk_lib;
+    bool      precomp_failed;
+    char     *precomp_blob_path;
 } NgIncCacheEntry;
+
+typedef struct {
+    struct card     *anchor;
+    NgIncCacheEntry *ce;
+} NgPendingPdkInc;
+
+#define NG_MAX_PENDING_PDK_INC 8
+static NgPendingPdkInc ng_pending_pdk_incs[NG_MAX_PENDING_PDK_INC];
+static int ng_num_pending_pdk_incs = 0;
 
 static NgIncCacheEntry ng_inc_cache[NG_INC_CACHE_MAX];
 static int ng_inc_cache_count = 0;
@@ -632,6 +645,7 @@ static void ng_inc_free_one(NgIncCacheEntry *e)
 {
     tfree(e->resolved_path);
     tfree(e->dir_name);
+    tfree(e->precomp_blob_path);
     for (int i = 0; i < e->num_deps; i++)
         tfree(e->deps[i].path);
     FREE(e->deps);
@@ -775,6 +789,113 @@ static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
                 di = added;
             }
             e->dep_idx[k] = di;
+        }
+    }
+
+    if (!inc_had_if && n > 0) {
+        bool pure_ok = TRUE;
+        bool saw_lib = FALSE;
+        bool prev_param = FALSE;
+        for (int k = 0; k < n; k++) {
+            const char *s = skip_ws(e->lines[k]);
+            if (!*s || *s == '*')
+                continue;
+            if (*s == '+') {
+                if (!prev_param || strstr(s, "gauss") || strstr(s, "unif") || strstr(s, "temper")) {
+                    pure_ok = FALSE;
+                    break;
+                }
+                continue;
+            }
+            if (ciprefix(".lib", s) && !ciprefix(".libsave", s)) {
+                saw_lib = TRUE;
+                prev_param = FALSE;
+            } else if (ciprefix(".option", s) || ciprefix(".global", s)) {
+                prev_param = FALSE;
+            } else if (ciprefix(".param", s)) {
+                if (strstr(s, "gauss") || strstr(s, "unif") || strstr(s, "temper")) {
+                    pure_ok = FALSE;
+                    break;
+                }
+                prev_param = TRUE;
+            } else {
+                pure_ok = FALSE;
+                break;
+            }
+        }
+        if (pure_ok && saw_lib) {
+            e->is_pure_pdk_lib = TRUE;
+            /* Compute deterministic 64-bit hash over card lines, sub-include deps, & resolved .lib file metadata */
+            uint64_t kh = 14695981039346656037ULL;
+            kh ^= (uint64_t)pre_mask;
+            kh *= 1099511628211ULL;
+            for (int di = 1; di < e->num_deps; di++) {
+                for (const char *rp = e->deps[di].path; *rp; rp++) {
+                    kh ^= (uint64_t)(unsigned char)*rp;
+                    kh *= 1099511628211ULL;
+                }
+                uint64_t meta[3] = {
+                    (uint64_t)e->deps[di].st_size,
+                    (uint64_t)e->deps[di].mtime_sec,
+                    (uint64_t)e->deps[di].mtime_nsec
+                };
+                const unsigned char *mb = (const unsigned char *)meta;
+                for (size_t bi = 0; bi < sizeof(meta); bi++) {
+                    kh ^= (uint64_t)mb[bi];
+                    kh *= 1099511628211ULL;
+                }
+            }
+            for (int k = 0; k < n; k++) {
+                const char *s = skip_ws(e->lines[k]);
+                if (!*s || *s == '*')
+                    continue;
+                for (const char *t = s; *t; t++) {
+                    kh ^= (uint64_t)(unsigned char)*t;
+                    kh *= 1099511628211ULL;
+                }
+                kh ^= 0x0aULL;
+                kh *= 1099511628211ULL;
+                if (ciprefix(".lib", s) && !ciprefix(".libsave", s)) {
+                    const char *p = skip_non_ws(s);
+                    p = skip_ws(p);
+                    char lpath[512];
+                    size_t lp = 0;
+                    if (*p == '"' || *p == '\'') {
+                        char q = *p++;
+                        while (*p && *p != q && lp + 1 < sizeof(lpath))
+                            lpath[lp++] = *p++;
+                    } else {
+                        while (*p && !isspace_c(*p) && lp + 1 < sizeof(lpath))
+                            lpath[lp++] = *p++;
+                    }
+                    lpath[lp] = '\0';
+                    if (lp > 0) {
+                        char *lr = inp_pathresolve_at(lpath, e->dir_name);
+                        if (lr) {
+                            for (const char *rp = lr; *rp; rp++) {
+                                kh ^= (uint64_t)(unsigned char)*rp;
+                                kh *= 1099511628211ULL;
+                            }
+                            struct stat lst;
+                            if (stat(lr, &lst) == 0) {
+                                time_t lms; long lmn;
+                                nglib_get_stat_mtime(&lst, &lms, &lmn);
+                                uint64_t lm[3] = { (uint64_t)lst.st_size, (uint64_t)lms, (uint64_t)lmn };
+                                const unsigned char *mb = (const unsigned char *)lm;
+                                for (size_t bi = 0; bi < sizeof(lm); bi++) {
+                                    kh ^= (uint64_t)mb[bi];
+                                    kh *= 1099511628211ULL;
+                                }
+                            }
+                            tfree(lr);
+                        }
+                    }
+                }
+            }
+            char bpath[256];
+            snprintf(bpath, sizeof(bpath), "/var/tmp/ngspice_auto_nglib_v1/pdk_%016llx.nglib",
+                     (unsigned long long)kh);
+            e->precomp_blob_path = copy(bpath);
         }
     }
     ng_inc_cache_count++;
@@ -1804,11 +1925,83 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         struct card *detached_ctrl_head   = NULL;
         struct card *detached_ctrl_tail   = NULL;
         struct card *detached_ctrl_endc   = NULL;
+        struct card *detached_models_head = NULL;
+        struct card *detached_models_tail = NULL;
         if (!nglib_precompiling) {
             has_if = FALSE;
             if (!intfile) {
                 inp_prune_unreachable_subckts(cc);
                 working = cc->nextcard;
+
+                /* Check if deck has any .if directive before detaching flat cards */
+                bool deck_has_if = FALSE;
+                for (struct card *p = working; p; p = p->nextcard) {
+                    const char *ls = skip_ws(p->line);
+                    if (ciprefix(".if", ls) || ciprefix(".elseif", ls) ||
+                        ciprefix(".else", ls) || ciprefix(".endif", ls))
+                    {
+                        deck_has_if = TRUE;
+                        break;
+                    }
+                }
+
+                /* Temporarily detach pure pre-evaluated flat binned BSIM4 .model <base>.<bin>
+                 * cards (already expanded by .nglib with zero '{', '\'', 'temper', or 'ako:')
+                 * so the 35 netlist/numparam passes do not re-scan and re-allocate 112+ KB of
+                 * flat numeric BSIM4 model strings on every circuit load! */
+                if (!deck_has_if) {
+                    int m_sub_d = 0, m_ctrl_d = 0;
+                    struct card *m_prev = cc;
+                    struct card *mp = cc->nextcard;
+                    while (mp) {
+                        const char *ls = skip_ws(mp->line);
+                        if (ciprefix(".control", ls)) { m_ctrl_d++; m_prev = mp; mp = mp->nextcard; continue; }
+                        if (ciprefix(".endc", ls)) { if (m_ctrl_d > 0) m_ctrl_d--; m_prev = mp; mp = mp->nextcard; continue; }
+                        if (m_ctrl_d == 0 && ciprefix(".subckt", ls)) { m_sub_d++; m_prev = mp; mp = mp->nextcard; continue; }
+                        if (m_ctrl_d == 0 && ciprefix(".ends", ls)) { if (m_sub_d > 0) m_sub_d--; m_prev = mp; mp = mp->nextcard; continue; }
+
+                        if (m_ctrl_d == 0 && m_sub_d == 0 && ciprefix(".model", ls) &&
+                            (ls[6] == ' ' || ls[6] == '\t') && strlen(ls) > 256)
+                        {
+                            const char *ns = skip_ws(ls + 6);
+                            const char *ne = skip_non_ws(ns);
+                            const char *dot = NULL;
+                            for (const char *q = ns; q < ne; q++)
+                                if (*q == '.') dot = q;
+                            bool is_bin_num = (dot != NULL && dot > ns && (dot + 1) < ne);
+                            if (is_bin_num) {
+                                for (const char *q = dot + 1; q < ne; q++) {
+                                    if (!isdigit_c(*q)) { is_bin_num = FALSE; break; }
+                                }
+                            }
+                            const char *ts = skip_ws(ne);
+                            bool is_mos = (ciprefix("nmos", ts) || ciprefix("pmos", ts)) &&
+                                          (ts[4] <= ' ' || ts[4] == '(');
+                            if (is_bin_num && is_mos &&
+                                strchr(ls, '{') == NULL && strchr(ls, '\'') == NULL &&
+                                strstr(ls, "temper") == NULL && strstr(ls, "ako:") == NULL &&
+                                strstr(ls, "gauss") == NULL && strstr(ls, "unif") == NULL &&
+                                strstr(ls, "limit") == NULL &&
+                                (strstr(ls, "level = 54") != NULL || strstr(ls, "level=54") != NULL ||
+                                 strstr(ls, "level = 14") != NULL || strstr(ls, "level=14") != NULL))
+                            {
+                                struct card *nxt = mp->nextcard;
+                                m_prev->nextcard = nxt;
+                                mp->nextcard = NULL;
+                                if (detached_models_tail)
+                                    detached_models_tail->nextcard = mp;
+                                else
+                                    detached_models_head = mp;
+                                detached_models_tail = mp;
+                                mp = nxt;
+                                continue;
+                            }
+                        }
+                        m_prev = mp;
+                        mp = mp->nextcard;
+                    }
+                    working = cc->nextcard;
+                }
 
                 /* If the deck contains a single large meas-free .control ... .endc block
                  * (e.g. multi-thousand-line batch control scripts), temporarily unlink its
@@ -1993,6 +2186,11 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             detached_ctrl_anchor->nextcard = detached_ctrl_head;
             detached_ctrl_anchor = NULL;
         }
+        if (detached_models_head && detached_models_tail) {
+            detached_models_tail->nextcard = cc->nextcard;
+            cc->nextcard = detached_models_head;
+            detached_models_head = detached_models_tail = NULL;
+        }
 #endif
 
         /* get max. line length and number of lines in input deck,
@@ -2138,8 +2336,10 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
     wl_append_word(&sourceinfo, &sourceinfo, sourcelineinfo);
 
 #if NGSPICE_OPT_GENERAL
-    if (call_depth == 0 && !ng_reading_a_lib)
+    if (call_depth == 0 && !ng_reading_a_lib) {
         ng_num_pending_nglibs = 0;
+        ng_num_pending_pdk_incs = 0;
+    }
 #endif
 
     /* Native Spectre (.scs) compatibility translation */
@@ -2423,6 +2623,9 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                 controlled_exit(EXIT_FAILURE);
             }
 
+#if NGSPICE_OPT_GENERAL
+            NgIncCacheEntry *deferred_pdk_ce = NULL;
+#endif
             {
                 char* y_resolved = inp_pathresolve_at(y, dir_name);
                 char* y_dir_name;
@@ -2451,7 +2654,17 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                     uint32_t pre_mask = nglib_current_compat_mask();
                     NgIncCacheEntry *ce = ng_inc_cache_lookup(y_resolved, pre_mask);
                     if (ce) {
-                        newcard = ng_inc_cache_materialize(ce);
+                        if (call_depth == 0 && !ng_reading_a_lib && !newcompat.s3 &&
+                            ce->is_pure_pdk_lib && !ce->precomp_failed &&
+                            ce->precomp_blob_path != NULL &&
+                            ng_num_pending_pdk_incs < NG_MAX_PENDING_PDK_INC &&
+                            ng_num_pending_nglibs + ng_num_pending_pdk_incs < NG_MAX_PENDING_SPLICE)
+                        {
+                            deferred_pdk_ce = ce;
+                            newcard = NULL;
+                        } else {
+                            newcard = ng_inc_cache_materialize(ce);
+                        }
                         strncpy(oldpath, ce->dir_name, 511);
                         if (!dir_name)
                             dir_name = copy(ce->dir_name);
@@ -2497,6 +2710,20 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                     {
                         ng_inc_cache_store(y_resolved, y_dir_name, pre_mask, post_mask,
                                            inc_had_if, newcard);
+                        /* If a warm precompiled .nglib blob already exists on disk from an earlier run,
+                         * use it even on the 1st circuit of this process! */
+                        NgIncCacheEntry *ce0 = ng_inc_cache_lookup(y_resolved, pre_mask);
+                        struct stat st_b0;
+                        if (ce0 && call_depth == 0 && !ng_reading_a_lib && !newcompat.s3 &&
+                            ce0->is_pure_pdk_lib && !ce0->precomp_failed &&
+                            ce0->precomp_blob_path && stat(ce0->precomp_blob_path, &st_b0) == 0 &&
+                            ng_num_pending_pdk_incs < NG_MAX_PENDING_PDK_INC &&
+                            ng_num_pending_nglibs + ng_num_pending_pdk_incs < NG_MAX_PENDING_SPLICE)
+                        {
+                            line_free_x(newcard, TRUE);
+                            newcard = NULL;
+                            deferred_pdk_ce = ce0;
+                        }
                     }
                 }
 #else
@@ -2542,6 +2769,14 @@ inc_have_newcard:;
 
             char* tmpstr = copy(nexttok(buffer));
             wl_append_word(&sourceinfo, &sourceinfo, tmpstr);
+
+#if NGSPICE_OPT_GENERAL
+            if (deferred_pdk_ce) {
+                ng_pending_pdk_incs[ng_num_pending_pdk_incs].anchor = end;
+                ng_pending_pdk_incs[ng_num_pending_pdk_incs].ce = deferred_pdk_ce;
+                ng_num_pending_pdk_incs++;
+            }
+#endif
 
             /*  Set the compatibility mode flag to 1, if pslt is read. */
             for (tmpcard = newcard; tmpcard; tmpcard = tmpcard->nextcard) {
@@ -2872,6 +3107,100 @@ inc_have_newcard:;
 #endif
 
     inp_stitch_continuation_lines(cc->nextcard);
+
+#if NGSPICE_OPT_GENERAL
+    if (call_depth == 0 && !ng_reading_a_lib && ng_num_pending_pdk_incs > 0) {
+        int npdk = ng_num_pending_pdk_incs;
+        NgPendingPdkInc local_pdk[NG_MAX_PENDING_PDK_INC];
+        memcpy(local_pdk, ng_pending_pdk_incs, (size_t)npdk * sizeof(NgPendingPdkInc));
+        ng_num_pending_pdk_incs = 0;
+
+        /* Verify top-level deck has no .param overrides outside .subckt/.control */
+        bool top_has_param = FALSE;
+        int sub_d = 0, ctrl_d = 0;
+        for (const struct card *tc = cc->nextcard; tc; tc = tc->nextcard) {
+            const char *ls = skip_ws(tc->line);
+            if (!*ls || *ls == '*') continue;
+            if (ciprefix(".control", ls)) { ctrl_d++; continue; }
+            if (ciprefix(".endc", ls)) { if (ctrl_d > 0) ctrl_d--; continue; }
+            if (ctrl_d > 0) continue;
+            if (ciprefix(".subckt", ls)) { sub_d++; continue; }
+            if (ciprefix(".ends", ls)) { if (sub_d > 0) sub_d--; continue; }
+            if (sub_d == 0 && (ciprefix(".param", ls) || ciprefix(".if", ls))) {
+                top_has_param = TRUE;
+                break;
+            }
+        }
+
+        for (int pi = 0; pi < npdk; pi++) {
+            NgIncCacheEntry *ce = local_pdk[pi].ce;
+            struct card *anc = local_pdk[pi].anchor;
+            const struct NgDeckIndex *ngidx = NULL;
+
+            if (!top_has_param && !ce->precomp_failed && ce->precomp_blob_path &&
+                ng_num_pending_nglibs < NG_MAX_PENDING_SPLICE)
+            {
+                struct stat st_b;
+                if (stat(ce->precomp_blob_path, &st_b) == 0) {
+                    ngidx = nglib_get_cached_index(ce->precomp_blob_path);
+                }
+                if (!ngidx) {
+                    (void)mkdir("/var/tmp/ngspice_auto_nglib_v1", 0777);
+                    char *saved_title = new_title;
+                    new_title = NULL;
+                    bool saved_has_if = has_if;
+                    int saved_dynmax = dynmaxline;
+                    int saved_pend = ng_num_pending_nglibs;
+                    NgPendingSplice saved_arr[NG_MAX_PENDING_SPLICE];
+                    if (saved_pend > 0)
+                        memcpy(saved_arr, ng_pending_nglibs, (size_t)saved_pend * sizeof(NgPendingSplice));
+                    ng_num_pending_nglibs = 0;
+
+                    int prc = nglib_precompile_ex(ce->resolved_path, ce->precomp_blob_path, 1);
+
+                    tfree(new_title);
+                    new_title = saved_title;
+                    has_if = saved_has_if;
+                    dynmaxline = saved_dynmax;
+                    ng_num_pending_nglibs = saved_pend;
+                    if (saved_pend > 0)
+                        memcpy(ng_pending_nglibs, saved_arr, (size_t)saved_pend * sizeof(NgPendingSplice));
+
+                    if (prc == 0)
+                        ngidx = nglib_get_cached_index(ce->precomp_blob_path);
+                    if (!ngidx)
+                        ce->precomp_failed = TRUE;
+                }
+            }
+
+            if (ngidx) {
+                for (int di = 0; di < ce->num_deps; di++) {
+                    char *dtag = copy(ce->deps[di].path);
+                    add_to_sourcepath(dtag, NULL);
+                    wl_append_word(&sourceinfo, &sourceinfo, dtag);
+                }
+                char *src_tag = copy(ce->resolved_path);
+                wl_append_word(&sourceinfo, &sourceinfo, src_tag);
+                ng_pending_nglibs[ng_num_pending_nglibs].anchor = anc;
+                ng_pending_nglibs[ng_num_pending_nglibs].idx = ngidx;
+                ng_pending_nglibs[ng_num_pending_nglibs].src_tag = src_tag;
+                ng_num_pending_nglibs++;
+            } else {
+                struct card *mat = ng_inc_cache_materialize(ce);
+                if (mat) {
+                    struct card *mtail = mat;
+                    while (mtail->nextcard) {
+                        mtail->linenum = line_number++;
+                        mtail = mtail->nextcard;
+                    }
+                    mtail->linenum = line_number++;
+                    mtail->nextcard = anc->nextcard;
+                    anc->nextcard = mat;
+                }
+            }
+        }
+    }
+#endif
 
 #if NGSPICE_OPT_GENERAL
     if (call_depth == 0 && !comfile && !newcompat.lt && !newcompat.ps && !newcompat.s3) {
@@ -6666,30 +6995,123 @@ static void inp_sort_params(struct card *param_cards,
     // param list is ordered as defined in netlist
 
     skipped = 0;
-    for (i = 0; i < num_params; i++) {
-        for (j = i + 1; j < num_params; j++)
-            if (strcmp(deps[i].param_name, deps[j].param_name) == 0)
-                break;
-        if (j < num_params) {
-            deps[i].skip = 1;
-            skipped++;
-        }
-    }
+#if NGSPICE_OPT_GENERAL
+    if (num_params >= 16) {
+        int hcap = 32;
+        while (hcap < num_params * 2)
+            hcap <<= 1;
+        int hmask = hcap - 1;
+        int *htab = TMALLOC(int, hcap);
+        for (i = 0; i < hcap; i++)
+            htab[i] = -1;
 
-    for (i = 0; i < num_params; i++)
-        if (!deps[i].skip) {
-            char *param = deps[i].param_name;
-            for (j = 0; j < num_params; j++)
-                if (j != i &&
-                        search_plain_identifier(deps[j].param_str, param)) {
-                    if (deps[j].num_deps + 2 >= deps[j].cap_deps) {
-                        deps[j].cap_deps *= 2;
-                        deps[j].depends_on = TREALLOC(char *, deps[j].depends_on, deps[j].cap_deps);
-                    }
-                    deps[j].depends_on[deps[j].num_deps++] = param;
-                    deps[j].depends_on[deps[j].num_deps] = NULL;
+        /* Latest definition wins: insert backwards from num_params-1 down to 0 */
+        for (i = num_params - 1; i >= 0; i--) {
+            const char *nm = deps[i].param_name;
+            uint32_t h = 2166136261u;
+            for (const char *q = nm; *q; q++) {
+                h ^= (uint32_t)(unsigned char)*q;
+                h *= 16777619u;
+            }
+            int slot = (int)(h & (uint32_t)hmask);
+            int dup = 0;
+            while (htab[slot] != -1) {
+                if (strcmp(deps[htab[slot]].param_name, nm) == 0) {
+                    dup = 1;
+                    break;
                 }
+                slot = (slot + 1) & hmask;
+            }
+            if (dup) {
+                deps[i].skip = 1;
+                skipped++;
+            } else {
+                htab[slot] = i;
+            }
         }
+
+        /* Tokenize identifiers in each param_str once instead of O(N^2) strstr */
+        char tbuf[256];
+        for (j = 0; j < num_params; j++) {
+            const char *p = deps[j].param_str;
+            if (!p) continue;
+            while (*p) {
+                while (*p && !(isalnum_c(*p) || *p == '_')) p++;
+                if (!*p) break;
+                const char *ts = p;
+                while (*p && (isalnum_c(*p) || *p == '_')) p++;
+                size_t tl = (size_t)(p - ts);
+                if (tl == 0 || isdigit_c(ts[0]))
+                    continue;
+                char *key = (tl < sizeof(tbuf)) ? tbuf : copy_substring(ts, p);
+                if (key == tbuf) {
+                    memcpy(tbuf, ts, tl);
+                    tbuf[tl] = '\0';
+                }
+                uint32_t h = 2166136261u;
+                for (size_t k = 0; k < tl; k++) {
+                    h ^= (uint32_t)(unsigned char)key[k];
+                    h *= 16777619u;
+                }
+                int slot = (int)(h & (uint32_t)hmask);
+                while (htab[slot] != -1) {
+                    int idx = htab[slot];
+                    if (strcmp(deps[idx].param_name, key) == 0) {
+                        if (idx != j) {
+                            char *param = deps[idx].param_name;
+                            int already = 0;
+                            for (int d = 0; d < deps[j].num_deps; d++) {
+                                if (deps[j].depends_on[d] == param) {
+                                    already = 1;
+                                    break;
+                                }
+                            }
+                            if (!already) {
+                                if (deps[j].num_deps + 2 >= deps[j].cap_deps) {
+                                    deps[j].cap_deps *= 2;
+                                    deps[j].depends_on = TREALLOC(char *, deps[j].depends_on, deps[j].cap_deps);
+                                }
+                                deps[j].depends_on[deps[j].num_deps++] = param;
+                                deps[j].depends_on[deps[j].num_deps] = NULL;
+                            }
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & hmask;
+                }
+                if (key != tbuf)
+                    tfree(key);
+            }
+        }
+        FREE(htab);
+    } else
+#endif
+    {
+        for (i = 0; i < num_params; i++) {
+            for (j = i + 1; j < num_params; j++)
+                if (strcmp(deps[i].param_name, deps[j].param_name) == 0)
+                    break;
+            if (j < num_params) {
+                deps[i].skip = 1;
+                skipped++;
+            }
+        }
+
+        for (i = 0; i < num_params; i++)
+            if (!deps[i].skip) {
+                char *param = deps[i].param_name;
+                for (j = 0; j < num_params; j++)
+                    if (j != i &&
+                            search_plain_identifier(deps[j].param_str, param)) {
+                        if (deps[j].num_deps + 2 >= deps[j].cap_deps) {
+                            deps[j].cap_deps *= 2;
+                            deps[j].depends_on = TREALLOC(char *, deps[j].depends_on, deps[j].cap_deps);
+                        }
+                        deps[j].depends_on[deps[j].num_deps++] = param;
+                        deps[j].depends_on[deps[j].num_deps] = NULL;
+                    }
+            }
+    }
 
     max_level = 0;
     for (i = 0; i < num_params; i++) {

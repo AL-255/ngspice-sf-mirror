@@ -760,15 +760,18 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     unsigned char step_is_be[80];
     memset(step_is_be, 0, sizeof(step_is_be));
     int n_steps = 0;
-    double h1 = (t2_step - t1_step) * 0.25;
-    for (int s = 0; s < 4; s++)
+    const int n_ramp_steps = probe_only ? 2 : 4;
+    double h1 = (t2_step - t1_step) / (double)n_ramp_steps;
+    for (int s = 0; s < n_ramp_steps; s++)
         step_dt[n_steps++] = h1;
 
     double t_after_ramp = t2_step;
     double rem_after_ramp = ckt->CKTfinalTime - t_after_ramp;
-    double span2 = 34.0 * ckt->CKTstep;
+    const int n_act_steps = probe_only ? 32 : 34;
+    const int n_tail_steps = probe_only ? 28 : 32;
+    double span2 = (double)n_act_steps * ckt->CKTstep;
     if (span2 >= 0.90 * rem_after_ramp) {
-        int ns2 = 48;
+        int ns2 = probe_only ? 32 : 48;
         if (use_trap) {
             double h2 = rem_after_ramp / ((double)ns2 + 0.5);
             step_is_be[n_steps] = 1;
@@ -782,26 +785,25 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         }
     } else {
         if (use_trap) {
-            double h2 = span2 / 34.5;
+            double h2 = span2 / ((double)n_act_steps + 0.5);
             step_is_be[n_steps] = 1;
             step_dt[n_steps++] = 0.5 * h2;
-            for (int s = 0; s < 34; s++)
+            for (int s = 0; s < n_act_steps; s++)
                 step_dt[n_steps++] = h2;
             double rem3 = rem_after_ramp - span2;
-            int ns3 = 31;
+            int ns3 = n_tail_steps - 1;
             double h3 = rem3 / ((double)ns3 + 0.5);
             step_is_be[n_steps] = 1;
             step_dt[n_steps++] = 0.5 * h3;
             for (int s = 0; s < ns3; s++)
                 step_dt[n_steps++] = h3;
         } else {
-            double h2 = span2 / 34.0;
-            for (int s = 0; s < 34; s++)
+            double h2 = span2 / (double)n_act_steps;
+            for (int s = 0; s < n_act_steps; s++)
                 step_dt[n_steps++] = h2;
             double rem3 = rem_after_ramp - span2;
-            int ns3 = 32;
-            double h3 = rem3 / (double)ns3;
-            for (int s = 0; s < ns3; s++)
+            double h3 = rem3 / (double)n_tail_steps;
+            for (int s = 0; s < n_tail_steps; s++)
                 step_dt[n_steps++] = h3;
         }
     }
@@ -820,6 +822,7 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     double t_cur = t1_step;
     double h_prev = h1; /* exact since dx(t) == 0 identically for all t <= t1_step! */
     double factored_ag0 = -1.0;
+    int prev_settled = 0;
 
     for (int s = 0; s < n_steps; s++) {
         double h = step_dt[s];
@@ -892,10 +895,18 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
 
         /* Gate 3: Dynamic Small-Signal Envelope Verification */
         if (probe_only) {
+            if (fabs(dx_cur[peq0]) > 0.035)
+                return 0;
+            double max_rem = 0.0;
             for (int i = 0; i < n; i++) {
                 double dxi = dx_cur[i];
-                if (is_volt[i] && fabs(dxi) > 0.035)
-                    return 0;
+                if (is_volt[i]) {
+                    if (fabs(dxi) > 0.035)
+                        return 0;
+                    double rem_i = fabs(dxi - dx_inf[i]);
+                    if (rem_i > max_rem)
+                        max_rem = rem_i;
+                }
                 dx_prev2[i] = dx_prev1[i];
                 dx_prev1[i] = dxi;
             }
@@ -904,6 +915,22 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
                 ckt->CKTprobeResMax = pv;
             ckt->CKTprobeRes1 = pv;
             npts++;
+            if (t_cur > t2_step + 4.0 * ckt->CKTstep &&
+                fabs(dx_cur[peq0] - dx_inf[peq0]) <= 1.5e-6 &&
+                max_rem <= 1.0e-5)
+            {
+                if (prev_settled) {
+                    double pv_inf = x0[peq0 + 1] + gamma[peq0] * dx_inf[peq0];
+                    if (pv_inf > ckt->CKTprobeResMax)
+                        ckt->CKTprobeResMax = pv_inf;
+                    ckt->CKTprobeRes1 = pv_inf;
+                    memcpy(dx_prev1, dx_inf, (size_t)n * sizeof(double));
+                    break;
+                }
+                prev_settled = 1;
+            } else {
+                prev_settled = 0;
+            }
         } else {
             double * restrict dst_pt = sol_pts + (size_t)npts * (size_t)n;
             for (int i = 0; i < n; i++) {

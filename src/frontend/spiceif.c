@@ -1080,6 +1080,102 @@ if_setparam(CKTcircuit *ckt, char **name, char *param, struct dvec *val, int do_
     }
 }
 
+#if NGSPICE_OPT_GENERAL
+bool
+if_resolve_fast_inst_param(CKTcircuit *ckt, const char *dev_in, const char *param_in,
+                           int want_vec, void **out_inst, int *out_pid, unsigned char *out_is_src);
+void
+if_exec_fast_inst_real(CKTcircuit *ckt, void *inst, int pid, unsigned char is_src, double val);
+void
+if_exec_fast_inst_rvec(CKTcircuit *ckt, void *inst, int pid, unsigned char is_src, double *vals, int n);
+
+bool
+if_resolve_fast_inst_param(CKTcircuit *ckt, const char *dev_in, const char *param_in,
+                           int want_vec, void **out_inst, int *out_pid, unsigned char *out_is_src)
+{
+    if (!ckt || !ft_curckt || !dev_in || !*dev_in)
+        return FALSE;
+    char dbuf[128], pbuf[64];
+    size_t dl = strlen(dev_in);
+    if (dl >= sizeof(dbuf))
+        return FALSE;
+    memcpy(dbuf, dev_in, dl + 1);
+    strtolower(dbuf);
+    char *dptr = dbuf;
+    char *pptr = NULL;
+    if (param_in && *param_in) {
+        size_t pl = strlen(param_in);
+        if (pl >= sizeof(pbuf))
+            return FALSE;
+        memcpy(pbuf, param_in, pl + 1);
+        strtolower(pbuf);
+        if (dbuf[0] == 'm' && (eq(pbuf, "w") || eq(pbuf, "l")))
+            return FALSE;
+        pptr = pbuf;
+    }
+    INPretrieve(&dptr, ft_curckt->ci_symtab);
+    GENmodel *mod = NULL;
+    GENinstance *dev = NULL;
+    int typecode = finddev(ckt, dptr, &dev, &mod);
+    if (typecode < 0 || !dev)
+        return FALSE;
+    IFdevice *device = ft_sim->devices[typecode];
+    if (!device)
+        return FALSE;
+    IFparm *opt = parmlookup(device, &dev, pptr, 0, 1);
+    if (!opt || !dev)
+        return FALSE;
+    if (want_vec) {
+        if ((opt->dataType & (IF_VECTOR | IF_VARTYPES)) != (IF_VECTOR | IF_REAL))
+            return FALSE;
+    } else {
+        if ((opt->dataType & IF_VECTOR) || ((opt->dataType & IF_VARTYPES) != IF_REAL))
+            return FALSE;
+    }
+    *out_inst = (void *)dev;
+    *out_pid = opt->id;
+    *out_is_src = (device->name &&
+                   (strcmp(device->name, "Vsource") == 0 || strcmp(device->name, "Isource") == 0))
+                  ? 1 : 0;
+    return TRUE;
+}
+
+void
+if_exec_fast_inst_real(CKTcircuit *ckt, void *inst, int pid, unsigned char is_src, double val)
+{
+    IFvalue nval;
+    nval.rValue = val;
+    (void)ft_sim->setInstanceParm(ckt, (GENinstance *)inst, pid, &nval, NULL);
+    ckt->CKTdcOpValid = 0;
+    ckt->CKTdcOpSmsigValid = 0;
+    if (is_src) {
+        ckt->CKTvsrcTempDirty = 1;
+    } else {
+        ckt->CKTtempDirty = 1;
+        if (ft_curckt)
+            ft_curckt->ci_stash_ineligible = 1;
+    }
+}
+
+void
+if_exec_fast_inst_rvec(CKTcircuit *ckt, void *inst, int pid, unsigned char is_src, double *vals, int n)
+{
+    IFvalue nval;
+    nval.v.numValue = n;
+    nval.v.vec.rVec = vals;
+    (void)ft_sim->setInstanceParm(ckt, (GENinstance *)inst, pid, &nval, NULL);
+    ckt->CKTdcOpValid = 0;
+    ckt->CKTdcOpSmsigValid = 0;
+    if (is_src) {
+        ckt->CKTvsrcTempDirty = 1;
+    } else {
+        ckt->CKTtempDirty = 1;
+        if (ft_curckt)
+            ft_curckt->ci_stash_ineligible = 1;
+    }
+}
+#endif
+
 /* Make a linked list where the first node is a CP_LIST variable
  * pointing to the different values of the vector variables.
  *

@@ -50,9 +50,32 @@ struct control {
     int co_peep_shared_eq;
     double co_peep_tsign[6];
     const void *co_peep_ckt;
+    const void *co_peep_plot;
+    struct dvec *co_peep_lhs_vec[6];
+    struct dvec *co_peep_idx_vec[6];
+    int co_peep_fixed_idx[6];
     unsigned int co_peep_topo_dirty;
     struct control *co_peep_after_destroy;
     struct comm *co_fast_com;
+
+    /* Compiled scalar 'let' & direct-instance 'alter' bytecode cache */
+    unsigned char co_clet_kind; /* 0=uncompiled, 1=dst=c0*$var+c1, 2=dst=dst+c1, 255=ineligible */
+    const void *co_clet_plot;
+    struct dvec *co_clet_dst;
+    char co_clet_varname[32];
+    double co_clet_c0;
+    double co_clet_c1;
+
+    unsigned char co_calter_kind; /* 0=uncompiled, 1=real_from_vec, 2=pwl6_from_2vecs, 255=ineligible */
+    unsigned char co_calter_is_src;
+    int co_calter_pid;
+    const void *co_calter_ckt;
+    const void *co_calter_plot;
+    void *co_calter_inst;
+    struct dvec *co_calter_vec0;
+    struct dvec *co_calter_vec1;
+    double co_calter_t1;
+    double co_calter_t2;
 #endif
 };
 

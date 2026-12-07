@@ -88,7 +88,12 @@ int Size_Not_Found, i;
         model->BSIM4v5AvxBuilt = 0;
 #endif
     for (; model != NULL; model = BSIM4v5nextModel(model))
-    {    Temp = ckt->CKTtemp;
+    {
+#if NGSPICE_OPT_GENERAL
+         if (BSIM4v5instances(model) == NULL)
+             continue;
+#endif
+         Temp = ckt->CKTtemp;
          if (model->BSIM4v5SbulkJctPotential < 0.1)
          {   model->BSIM4v5SbulkJctPotential = 0.1;
              fprintf(stderr, "Given pbs is less than 0.1. Pbs is set to 0.1.\n");

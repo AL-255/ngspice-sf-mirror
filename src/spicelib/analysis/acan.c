@@ -1054,9 +1054,23 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 refine[fi] = 1;
         }
     }
+    for (int j = 1; j < ncoarse; j++) {
+        double prev_m = c_mag[j - 1];
+        double next_m = (j + 1 < ncoarse) ? c_mag[j + 1] : 0.0;
+        if (j != j_gmax && j != j_lmax && c_mag[j] > prev_m && c_mag[j] >= next_m) {
+            for (int d = -3; d <= 3; d++) {
+                int fi = c_idx[j] + d;
+                if (fi >= 0 && fi < nfreqs && !visited[fi])
+                    refine[fi] = 1;
+            }
+        }
+    }
     double thr = 0.95 * best;
     for (int j = 0; j < ncoarse; j++) {
-        if (c_mag[j] >= thr) {
+        if (c_mag[j] >= thr &&
+            ((j > 0 && c_mag[j] > c_mag[j - 1]) ||
+             (j + 1 < ncoarse && c_mag[j + 1] < 0.995 * c_mag[j])))
+        {
             for (int d = -2; d <= 2; d++) {
                 int fi = c_idx[j] + d;
                 if (fi >= 0 && fi < nfreqs && !visited[fi])
