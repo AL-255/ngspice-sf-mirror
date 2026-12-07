@@ -699,6 +699,7 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t stamp_valid;
     uint8_t latent_frozen;
     uint8_t latent_streak;
+    uint8_t phys_mask;
 
     /* Cached timestep charge-integration history (Region 2: 36 contiguous 64B vectors) */
     v8d hist_b, hist_g, hist_d;
@@ -3126,6 +3127,116 @@ bsim4_avx512_eval_block(
     }
 }
 
+/*
+ * Fast FP64 NIintegrate + RHS-only residual assembly after 16-wide FP32 DC+CV evaluation:
+ * Preserves dyn->st_v34..st_v61 (required by AxStep0 delta stamping) while keeping
+ * full dyn->Cggb..Cssb and dyn->mdc* cached (phys_valid = 1) for subsequent Chord/L2/mrLatent!
+ */
+static inline void
+bsim4_avx512_integrate_rhs_only(
+    const BSIM4Avx512Block * restrict b,
+    BSIM4Avx512Dyn * restrict dyn,
+    v8d vds, v8d vgs, v8d vbs,
+    int reuse_hist,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3)
+{
+    int nact = dyn->n_active;
+    if (!reuse_hist) {
+        double a_hb[8] = {0}, a_hg[8] = {0}, a_hd[8] = {0};
+        if (__builtin_expect(nact == 8 && is_gear2, 1)) {
+            for (int lane = 0; lane < 8; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                a_hg[lane] = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                a_hd[lane] = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+            }
+        } else if (is_gear3) {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                a_hg[lane] = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                a_hd[lane] = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15];
+            }
+        } else if (is_gear2) {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                a_hg[lane] = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                a_hd[lane] = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+            }
+        } else if (is_trap2) {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = -s1[st + 12] * ag1 - ag0 * s1[st + 11];
+                a_hg[lane] = -s1[st + 14] * ag1 - ag0 * s1[st + 13];
+                a_hd[lane] = -s1[st + 16] * ag1 - ag0 * s1[st + 15];
+            }
+        } else {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag1 * s1[st + 11];
+                a_hg[lane] = ag1 * s1[st + 13];
+                a_hd[lane] = ag1 * s1[st + 15];
+            }
+        }
+        dyn->hist_b = v8_load(a_hb);
+        dyn->hist_g = v8_load(a_hg);
+        dyn->hist_d = v8_load(a_hd);
+    }
+
+    v8d v_ag0  = v8_set1(ag0);
+    v8d cqbody = dyn->hist_b + v_ag0 * dyn->qb_st;
+    v8d cqgate = dyn->hist_g + v_ag0 * dyn->qg_st;
+    v8d cqdrn  = dyn->hist_d + v_ag0 * dyn->qd_st;
+
+    {
+        double lvbd[8], lvbs[8], lvgs[8], lvds[8];
+        double lqb[8], lqg[8], lqd[8];
+        double lcqb[8], lcqg[8], lcqd[8];
+        v8_store(lvbd, vbs - vds); v8_store(lvbs, vbs);
+        v8_store(lvgs, vgs);       v8_store(lvds, vds);
+        v8_store(lqb, dyn->qb_st); v8_store(lqg, dyn->qg_st); v8_store(lqd, dyn->qd_st);
+        v8_store(lcqb, cqbody);    v8_store(lcqg, cqgate);    v8_store(lcqd, cqdrn);
+        for (int lane = 0; lane < nact; lane++) {
+            int st = dyn->stateBase[lane];
+            s0[st + 0]  = lvbd[lane];
+            s0[st + 1]  = lvbs[lane];
+            s0[st + 2]  = lvgs[lane];
+            s0[st + 3]  = lvds[lane];
+            s0[st + 11] = lqb[lane];
+            s0[st + 12] = lcqb[lane];
+            s0[st + 13] = lqg[lane];
+            s0[st + 14] = lcqg[lane];
+            s0[st + 15] = lqd[lane];
+            s0[st + 16] = lcqd[lane];
+        }
+    }
+
+    v8d mtype = b->m * b->type;
+    v8d g44 = dyn->mdc44 - (b->m * b->drainCond);
+    v8d vds_u = vds * b->type;
+    v8d vgs_u = vgs * b->type;
+    v8d vbs_u = vbs * b->type;
+    v8d mfdc_d = dyn->mdc_rhsd - (g44 * vds_u + dyn->mdc46 * vgs_u - dyn->mdc48 * vbs_u);
+    v8d mfdc_b = dyn->mdc_rhsb - (dyn->mdc58 * vds_u + dyn->mdc59 * vgs_u + dyn->mdc61 * vbs_u);
+    v8d mfdc_s = -(mfdc_d + mfdc_b);
+
+    v8d r_g_pos = cqgate * mtype;
+    v8d r_d = mfdc_d - cqdrn * mtype;
+    v8d r_b = mfdc_b - cqbody * mtype;
+    v8d r_s = mfdc_s + (cqgate + cqbody + cqdrn) * mtype;
+
+    v8_store(dyn->st_rhsd, r_d);
+    v8_store(dyn->st_rhsg, r_g_pos);
+    v8_store(dyn->st_rhsb, r_b);
+    v8_store(dyn->st_rhss, r_s);
+}
+
 #include "ngspice/bsim4_avx512_fp32.h"
 
 /*
@@ -3357,6 +3468,115 @@ bsim4_avx512_cached_rhs_only(
                                       s0, s1, s2, s3,
                                       (__mmask8)((1u << dyn->n_active) - 1u),
                                       out_rhsd, out_rhsg_pos, out_rhsb, out_rhss);
+}
+
+/*
+ * Exact zero-dv cross-timestep Chord replay for blocks/lanes evaluated by
+ * derivative-free RHS-only (stamp_valid == 2, phys_mask bit == 0):
+ * Re-integrates exact cached qb_st/qg_st/qd_st with new timestep's s1/s2 history
+ * and combines with exact cached base_Idtot/base_Ibtot in ~25 cycles (vs ~650 cycles)!
+ */
+static inline void
+bsim4_avx512_ro_zero_step_cross_mask(
+    const BSIM4Avx512Block * restrict b,
+    BSIM4Avx512Dyn * restrict dyn,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3,
+    __mmask8 write_mask,
+    double * restrict out_rhsd,
+    double * restrict out_rhsg_pos,
+    double * restrict out_rhsb,
+    double * restrict out_rhss)
+{
+    double lvds[8], lvgs[8], lvbs[8], lvbd[8];
+    double lqb[8], lqg[8], lqd[8];
+    double a_hb[8] = {0}, a_hg[8] = {0}, a_hd[8] = {0};
+    double a_cqb[8] = {0}, a_cqg[8] = {0}, a_cqd[8] = {0};
+    v8_store(lvds, dyn->base_vds);
+    v8_store(lvgs, dyn->base_vgs);
+    v8_store(lvbs, dyn->base_vbs);
+    v8_store(lvbd, dyn->base_vbs - dyn->base_vds);
+    v8_store(lqb, dyn->qb_st);
+    v8_store(lqg, dyn->qg_st);
+    v8_store(lqd, dyn->qd_st);
+
+    unsigned int m = (unsigned int)write_mask;
+    while (m) {
+        int lane = __builtin_ctz(m);
+        m &= m - 1u;
+        int st = dyn->stateBase[lane];
+        double qb = lqb[lane], qg = lqg[lane], qd = lqd[lane];
+        s0[st + 0]  = lvbd[lane];
+        s0[st + 1]  = lvbs[lane];
+        s0[st + 2]  = lvgs[lane];
+        s0[st + 3]  = lvds[lane];
+        s0[st + 11] = qb;
+        s0[st + 13] = qg;
+        s0[st + 15] = qd;
+
+        double hb, hg, hd;
+        if (is_gear3) {
+            hb = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11];
+            hg = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13];
+            hd = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15];
+        } else if (is_gear2) {
+            hb = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+            hg = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+            hd = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+        } else if (is_trap2) {
+            hb = -s1[st + 12] * ag1 - ag0 * s1[st + 11];
+            hg = -s1[st + 14] * ag1 - ag0 * s1[st + 13];
+            hd = -s1[st + 16] * ag1 - ag0 * s1[st + 15];
+        } else {
+            hb = ag1 * s1[st + 11];
+            hg = ag1 * s1[st + 13];
+            hd = ag1 * s1[st + 15];
+        }
+        a_hb[lane] = hb; a_hg[lane] = hg; a_hd[lane] = hd;
+        s0[st + 12] = a_cqb[lane] = hb + ag0 * qb;
+        s0[st + 14] = a_cqg[lane] = hg + ag0 * qg;
+        s0[st + 16] = a_cqd[lane] = hd + ag0 * qd;
+    }
+    if (write_mask == 0xFF) {
+        dyn->hist_b = v8_load(a_hb);
+        dyn->hist_g = v8_load(a_hg);
+        dyn->hist_d = v8_load(a_hd);
+    } else {
+        dyn->hist_b = v8_sel(write_mask, v8_load(a_hb), dyn->hist_b);
+        dyn->hist_g = v8_sel(write_mask, v8_load(a_hg), dyn->hist_g);
+        dyn->hist_d = v8_sel(write_mask, v8_load(a_hd), dyn->hist_d);
+    }
+    v8d cqb_v = v8_load(a_cqb);
+    v8d cqg_v = v8_load(a_cqg);
+    v8d cqd_v = v8_load(a_cqd);
+
+    __mmask8 m_fwd = v8_ge(dyn->base_vds, v8_set1(0.0));
+    v8d id_dc_leave = v8_sel(m_fwd, dyn->base_Idtot, -dyn->base_Idtot);
+    v8d mtype = b->m * b->type;
+    v8d r_g_pos = cqg_v * mtype;
+    v8d r_d = -(id_dc_leave + cqd_v) * mtype;
+    v8d r_b = -(dyn->base_Ibtot + cqb_v) * mtype;
+    v8d r_s = r_g_pos - (r_d + r_b);
+
+    if (write_mask == (__mmask8)((1u << dyn->n_active) - 1u)) {
+        v8_store(dyn->st_rhsd, r_d);
+        v8_store(dyn->st_rhsg, r_g_pos);
+        v8_store(dyn->st_rhsb, r_b);
+        v8_store(dyn->st_rhss, r_s);
+    } else {
+        v8_store(dyn->st_rhsd, v8_sel(write_mask, r_d,     v8_load(dyn->st_rhsd)));
+        v8_store(dyn->st_rhsg, v8_sel(write_mask, r_g_pos, v8_load(dyn->st_rhsg)));
+        v8_store(dyn->st_rhsb, v8_sel(write_mask, r_b,     v8_load(dyn->st_rhsb)));
+        v8_store(dyn->st_rhss, v8_sel(write_mask, r_s,     v8_load(dyn->st_rhss)));
+    }
+    v8_store(out_rhsd, r_d);
+    v8_store(out_rhsg_pos, r_g_pos);
+    v8_store(out_rhsb, r_b);
+    v8_store(out_rhss, r_s);
 }
 
 /*

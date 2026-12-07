@@ -1346,6 +1346,7 @@ B4P(syncAvxDynFromInst)(B4P(model) *head)
             von_a[lane] = von_a[0];
         dyn[bi].von = v8_load(von_a);
         dyn[bi].phys_valid = 0;
+        dyn[bi].phys_mask = 0;
         dyn[bi].stamp_valid = 0;
         dyn[bi].last_active_step = -100;
         dyn[bi].latent_frozen = 0;
@@ -2266,6 +2267,7 @@ B4P(evalAvxBlock)(
             dyn->last_s0 = s0; dyn->last_s1 = s1; dyn->last_s2 = s2; dyn->last_s3 = s3;
             dyn->last_active_step = ckt->CKTstat->STATaccepted;
             dyn->phys_valid = 1;
+            dyn->phys_mask = (uint8_t)active_mask;
             dyn->stamp_valid = 1;
             B4P(stampAvxDyn)(blk, dyn, InstArray, my_ax, my_rhs, stamp_mode);
             return;
@@ -2279,6 +2281,7 @@ B4P(evalAvxBlock)(
 
     if (dc_only) {
         dyn->phys_valid = 0;
+        dyn->phys_mask = 0;
         dyn->stamp_valid = 0;
         if (!need_aos) {
             for (int lane = 0; lane < nact; lane++)
@@ -2292,6 +2295,7 @@ B4P(evalAvxBlock)(
         dyn->last_s0 = s0; dyn->last_s1 = s1; dyn->last_s2 = s2; dyn->last_s3 = s3;
         dyn->last_active_step = ckt->CKTstat->STATaccepted;
         dyn->phys_valid = 1;
+        dyn->phys_mask = (uint8_t)active_mask;
         dyn->stamp_valid = !need_aos;
     }
 
@@ -2469,6 +2473,7 @@ B4P(flushLut2dQueue)(
             d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
+            d->phys_mask = (uint8_t)((1u << d->n_active) - 1u);
             d->stamp_valid = 1;
             if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi], d, InstArray, my_ax, my_rhs, stamp_mode);
@@ -2645,6 +2650,7 @@ B4P(flushCompactQueue)(
             d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
+            d->phys_mask = (uint8_t)((1u << d->n_active) - 1u);
             d->stamp_valid = 1;
             if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi], d, InstArray, my_ax, my_rhs, stamp_mode);
@@ -2720,6 +2726,8 @@ B4P(packCompactHalfF32)(
     shf->is_v6 = B4_IS_V6;
     shf->has_trap_tunnel = (uint8_t)has_trap_tunnel;
     sdyn->n_active = (uint8_t)nhalf;
+    sdyn->m_has_dint = shf->m_has_dint;
+    sdyn->m_has_sint = shf->m_has_sint;
     {
         __mmask8 m_lt = shf->m_xpart_lt05;
         __mmask8 m_gt = shf->m_xpart_gt05;
@@ -2848,6 +2856,7 @@ B4P(scatterCompactHalfDyn)(
             d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
+            d->phys_mask = (uint8_t)((1u << d->n_active) - 1u);
             d->stamp_valid = 1;
             if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi], d, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4212,6 +4221,7 @@ B4P(evalAvxRangeListEx)(
             d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
+            d->phys_mask = (uint8_t)active_mask;
             d->stamp_valid = 1;
             if (stamp_mode == 0)
                 B4P(stampAvxDyn)(blk, d, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4371,6 +4381,7 @@ B4P(evalAvxRangeListEx)(
                 d0->last_s0 = s0; d0->last_s1 = s1; d0->last_s2 = s2; d0->last_s3 = s3;
                 d0->last_active_step = ckt->CKTstat->STATaccepted;
                 d0->phys_valid = 1;
+                d0->phys_mask = (uint8_t)((1u << d0->n_active) - 1u);
                 d0->stamp_valid = 1;
                 if (stamp_mode == 0)
                     B4P(stampAvxDyn)(&blocks[bi0], d0, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4384,6 +4395,7 @@ B4P(evalAvxRangeListEx)(
                 d->last_s0 = s0; d->last_s1 = s1; d0->last_s2 = s2; d->last_s3 = s3;
                 d->last_active_step = ckt->CKTstat->STATaccepted;
                 d->phys_valid = 1;
+                d->phys_mask = (uint8_t)active_mask;
                 d->stamp_valid = 1;
                 if (stamp_mode == 0)
                     B4P(stampAvxDyn)(blk, d, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4406,6 +4418,7 @@ B4P(evalAvxRangeListEx)(
         d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
         d->last_active_step = ckt->CKTstat->STATaccepted;
         d->phys_valid = 1;
+        d->phys_mask = (uint8_t)active_mask;
         d->stamp_valid = 1;
         if (stamp_mode == 0)
             B4P(stampAvxDyn)(blk, d, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4439,6 +4452,7 @@ B4P(evalAvxRangeListEx)(
             d0->last_s0 = s0; d0->last_s1 = s1; d0->last_s2 = s2; d0->last_s3 = s3;
             d0->last_active_step = ckt->CKTstat->STATaccepted;
             d0->phys_valid = 1;
+            d0->phys_mask = (uint8_t)((1u << d0->n_active) - 1u);
             d0->stamp_valid = 1;
             if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi0], d0, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4452,6 +4466,7 @@ B4P(evalAvxRangeListEx)(
             d1->last_s0 = s0; d1->last_s1 = s1; d1->last_s2 = s2; d1->last_s3 = s3;
             d1->last_active_step = ckt->CKTstat->STATaccepted;
             d1->phys_valid = 1;
+            d1->phys_mask = (uint8_t)((1u << d1->n_active) - 1u);
             d1->stamp_valid = 1;
             if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi1], d1, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4475,6 +4490,7 @@ B4P(evalAvxRangeListEx)(
                     d0->last_s0 = s0; d0->last_s1 = s1; d0->last_s2 = s2; d0->last_s3 = s3;
                     d0->last_active_step = ckt->CKTstat->STATaccepted;
                     d0->phys_valid = 1;
+                    d0->phys_mask = (uint8_t)((1u << d0->n_active) - 1u);
                     d0->stamp_valid = 1;
                     if (stamp_mode == 0)
                         B4P(stampAvxDyn)(&blocks[bi0], d0, InstArray, my_ax, my_rhs, stamp_mode);
@@ -4820,6 +4836,7 @@ B4P(flushLut2dQueueRhsOnly)(
         for (int f = 0; f < B4_DYN_R2_VECS; f++)
             dst2[f][dl] = src2[f][k];
 
+        d->phys_mask |= (uint8_t)(1u << dl);
         d->pending_lanes--;
         if (d->pending_lanes == 0) {
             d->last_time = ckt->CKTtime;
@@ -4828,6 +4845,7 @@ B4P(flushLut2dQueueRhsOnly)(
             d->last_int_mode = int_mode;
             d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
             d->last_active_step = ckt->CKTstat->STATaccepted;
+            d->phys_valid = (d->phys_mask == (uint8_t)((1u << d->n_active) - 1u)) ? 1 : 0;
             d->stamp_valid = 2;
         }
     }
@@ -5012,6 +5030,7 @@ B4P(flushCompactQueueRhsOnly)(
         ((double *)&d->cb_g)[dl] = ((const double *)&sdyn->cb_g)[k];
         ((double *)&d->cb_d)[dl] = ((const double *)&sdyn->cb_d)[k];
         ((double *)&d->cb_b)[dl] = ((const double *)&sdyn->cb_b)[k];
+        d->phys_mask &= (uint8_t)~(1u << dl);
         d->phys_valid = 0;
 
         d->pending_lanes--;
@@ -5024,6 +5043,177 @@ B4P(flushCompactQueueRhsOnly)(
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->stamp_valid = 2;
         }
+    }
+    q->len = 0;
+    q->hist_mask = 0;
+}
+
+static inline void
+B4P(scatterCompactHalfDynRhsOnly)(
+    const B4P(CompactQueue16) * restrict q,
+    int off, int nhalf,
+    const BSIM4Avx512Block * restrict blocks,
+    BSIM4Avx512Dyn * restrict dyn,
+    const BSIM4Avx512Dyn * restrict sdyn,
+    B4P(instance) **InstArray,
+    CKTcircuit *ckt,
+    double * restrict my_rhs,
+    double ag0, double ag1, double ag2, double ag3,
+    int int_mode,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3)
+{
+    const int r1_ro_vecs = (int)((offsetof(BSIM4Avx512Dyn, st_v34) - offsetof(BSIM4Avx512Dyn, von)) / 64);
+    const double (*src1)[8] = (const double (*)[8])&sdyn->von;
+    const double (*src2)[8] = (const double (*)[8])&sdyn->hist_b;
+    const double * restrict rhsOld = ckt->CKTrhsOld;
+
+    for (int k = 0; k < nhalf; k++) {
+        int bi = q->src_bi[off + k];
+        int dl = (int)q->src_lane[off + k];
+        const BSIM4Avx512Block * restrict blk = &blocks[bi];
+        BSIM4Avx512Dyn * restrict d = &dyn[bi];
+
+        int dn = d->dNodePrime[dl];
+        int gn = d->gNodePrime[dl];
+        int sn = d->sNodePrime[dl];
+        int bn = d->bNodePrime[dl];
+        if (dn) my_rhs[dn] += sdyn->st_rhsd[k];
+        if (gn) my_rhs[gn] -= sdyn->st_rhsg[k];
+        if (bn) my_rhs[bn] += sdyn->st_rhsb[k];
+        if (sn) my_rhs[sn] += sdyn->st_rhss[k];
+        if (d->m_has_dint & (1u << dl)) {
+            B4P(instance) *here = InstArray[blk->instIdx[dl]];
+            int d_ext = here->B4P(dNode);
+            double mgd = ((const double *)&blk->mgd)[dl];
+            double id_ser = mgd * (rhsOld[d_ext] - rhsOld[dn]);
+            if (d_ext) my_rhs[d_ext] -= id_ser;
+            if (dn)    my_rhs[dn]    += id_ser;
+        }
+        if (d->m_has_sint & (1u << dl)) {
+            B4P(instance) *here = InstArray[blk->instIdx[dl]];
+            int s_ext = here->B4P(sNode);
+            double mgs = ((const double *)&blk->mgs)[dl];
+            double is_ser = mgs * (rhsOld[s_ext] - rhsOld[sn]);
+            if (s_ext) my_rhs[s_ext] -= is_ser;
+            if (sn)    my_rhs[sn]    += is_ser;
+        }
+
+        double (*dst1)[8] = (double (*)[8])&d->von;
+        double (*dst2)[8] = (double (*)[8])&d->hist_b;
+        for (int f = 0; f < r1_ro_vecs; f++)
+            dst1[f][dl] = src1[f][k];
+        for (int f = 0; f < B4_DYN_R2_VECS; f++)
+            dst2[f][dl] = src2[f][k];
+
+        d->phys_mask |= (uint8_t)(1u << dl);
+        d->pending_lanes--;
+        if (d->pending_lanes == 0) {
+            d->last_time = ckt->CKTtime;
+            d->last_ag0 = ag0; d->last_ag1 = ag1; d->last_ag2 = ag2; d->last_ag3 = ag3;
+            d->last_gmin = ckt->CKTgmin;
+            d->last_int_mode = int_mode;
+            d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
+            d->last_active_step = ckt->CKTstat->STATaccepted;
+            d->phys_valid = (d->phys_mask == (uint8_t)((1u << d->n_active) - 1u)) ? 1 : 0;
+            d->stamp_valid = 2;
+        }
+    }
+}
+
+static inline void
+B4P(flushCompactQueue16RhsOnly)(
+    B4P(CompactQueue16) * restrict q,
+    int has_trap_tunnel,
+    const BSIM4Avx512Block * restrict blocks,
+    const BSIM4Avx512Inst * restrict insts,
+    const BSIM4Avx512InstF32 * restrict f32_insts,
+    BSIM4Avx512Dyn * restrict dyn,
+    B4P(instance) **InstArray,
+    CKTcircuit *ckt,
+    double * restrict my_rhs,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2, int int_mode,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3)
+{
+    const int qlen = q->len;
+    if (qlen <= 0)
+        return;
+
+    BSIM4Avx512BlockHalfF32 shf0, shf1;
+    BSIM4Avx512Block sblk0, sblk1;
+    BSIM4Avx512Dyn sdyn0, sdyn1;
+
+    int n0 = (qlen <= 8) ? qlen : 8;
+    for (int k = n0; k < 8; k++) {
+        q->vds[k] = q->vds[0];
+        q->vgs[k] = q->vgs[0];
+        q->vbs[k] = q->vbs[0];
+    }
+    B4P(packCompactHalfF32)(q, 0, n0, has_trap_tunnel, insts, f32_insts, dyn,
+                            &shf0, &sblk0, &sdyn0);
+    uint16_t m0_mask = (uint16_t)((1u << n0) - 1u);
+    int reuse0 = ((q->hist_mask & m0_mask) == m0_mask);
+    if (reuse0) {
+        for (int k = n0; k < 8; k++) {
+            q->hb[k] = q->hb[0];
+            q->hg[k] = q->hg[0];
+            q->hd[k] = q->hd[0];
+        }
+        sdyn0.hist_b = v8_load(q->hb);
+        sdyn0.hist_g = v8_load(q->hg);
+        sdyn0.hist_d = v8_load(q->hd);
+    }
+
+    if (qlen <= 8) {
+        v8d vds0 = v8_load(q->vds), vgs0 = v8_load(q->vgs), vbs0 = v8_load(q->vbs);
+        bsim4_avx512_eval_pair16_f32_rhs_only(
+            &sblk0, &sblk0, &shf0, &shf0, &sdyn0, &sdyn0,
+            vds0, vgs0, vbs0, vds0, vgs0, vbs0,
+            ckt->CKTgmin, reuse0, reuse0,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+        B4P(scatterCompactHalfDynRhsOnly)(q, 0, n0, blocks, dyn, &sdyn0, InstArray, ckt,
+                                          my_rhs, ag0, ag1, ag2, ag3,
+                                          int_mode, s0, s1, s2, s3);
+    } else {
+        int n1 = qlen - 8;
+        for (int k = 8 + n1; k < 16; k++) {
+            q->vds[k] = q->vds[8];
+            q->vgs[k] = q->vgs[8];
+            q->vbs[k] = q->vbs[8];
+        }
+        B4P(packCompactHalfF32)(q, 8, n1, has_trap_tunnel, insts, f32_insts, dyn,
+                                &shf1, &sblk1, &sdyn1);
+        uint16_t m1_mask = (uint16_t)(((1u << n1) - 1u) << 8);
+        int reuse1 = ((q->hist_mask & m1_mask) == m1_mask);
+        if (reuse1) {
+            for (int k = 8 + n1; k < 16; k++) {
+                q->hb[k] = q->hb[8];
+                q->hg[k] = q->hg[8];
+                q->hd[k] = q->hd[8];
+            }
+            sdyn1.hist_b = v8_load(q->hb + 8);
+            sdyn1.hist_g = v8_load(q->hg + 8);
+            sdyn1.hist_d = v8_load(q->hd + 8);
+        }
+
+        bsim4_avx512_eval_pair16_f32_rhs_only(
+            &sblk0, &sblk1, &shf0, &shf1, &sdyn0, &sdyn1,
+            v8_load(q->vds), v8_load(q->vgs), v8_load(q->vbs),
+            v8_load(q->vds + 8), v8_load(q->vgs + 8), v8_load(q->vbs + 8),
+            ckt->CKTgmin, reuse0, reuse1,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+        B4P(scatterCompactHalfDynRhsOnly)(q, 0, 8, blocks, dyn, &sdyn0, InstArray, ckt,
+                                          my_rhs, ag0, ag1, ag2, ag3,
+                                          int_mode, s0, s1, s2, s3);
+        B4P(scatterCompactHalfDynRhsOnly)(q, 8, n1, blocks, dyn, &sdyn1, InstArray, ckt,
+                                          my_rhs, ag0, ag1, ag2, ag3,
+                                          int_mode, s0, s1, s2, s3);
     }
     q->len = 0;
     q->hist_mask = 0;
@@ -5104,14 +5294,18 @@ B4P(evalAvxRangeListRhsOnly)(
 {
     static int ro_compact_init = 0;
     static int ro_compact_max = 6;
+    static int ro_f32_allow = 1;
+    static int ro_f32_max_it_ov = 0;
     if (!ro_compact_init) {
         if (getenv("NGSPICE_NO_LANE_COMPACT") != NULL)
             ro_compact_max = 0;
+        if (getenv("NGSPICE_NO_FP32_BSIM4") != NULL)
+            ro_f32_allow = 0;
+        const char *ef = getenv("NGSPICE_SC_FP32_ITERS");
+        ro_f32_max_it_ov = (ef && *ef) ? atoi(ef) : 0;
         ro_compact_init = 1;
     }
-    const int compact_max = (nBlocks > 4) ? ro_compact_max : 0;
 
-    const BSIM4Avx512Inst * restrict insts = (const BSIM4Avx512Inst *)(blocks + nBlocks);
     const double * restrict rhsOld = ckt->CKTrhsOld;
     double * restrict s0 = ckt->CKTstate0;
     const double * restrict s1 = ckt->CKTstate1;
@@ -5131,12 +5325,52 @@ B4P(evalAvxRangeListRhsOnly)(
     const double ro_dv_cap_ana = 1.0e-3;
     const double reltol = ckt->CKTreltol;
     const double abstol = ckt->CKTabstol;
+    const int exp_fast_mode = ckt->CKTexpFast ? ((ckt->CKTmaxEqNum >= 1150 && nBlocks < 1024) ? 2 : 1) : 0;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
+
+    static const BSIM4Avx512Block *s_ro_blks = NULL;
+    static double s_ro_time = -1.0;
+    static double s_ro_ag0  = -1.0;
+    static int    s_ro_iter = 0;
+    if (is_pred || s_ro_blks != blocks || s_ro_time != ckt->CKTtime || s_ro_ag0 != ag0) {
+        s_ro_blks = blocks;
+        s_ro_time = ckt->CKTtime;
+        s_ro_ag0  = ag0;
+        s_ro_iter = 0;
+    } else {
+        s_ro_iter++;
+    }
+    const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+                              ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
+                              ckt->CKTreltol <= 3.0e-3);
+    const int eff_f32_it = (ro_f32_max_it_ov > 0) ? ro_f32_max_it_ov : (is_sc_coarse ? 12 : 4);
+    const int use_f32x16 = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1150 && nBlocks >= 16 &&
+                            ro_f32_allow && blocks != NULL &&
+                            B4P(AvxF32ReadyBlocks) == blocks &&
+                            s_ro_iter < eff_f32_it && ag0 <= 1.5e12);
+    const int compact_max = (nBlocks > 4 && ro_compact_max > 0) ? (use_f32x16 ? 3 : ro_compact_max) : 0;
+    const double eff_vtol = (use_f32x16 && vtol > 0.0 && vtol < 1.0e-5) ? 1.0e-5 : vtol;
+    const size_t inst_bytes = (nBlocks > 4) ? ((size_t)nBlocks * 8u * sizeof(BSIM4Avx512Inst)) : 0u;
+    const BSIM4Avx512Inst * restrict insts = (const BSIM4Avx512Inst *)(blocks + nBlocks);
+    const BSIM4Avx512BlockHalfF32 * restrict hf_blocks =
+        use_f32x16 ? (const BSIM4Avx512BlockHalfF32 *)((const char *)(blocks + nBlocks) + inst_bytes) : NULL;
+    const BSIM4Avx512InstF32 * restrict f32_insts =
+        (use_f32x16 && nBlocks > 4) ? (const BSIM4Avx512InstF32 *)(hf_blocks + nBlocks) : NULL;
 
     B4P(CompactQueue) q[2];
     q[0].len = 0; q[0].hist_mask = 0;
     q[1].len = 0; q[1].hist_mask = 0;
+    B4P(CompactQueue16) q16[2];
+    q16[0].len = 0; q16[0].hist_mask = 0;
+    q16[1].len = 0; q16[1].hist_mask = 0;
+    struct {
+        int bi;
+        int same_step;
+        v8d vds, vgs, vbs;
+    } pend[2];
+    pend[0].bi = -1;
+    pend[1].bi = -1;
     B4P(Lut2dQueue) qlut;
     qlut.len = 0; qlut.hist_mask = 0;
     BSIM4AvxLutSet *lut_set = (ckt->CKTexpFast && nBlocks > 0)
@@ -5155,6 +5389,7 @@ B4P(evalAvxRangeListRhsOnly)(
         double a_vds[8], a_vgs[8], a_vbs[8];
         double a_s0_vds[8], a_s0_vgs[8], a_s0_vbs[8], a_s0_vbd[8];
         v8d vds, vgs, vbs, vds_raw, vgs_raw, vbs_raw;
+        v8d s0_vds, s0_vgs, s0_vbs, s0_vbd;
         __mmask8 chk_mask = 0;
 
         int same_step = (!is_pred && (d->stamp_valid != 0) &&
@@ -5169,26 +5404,46 @@ B4P(evalAvxRangeListRhsOnly)(
 
         /* Fast same-step stationary / small-dv bypass (skips CKTstate0 read & BSIM4 physics!) */
         const double ro_dv_cap = d->is_digital_blk ? ro_dv_cap_dig : ro_dv_cap_ana;
-        if (same_step && vtol >= 0.0 && d->phys_valid) {
-            __mmask8 ez_mask = 0;
-            __mmask8 hm = B4P(roLaneCacheHitMask)(d, vds_raw, vgs_raw, vbs_raw,
-                                                  ro_dv_cap, ag0, reltol, abstol,
-                                                  active_mask, &ez_mask);
-            if (hm == active_mask) {
-                double trd[8], trg[8], trb[8], trs[8];
-                bsim4_avx512_cached_rhs_only(blk, d, vds_raw, vgs_raw, vbs_raw,
-                                             1, (ez_mask != active_mask),
-                                             ag0, ag1, ag2, ag3,
-                                             is_gear3, is_gear2, is_trap2,
-                                             s0, s1, s2, s3,
-                                             trd, trg, trb, trs);
-                if (ez_mask != active_mask)
-                    d->last_active_step = ckt->CKTstat->STATaccepted;
-                B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs, trd, trg, trb, trs);
-                continue;
+        if (same_step && vtol >= 0.0) {
+            if ((d->phys_mask & active_mask) == active_mask) {
+                __mmask8 ez_mask = 0;
+                __mmask8 hm = B4P(roLaneCacheHitMask)(d, vds_raw, vgs_raw, vbs_raw,
+                                                      ro_dv_cap, ag0, reltol, abstol,
+                                                      active_mask, &ez_mask);
+                if (hm == active_mask) {
+                    double trd[8], trg[8], trb[8], trs[8];
+                    bsim4_avx512_cached_rhs_only(blk, d, vds_raw, vgs_raw, vbs_raw,
+                                                 1, (ez_mask != active_mask),
+                                                 ag0, ag1, ag2, ag3,
+                                                 is_gear3, is_gear2, is_trap2,
+                                                 s0, s1, s2, s3,
+                                                 trd, trg, trb, trs);
+                    if (ez_mask != active_mask)
+                        d->last_active_step = ckt->CKTstat->STATaccepted;
+                    B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs, trd, trg, trb, trs);
+                    continue;
+                }
+            } else if (d->stamp_valid == 2 && d->phys_mask == 0) {
+                v8d dv_s = v8_max(v8_abs(vds_raw - d->last_vds),
+                           v8_max(v8_abs(vgs_raw - d->last_vgs), v8_abs(vbs_raw - d->last_vbs)));
+                if ((v8_le(dv_s, v8_set1(1.0e-13)) & active_mask) == active_mask) {
+                    B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs,
+                                         d->st_rhsd, d->st_rhsg, d->st_rhsb, d->st_rhss);
+                    continue;
+                }
             }
         }
 
+        if (same_step) {
+            /* Zero-state-chase: on same_step, s0[st+0..3] is bit-identical to d->last_v*! */
+            s0_vds = d->last_vds;
+            s0_vgs = d->last_vgs;
+            s0_vbs = d->last_vbs;
+            s0_vbd = s0_vbs - s0_vds;
+            vds = vds_raw;
+            vgs = vgs_raw;
+            vbs = vbs_raw;
+        } else
 #ifndef PREDICTOR
         if (is_pred && !ckt->CKTtaPredActive) {
             double ptol = ckt->CKTvoltTol;
@@ -5225,23 +5480,39 @@ B4P(evalAvxRangeListRhsOnly)(
             vds = v8_load(a_vds);
             vgs = v8_load(a_vgs);
             vbs = v8_load(a_vbs);
+            s0_vds = v8_load(a_s0_vds);
+            s0_vgs = v8_load(a_s0_vgs);
+            s0_vbs = v8_load(a_s0_vbs);
+            s0_vbd = v8_load(a_s0_vbd);
         } else
 #endif
         if (is_pred) {
-            for (int lane = 0; lane < nact; lane++) {
-                int st = d->stateBase[lane];
-                double s1_vds = s1[st + 3], s1_vgs = s1[st + 2], s1_vbs = s1[st + 1];
-                double s1_vbd = s1_vbs - s1_vds;
-                s0[st + 3] = a_s0_vds[lane] = s1_vds;
-                s0[st + 2] = a_s0_vgs[lane] = s1_vgs;
-                s0[st + 1] = a_s0_vbs[lane] = s1_vbs;
-                s0[st + 0] = a_s0_vbd[lane] = s1_vbd;
-            }
-            for (int lane = nact; lane < 8; lane++) {
-                a_s0_vbd[lane] = a_s0_vbd[0];
-                a_s0_vbs[lane] = a_s0_vbs[0];
-                a_s0_vgs[lane] = a_s0_vgs[0];
-                a_s0_vds[lane] = a_s0_vds[0];
+            if (d->stamp_valid && d->last_s0 == s1 && d->last_s1 == s2 &&
+                fabs((ckt->CKTtime - ckt->CKTdelta) - d->last_time) <= 0.25 * ckt->CKTdelta) {
+                s0_vds = d->last_vds;
+                s0_vgs = d->last_vgs;
+                s0_vbs = d->last_vbs;
+                s0_vbd = s0_vbs - s0_vds;
+            } else {
+                for (int lane = 0; lane < nact; lane++) {
+                    int st = d->stateBase[lane];
+                    double s1_vds = s1[st + 3], s1_vgs = s1[st + 2], s1_vbs = s1[st + 1];
+                    double s1_vbd = s1_vbs - s1_vds;
+                    s0[st + 3] = a_s0_vds[lane] = s1_vds;
+                    s0[st + 2] = a_s0_vgs[lane] = s1_vgs;
+                    s0[st + 1] = a_s0_vbs[lane] = s1_vbs;
+                    s0[st + 0] = a_s0_vbd[lane] = s1_vbd;
+                }
+                for (int lane = nact; lane < 8; lane++) {
+                    a_s0_vbd[lane] = a_s0_vbd[0];
+                    a_s0_vbs[lane] = a_s0_vbs[0];
+                    a_s0_vgs[lane] = a_s0_vgs[0];
+                    a_s0_vds[lane] = a_s0_vds[0];
+                }
+                s0_vds = v8_load(a_s0_vds);
+                s0_vgs = v8_load(a_s0_vgs);
+                s0_vbs = v8_load(a_s0_vbs);
+                s0_vbd = v8_load(a_s0_vbd);
             }
             vds = vds_raw;
             vgs = vgs_raw;
@@ -5260,6 +5531,10 @@ B4P(evalAvxRangeListRhsOnly)(
                 a_s0_vgs[lane] = a_s0_vgs[0];
                 a_s0_vds[lane] = a_s0_vds[0];
             }
+            s0_vds = v8_load(a_s0_vds);
+            s0_vgs = v8_load(a_s0_vgs);
+            s0_vbs = v8_load(a_s0_vbs);
+            s0_vbd = v8_load(a_s0_vbd);
             vds = vds_raw;
             vgs = vgs_raw;
             vbs = vbs_raw;
@@ -5267,13 +5542,9 @@ B4P(evalAvxRangeListRhsOnly)(
 
         /* 8-wide AVX-512 DEVfetlim + DEVlimvds + DEVpnjlim (skip when dv <= 25 mV: exact identity!) */
         {
-            v8d s0_vds = v8_load(a_s0_vds);
-            v8d s0_vgs = v8_load(a_s0_vgs);
-            v8d s0_vbs = v8_load(a_s0_vbs);
             v8d dv_lim = v8_max(v8_abs(vds - s0_vds),
                          v8_max(v8_abs(vgs - s0_vgs), v8_abs(vbs - s0_vbs)));
             if ((v8_le(dv_lim, v8_set1(0.025)) & active_mask) != active_mask) {
-                v8d s0_vbd = v8_load(a_s0_vbd);
                 v8d vgdo   = s0_vgs - s0_vds;
                 v8d vbd    = vbs - vds;
                 v8d vgd    = vgs - vds;
@@ -5317,6 +5588,7 @@ B4P(evalAvxRangeListRhsOnly)(
             d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
+            d->phys_mask = (uint8_t)active_mask;
             d->stamp_valid = 1;
 
             double mgd_arr[8], mgs_arr[8];
@@ -5356,20 +5628,66 @@ B4P(evalAvxRangeListRhsOnly)(
             continue;
         }
 
-        __mmask8 hm = 0, ez_step_mask = 0, ez_base_mask = 0;
-        if (vtol >= 0.0 && d->phys_valid && d->last_gmin == ckt->CKTgmin) {
-            hm = same_step
-                ? B4P(roLaneCacheHitMask)(d, vds, vgs, vbs, ro_dv_cap, ag0, reltol, abstol, active_mask, &ez_step_mask)
-                : B4P(laneCacheHitMask)(d, vds, vgs, vbs, vtol, reltol, abstol, ag0, ckt->CKTexpFast, active_mask, &ez_step_mask, &ez_base_mask);
-            if (hm == active_mask) {
-                double trd[8], trg[8], trb[8], trs[8];
-                bsim4_avx512_cached_rhs_only(blk, d, vds, vgs, vbs,
-                                             same_step, (ez_step_mask != active_mask),
-                                             ag0, ag1, ag2, ag3,
-                                             is_gear3, is_gear2, is_trap2,
-                                             s0, s1, s2, s3,
-                                             trd, trg, trb, trs);
-                if (ez_step_mask != active_mask)
+        __mmask8 hm_phys = 0, ez_no_pm = 0, ez_step_mask = 0, ez_base_mask = 0;
+        if (vtol >= 0.0 && d->last_gmin == ckt->CKTgmin) {
+            if (same_step) {
+                __mmask8 pm = (__mmask8)(active_mask & d->phys_mask);
+                if (pm)
+                    hm_phys = B4P(roLaneCacheHitMask)(d, vds, vgs, vbs, ro_dv_cap, ag0, reltol, abstol, pm, &ez_step_mask);
+                __mmask8 no_pm = (__mmask8)(active_mask & ~pm);
+                if (no_pm && d->stamp_valid == 2) {
+                    v8d dv_s = v8_max(v8_abs(vds - d->last_vds),
+                               v8_max(v8_abs(vgs - d->last_vgs), v8_abs(vbs - d->last_vbs)));
+                    ez_no_pm = v8_le(dv_s, v8_set1(1.0e-13)) & no_pm;
+                }
+            } else if (d->phys_valid) {
+                hm_phys = B4P(laneCacheHitMask)(d, vds, vgs, vbs, eff_vtol, reltol, abstol, ag0, exp_fast_mode, active_mask, &ez_step_mask, &ez_base_mask);
+            } else if (d->stamp_valid == 2 && d->phys_mask == 0) {
+                v8d dv_s = v8_max(v8_abs(vds - d->last_vds),
+                           v8_max(v8_abs(vgs - d->last_vgs), v8_abs(vbs - d->last_vbs)));
+                v8d dv_b = v8_max(v8_abs(vds - d->base_vds),
+                           v8_max(v8_abs(vgs - d->base_vgs), v8_abs(vbs - d->base_vbs)));
+                __mmask8 ez_all = v8_le(dv_s, v8_set1(1.0e-13)) & v8_le(dv_b, v8_set1(1.0e-13)) & active_mask;
+                if (ez_all == active_mask)
+                    ez_no_pm = ez_all;
+            }
+            if ((hm_phys | ez_no_pm) == active_mask) {
+                if (hm_phys == active_mask) {
+                    double trd[8], trg[8], trb[8], trs[8];
+                    bsim4_avx512_cached_rhs_only(blk, d, vds, vgs, vbs,
+                                                 same_step, (ez_step_mask != active_mask),
+                                                 ag0, ag1, ag2, ag3,
+                                                 is_gear3, is_gear2, is_trap2,
+                                                 s0, s1, s2, s3,
+                                                 trd, trg, trb, trs);
+                    B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs, trd, trg, trb, trs);
+                } else {
+                    if (hm_phys) {
+                        double trd[8], trg[8], trb[8], trs[8];
+                        bsim4_avx512_cached_rhs_only_mask(blk, d, vds, vgs, vbs,
+                                                          same_step, ((hm_phys & ~ez_step_mask) != 0),
+                                                          ag0, ag1, ag2, ag3,
+                                                          is_gear3, is_gear2, is_trap2,
+                                                          s0, s1, s2, s3, hm_phys,
+                                                          trd, trg, trb, trs);
+                        B4P(stampAvxRhsOnlyMask)(blk, d, InstArray, rhsOld, my_rhs, hm_phys, trd, trg, trb, trs);
+                    }
+                    if (ez_no_pm) {
+                        if (same_step) {
+                            B4P(stampAvxRhsOnlyMask)(blk, d, InstArray, rhsOld, my_rhs, ez_no_pm,
+                                                     d->st_rhsd, d->st_rhsg, d->st_rhsb, d->st_rhss);
+                        } else {
+                            double trd2[8], trg2[8], trb2[8], trs2[8];
+                            bsim4_avx512_ro_zero_step_cross_mask(blk, d, ag0, ag1, ag2, ag3,
+                                                                 is_gear3, is_gear2, is_trap2,
+                                                                 s0, s1, s2, s3, ez_no_pm,
+                                                                 trd2, trg2, trb2, trs2);
+                            B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs,
+                                                 trd2, trg2, trb2, trs2);
+                        }
+                    }
+                }
+                if ((hm_phys & ~ez_step_mask) != 0)
                     d->last_active_step = ckt->CKTstat->STATaccepted;
                 if (!same_step) {
                     d->last_time = ckt->CKTtime;
@@ -5378,10 +5696,10 @@ B4P(evalAvxRangeListRhsOnly)(
                     d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
                     d->stamp_valid = 2;
                 }
-                B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs, trd, trg, trb, trs);
                 continue;
             }
         }
+        __mmask8 hm = (__mmask8)(hm_phys | ez_no_pm);
 
         __mmask8 miss_mask = active_mask & ~hm;
         int n_miss = __builtin_popcount((unsigned int)miss_mask);
@@ -5401,6 +5719,7 @@ B4P(evalAvxRangeListRhsOnly)(
                 d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
                 d->last_active_step = ckt->CKTstat->STATaccepted;
                 d->phys_valid = 1;
+                d->phys_mask = (uint8_t)active_mask;
                 d->stamp_valid = 2;
                 B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs,
                                      d->st_rhsd, d->st_rhsg, d->st_rhsb, d->st_rhss);
@@ -5411,15 +5730,19 @@ B4P(evalAvxRangeListRhsOnly)(
         __mmask8 lut_m = full_lut_m & miss_mask;
         if ((hm && n_miss <= compact_max) ||
             (lut_m && __builtin_popcount((unsigned int)lut_m) >= 4)) {
-            if (hm) {
+            if (hm_phys) {
                 double trd[8], trg[8], trb[8], trs[8];
                 bsim4_avx512_cached_rhs_only_mask(blk, d, vds, vgs, vbs,
-                                                  same_step, ((hm & ~ez_step_mask) != 0),
+                                                  same_step, ((hm_phys & ~ez_step_mask) != 0),
                                                   ag0, ag1, ag2, ag3,
                                                   is_gear3, is_gear2, is_trap2,
-                                                  s0, s1, s2, s3, hm,
+                                                  s0, s1, s2, s3, hm_phys,
                                                   trd, trg, trb, trs);
-                B4P(stampAvxRhsOnlyMask)(blk, d, InstArray, rhsOld, my_rhs, hm, trd, trg, trb, trs);
+                B4P(stampAvxRhsOnlyMask)(blk, d, InstArray, rhsOld, my_rhs, hm_phys, trd, trg, trb, trs);
+            }
+            if (ez_no_pm) {
+                B4P(stampAvxRhsOnlyMask)(blk, d, InstArray, rhsOld, my_rhs, ez_no_pm,
+                                         d->st_rhsd, d->st_rhsg, d->st_rhsb, d->st_rhss);
             }
 
             d->pending_lanes = (uint8_t)n_miss;
@@ -5460,35 +5783,110 @@ B4P(evalAvxRangeListRhsOnly)(
             unsigned int mb = (unsigned int)(miss_mask & ~lut_m);
             if (mb) {
                 int t = blk->has_trap_tunnel ? 1 : 0;
-                B4P(CompactQueue) *qt = &q[t];
-                while (mb) {
-                    int lane = __builtin_ctz(mb);
-                    mb &= mb - 1u;
-                    int pos = qt->len++;
-                    qt->src_bi[pos]   = bi;
-                    qt->src_lane[pos] = (uint8_t)lane;
-                    qt->vds[pos]      = lvds[lane];
-                    qt->vgs[pos]      = lvgs[lane];
-                    qt->vbs[pos]      = lvbs[lane];
-                    if (same_step) {
-                        qt->hist_mask |= (uint8_t)(1u << pos);
-                        qt->hb[pos] = phb[lane];
-                        qt->hg[pos] = phg[lane];
-                        qt->hd[pos] = phd[lane];
+                if (use_f32x16) {
+                    B4P(CompactQueue16) *qt16 = &q16[t];
+                    while (mb) {
+                        int lane = __builtin_ctz(mb);
+                        mb &= mb - 1u;
+                        int pos = qt16->len++;
+                        qt16->src_bi[pos]   = bi;
+                        qt16->src_lane[pos] = (uint8_t)lane;
+                        qt16->vds[pos]      = lvds[lane];
+                        qt16->vgs[pos]      = lvgs[lane];
+                        qt16->vbs[pos]      = lvbs[lane];
+                        if (same_step) {
+                            qt16->hist_mask |= (uint16_t)(1u << pos);
+                            qt16->hb[pos] = phb[lane];
+                            qt16->hg[pos] = phg[lane];
+                            qt16->hd[pos] = phd[lane];
+                        }
+                        if (qt16->len == 16) {
+                            B4P(flushCompactQueue16RhsOnly)(qt16, t, blocks, insts, f32_insts, dyn,
+                                                            InstArray, ckt, my_rhs,
+                                                            ag0, ag1, ag2, ag3,
+                                                            is_gear3, is_gear2, is_trap2, int_mode,
+                                                            s0, s1, s2, s3);
+                        }
                     }
-                    if (qt->len == 8) {
-                        B4P(flushCompactQueueRhsOnly)(qt, t, blocks, insts, dyn, &sblk, &sdyn,
-                                                      InstArray, ckt, my_rhs,
-                                                      ag0, ag1, ag2, ag3,
-                                                      is_gear3, is_gear2, is_trap2, int_mode,
-                                                      s0, s1, s2, s3);
+                } else {
+                    B4P(CompactQueue) *qt = &q[t];
+                    while (mb) {
+                        int lane = __builtin_ctz(mb);
+                        mb &= mb - 1u;
+                        int pos = qt->len++;
+                        qt->src_bi[pos]   = bi;
+                        qt->src_lane[pos] = (uint8_t)lane;
+                        qt->vds[pos]      = lvds[lane];
+                        qt->vgs[pos]      = lvgs[lane];
+                        qt->vbs[pos]      = lvbs[lane];
+                        if (same_step) {
+                            qt->hist_mask |= (uint8_t)(1u << pos);
+                            qt->hb[pos] = phb[lane];
+                            qt->hg[pos] = phg[lane];
+                            qt->hd[pos] = phd[lane];
+                        }
+                        if (qt->len == 8) {
+                            B4P(flushCompactQueueRhsOnly)(qt, t, blocks, insts, dyn, &sblk, &sdyn,
+                                                          InstArray, ckt, my_rhs,
+                                                          ag0, ag1, ag2, ag3,
+                                                          is_gear3, is_gear2, is_trap2, int_mode,
+                                                          s0, s1, s2, s3);
+                        }
                     }
                 }
             }
             continue;
         }
 
+        if (use_f32x16) {
+            int t = blk->has_trap_tunnel ? 1 : 0;
+            if (pend[t].bi < 0) {
+                pend[t].bi = bi;
+                pend[t].same_step = same_step;
+                pend[t].vds = vds;
+                pend[t].vgs = vgs;
+                pend[t].vbs = vbs;
+            } else {
+                int bi0 = pend[t].bi;
+                BSIM4Avx512Dyn * restrict d0 = &dyn[bi0];
+                bsim4_avx512_eval_pair16_f32_rhs_only(
+                    &blocks[bi0], blk, &hf_blocks[bi0], &hf_blocks[bi], d0, d,
+                    pend[t].vds, pend[t].vgs, pend[t].vbs,
+                    vds, vgs, vbs,
+                    ckt->CKTgmin, pend[t].same_step, same_step,
+                    ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+
+                d0->last_time = ckt->CKTtime;
+                d0->last_ag0 = ag0; d0->last_ag1 = ag1; d0->last_ag2 = ag2; d0->last_ag3 = ag3;
+                d0->last_gmin = ckt->CKTgmin;
+                d0->last_int_mode = int_mode;
+                d0->last_s0 = s0; d0->last_s1 = s1; d0->last_s2 = s2; d0->last_s3 = s3;
+                d0->last_active_step = ckt->CKTstat->STATaccepted;
+                d0->phys_valid = 1;
+                d0->phys_mask = (uint8_t)((1u << d0->n_active) - 1u);
+                d0->stamp_valid = 2;
+                B4P(stampAvxRhsOnly)(&blocks[bi0], d0, InstArray, rhsOld, my_rhs,
+                                     d0->st_rhsd, d0->st_rhsg, d0->st_rhsb, d0->st_rhss);
+
+                d->last_time = ckt->CKTtime;
+                d->last_ag0 = ag0; d->last_ag1 = ag1; d->last_ag2 = ag2; d->last_ag3 = ag3;
+                d->last_gmin = ckt->CKTgmin;
+                d->last_int_mode = int_mode;
+                d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
+                d->last_active_step = ckt->CKTstat->STATaccepted;
+                d->phys_valid = 1;
+                d->phys_mask = (uint8_t)active_mask;
+                d->stamp_valid = 2;
+                B4P(stampAvxRhsOnly)(blk, d, InstArray, rhsOld, my_rhs,
+                                     d->st_rhsd, d->st_rhsg, d->st_rhsb, d->st_rhss);
+
+                pend[t].bi = -1;
+            }
+            continue;
+        }
+
         d->phys_valid = 0;
+        d->phys_mask = 0;
 
         /* Fast zero-derivative, zero-matrix-scatter BSIM4 I-V + Q-V evaluation */
         bsim4_avx512_eval_block_rhs_only(blk, d, vds, vgs, vbs,
@@ -5513,19 +5911,96 @@ B4P(evalAvxRangeListRhsOnly)(
                                     is_gear3, is_gear2, is_trap2, int_mode,
                                     s0, s1, s2, s3);
     }
-    if (q[0].len > 0) {
-        B4P(flushCompactQueueRhsOnly)(&q[0], 0, blocks, insts, dyn, &sblk, &sdyn,
-                                      InstArray, ckt, my_rhs,
-                                      ag0, ag1, ag2, ag3,
-                                      is_gear3, is_gear2, is_trap2, int_mode,
-                                      s0, s1, s2, s3);
-    }
-    if (q[1].len > 0) {
-        B4P(flushCompactQueueRhsOnly)(&q[1], 1, blocks, insts, dyn, &sblk, &sdyn,
-                                      InstArray, ckt, my_rhs,
-                                      ag0, ag1, ag2, ag3,
-                                      is_gear3, is_gear2, is_trap2, int_mode,
-                                      s0, s1, s2, s3);
+    if (use_f32x16) {
+        if (q16[0].len > 0) {
+            B4P(flushCompactQueue16RhsOnly)(&q16[0], 0, blocks, insts, f32_insts, dyn,
+                                            InstArray, ckt, my_rhs,
+                                            ag0, ag1, ag2, ag3,
+                                            is_gear3, is_gear2, is_trap2, int_mode,
+                                            s0, s1, s2, s3);
+        }
+        if (q16[1].len > 0) {
+            B4P(flushCompactQueue16RhsOnly)(&q16[1], 1, blocks, insts, f32_insts, dyn,
+                                            InstArray, ckt, my_rhs,
+                                            ag0, ag1, ag2, ag3,
+                                            is_gear3, is_gear2, is_trap2, int_mode,
+                                            s0, s1, s2, s3);
+        }
+        if (pend[0].bi >= 0 && pend[1].bi >= 0) {
+            int bi0 = pend[0].bi, bi1 = pend[1].bi;
+            BSIM4Avx512Dyn * restrict d0 = &dyn[bi0];
+            BSIM4Avx512Dyn * restrict d1 = &dyn[bi1];
+            bsim4_avx512_eval_pair16_f32_rhs_only(
+                &blocks[bi0], &blocks[bi1], &hf_blocks[bi0], &hf_blocks[bi1], d0, d1,
+                pend[0].vds, pend[0].vgs, pend[0].vbs,
+                pend[1].vds, pend[1].vgs, pend[1].vbs,
+                ckt->CKTgmin, pend[0].same_step, pend[1].same_step,
+                ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+
+            d0->last_time = ckt->CKTtime;
+            d0->last_ag0 = ag0; d0->last_ag1 = ag1; d0->last_ag2 = ag2; d0->last_ag3 = ag3;
+            d0->last_gmin = ckt->CKTgmin;
+            d0->last_int_mode = int_mode;
+            d0->last_s0 = s0; d0->last_s1 = s1; d0->last_s2 = s2; d0->last_s3 = s3;
+            d0->last_active_step = ckt->CKTstat->STATaccepted;
+            d0->phys_valid = 1;
+            d0->phys_mask = (uint8_t)((1u << d0->n_active) - 1u);
+            d0->stamp_valid = 2;
+            B4P(stampAvxRhsOnly)(&blocks[bi0], d0, InstArray, rhsOld, my_rhs,
+                                 d0->st_rhsd, d0->st_rhsg, d0->st_rhsb, d0->st_rhss);
+
+            d1->last_time = ckt->CKTtime;
+            d1->last_ag0 = ag0; d1->last_ag1 = ag1; d1->last_ag2 = ag2; d1->last_ag3 = ag3;
+            d1->last_gmin = ckt->CKTgmin;
+            d1->last_int_mode = int_mode;
+            d1->last_s0 = s0; d1->last_s1 = s1; d1->last_s2 = s2; d1->last_s3 = s3;
+            d1->last_active_step = ckt->CKTstat->STATaccepted;
+            d1->phys_valid = 1;
+            d1->phys_mask = (uint8_t)((1u << d1->n_active) - 1u);
+            d1->stamp_valid = 2;
+            B4P(stampAvxRhsOnly)(&blocks[bi1], d1, InstArray, rhsOld, my_rhs,
+                                 d1->st_rhsd, d1->st_rhsg, d1->st_rhsb, d1->st_rhss);
+        } else {
+            for (int t = 0; t < 2; t++) {
+                if (pend[t].bi >= 0) {
+                    int bi0 = pend[t].bi;
+                    BSIM4Avx512Dyn * restrict d0 = &dyn[bi0];
+                    bsim4_avx512_eval_pair16_f32_rhs_only(
+                        &blocks[bi0], &blocks[bi0], &hf_blocks[bi0], &hf_blocks[bi0], d0, d0,
+                        pend[t].vds, pend[t].vgs, pend[t].vbs,
+                        pend[t].vds, pend[t].vgs, pend[t].vbs,
+                        ckt->CKTgmin, pend[t].same_step, pend[t].same_step,
+                        ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+
+                    d0->last_time = ckt->CKTtime;
+                    d0->last_ag0 = ag0; d0->last_ag1 = ag1; d0->last_ag2 = ag2; d0->last_ag3 = ag3;
+                    d0->last_gmin = ckt->CKTgmin;
+                    d0->last_int_mode = int_mode;
+                    d0->last_s0 = s0; d0->last_s1 = s1; d0->last_s2 = s2; d0->last_s3 = s3;
+                    d0->last_active_step = ckt->CKTstat->STATaccepted;
+                    d0->phys_valid = 1;
+                    d0->phys_mask = (uint8_t)((1u << d0->n_active) - 1u);
+                    d0->stamp_valid = 2;
+                    B4P(stampAvxRhsOnly)(&blocks[bi0], d0, InstArray, rhsOld, my_rhs,
+                                         d0->st_rhsd, d0->st_rhsg, d0->st_rhsb, d0->st_rhss);
+                }
+            }
+        }
+    } else {
+        if (q[0].len > 0) {
+            B4P(flushCompactQueueRhsOnly)(&q[0], 0, blocks, insts, dyn, &sblk, &sdyn,
+                                          InstArray, ckt, my_rhs,
+                                          ag0, ag1, ag2, ag3,
+                                          is_gear3, is_gear2, is_trap2, int_mode,
+                                          s0, s1, s2, s3);
+        }
+        if (q[1].len > 0) {
+            B4P(flushCompactQueueRhsOnly)(&q[1], 1, blocks, insts, dyn, &sblk, &sdyn,
+                                          InstArray, ckt, my_rhs,
+                                          ag0, ag1, ag2, ag3,
+                                          is_gear3, is_gear2, is_trap2, int_mode,
+                                          s0, s1, s2, s3);
+        }
     }
     return 0;
 }
