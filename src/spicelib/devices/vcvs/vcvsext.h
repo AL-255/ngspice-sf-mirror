@@ -19,4 +19,5 @@ extern int VCVSunsetup(GENmodel*,CKTcircuit*);
 extern int VCVSbindCSC (GENmodel*, CKTcircuit*) ;
 extern int VCVSbindCSCComplex (GENmodel*, CKTcircuit*) ;
 extern int VCVSbindCSCComplexToReal (GENmodel*, CKTcircuit*) ;
+extern int VCVSloadKluPar (GENmodel*, CKTcircuit*, double*, double*) ;
 #endif

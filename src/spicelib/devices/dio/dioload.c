@@ -14,8 +14,8 @@ Modified by Paolo Nenzi 2003, Dietmar Warning 2012 and Arpad Buermen 2025
 #include "ngspice/sperror.h"
 #include "ngspice/suffix.h"
 
-int
-DIOload(GENmodel *inModel, CKTcircuit *ckt)
+static int
+dio_load_impl(GENmodel *inModel, CKTcircuit *ckt, int rhs_only, double *my_rhs)
         /* actually load the current resistance value into the
          * sparse matrix previously provided
          */
@@ -79,6 +79,8 @@ DIOload(GENmodel *inModel, CKTcircuit *ckt)
 
             int selfheat = ((here->DIOtempNode > 0) && (here->DIOthermal) && (model->DIOrth0Given));
             int revrec = ((here->DIOqpNode > 0) && (model->DIOsoftRevRecParam!=0) && (here->DIOtTransitTime!=0));
+            if (rhs_only && (selfheat || model->DIOresistSWGiven || revrec))
+                return (-1);
 
             /*
              *     this routine loads diodes for dc and transient analyses.
@@ -196,7 +198,7 @@ DIOload(GENmodel *inModel, CKTcircuit *ckt)
                     *(ckt->CKTstate0 + here->DIOgqcsr) =
                             *(ckt->CKTstate1 + here->DIOgqcsr);
 #if NGSPICE_OPT_GENERAL
-                    if (ckt->CKTtaPredActive) {
+                    if (ckt->CKTtaPredActive || rhs_only) {
                         vd = *(ckt->CKTrhsOld + here->DIOposPrimeNode) -
                              *(ckt->CKTrhsOld + here->DIOnegNode);
                         if (model->DIOresistSWGiven)
@@ -794,6 +796,21 @@ next2:      *(ckt->CKTstate0 + here->DIOvoltage) = vd;
                     here->DIOdIrssw_dT = dIrssw_dT;
                 }
             }
+            if (rhs_only) {
+                const double * restrict xold = ckt->CKTrhsOld;
+                int pos = here->DIOposNode;
+                int neg = here->DIOnegNode;
+                int posP = here->DIOposPrimeNode;
+                if (pos != posP) {
+                    double irs = gspr * (xold[pos] - xold[posP]);
+                    if (pos)  my_rhs[pos]  -= irs;
+                    if (posP) my_rhs[posP] += irs;
+                }
+                double idio = cd + gd * ((xold[posP] - xold[neg]) - vd);
+                if (posP) my_rhs[posP] -= idio;
+                if (neg)  my_rhs[neg]  += idio;
+                continue;
+            }
             /*
              *   load current vector
              */
@@ -881,3 +898,19 @@ next2:      *(ckt->CKTstate0 + here->DIOvoltage) = vd;
     }
     return(OK);
 }
+
+int
+DIOload(GENmodel *inModel, CKTcircuit *ckt)
+{
+    return dio_load_impl(inModel, ckt, 0, ckt->CKTrhs);
+}
+
+#ifdef KLU
+int
+DIOloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
+{
+    if (my_ax != NULL)
+        return DIOload(inModel, ckt);
+    return dio_load_impl(inModel, ckt, 1, my_rhs ? my_rhs : ckt->CKTrhs);
+}
+#endif

@@ -204,3 +204,75 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
 
     return(OK);
 }
+
+#ifdef KLU
+int
+ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
+{
+    if (my_ax != NULL)
+        return (-1);
+    ASRCmodel *model = (ASRCmodel *)inModel;
+    const double * restrict xold = ckt->CKTrhsOld;
+
+    for (; model; model = ASRCnextModel(model)) {
+        for (ASRCinstance *here = ASRCinstances(model); here; here = ASRCnextInstance(here)) {
+            double difference = (here->ASRCtemp + here->ASRCdtemp) - 300.15;
+            double factor = 1.0 + here->ASRCtc1 * difference
+                                + here->ASRCtc2 * difference * difference;
+            if (here->ASRCreciproctc == 1)
+                factor = 1.0 / factor;
+            if (here->ASRCreciprocm == 1)
+                factor = factor / here->ASRCm;
+            else
+                factor = factor * here->ASRCm;
+#ifndef XSPICE_EXP
+            if (ckt->CKTmode & MODETRANOP)
+                factor *= ckt->CKTsrcFact;
+#endif
+            int nvars = here->ASRCtree->numVars;
+            double val = 0.0;
+#if NGSPICE_OPT_GENERAL
+            if (here->ASRCisAffine && here->ASRCaffValid &&
+                (!here->ASRCaffHasTemp || here->ASRCaffTemp == ckt->CKTtemp) &&
+                here->ASRCaffGmin == ckt->CKTgmin)
+            {
+                const double * restrict g = here->ASRCaffDerivs;
+                const int * restrict vars = here->ASRCvars;
+                val = here->ASRCaffC0;
+                for (int i = 0; i < nvars; i++)
+                    val += xold[vars[i]] * g[i];
+            } else
+#endif
+            {
+                if (asrc_nvals < nvars) {
+                    asrc_nvals = nvars;
+                    asrc_vals = TREALLOC(double, asrc_vals, nvars);
+                    asrc_derivs = TREALLOC(double, asrc_derivs, nvars);
+                }
+                for (int i = 0; i < nvars; i++)
+                    asrc_vals[i] = xold[here->ASRCvars[i]];
+                if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &val,
+                                           asrc_vals, asrc_derivs) != OK)
+                {
+                    return (-1);
+                }
+            }
+            here->ASRCprev_value = val;
+            double fval = factor * val;
+            if (here->ASRCtype == ASRC_VOLTAGE) {
+                int pos = here->ASRCposNode;
+                int neg = here->ASRCnegNode;
+                int br = here->ASRCbranch;
+                double ibr = xold[br];
+                my_rhs[pos] -= ibr;
+                my_rhs[neg] += ibr;
+                my_rhs[br] += fval - (xold[pos] - xold[neg]);
+            } else {
+                my_rhs[here->ASRCposNode] -= fval;
+                my_rhs[here->ASRCnegNode] += fval;
+            }
+        }
+    }
+    return (OK);
+}
+#endif

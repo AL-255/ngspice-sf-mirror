@@ -465,3 +465,13 @@ INoi1 1 0  DC 0 TRNOISE(0n 0.5n 1 10n) : generate 1/f noise
 
     return(OK);
 }
+
+#ifdef KLU
+int
+ISRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
+{
+    NG_IGNORE(my_ax);
+    NG_IGNORE(my_rhs);
+    return ISRCload(inModel, ckt);
+}
+#endif

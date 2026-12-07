@@ -71,6 +71,8 @@ SPICEdev ISRCinfo = {
     .DEVbindCSC = NULL,
     .DEVbindCSCComplex = NULL,
     .DEVbindCSCComplexToReal = NULL,
+    .DEVkluPrep = NULL,
+    .DEVkluLoadPar = ISRCloadKluPar,
 #endif
 };
 

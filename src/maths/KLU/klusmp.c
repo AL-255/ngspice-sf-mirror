@@ -1882,6 +1882,72 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
     return 1 ;
 }
 
+/*
+ * Direct Delta-Form Modified-Newton (Chord) solve:
+ * Given MinusF[1..n] = -F(Xold) directly assembled by CKTloadRhsOnly (with zero
+ * KLUmatrixAx assembly and zero full-matrix Ax*Xold SpMV!), solves:
+ *     L_frozen * U_frozen * dx = -F(Xold)
+ * into km->KLUmatrixIntermediate and outputs max_j |dx[j]| in *dx_norm_out.
+ * Caller invokes SMPkluChordCommit(Matrix, RHS, Xold) if contraction is accepted.
+ */
+int
+SMPkluDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
+{
+    KLUmatrix *km ;
+    unsigned int n, j ;
+    const unsigned int * restrict map ;
+    double * restrict r ;
+    int ret ;
+
+    if (!Matrix->CKTkluMODE)
+        return 0 ;
+    km = Matrix->SMPkluMatrix ;
+    if (!km || km->KLUmatrixN == 0 || !km->KLUmatrixSymbolic || !km->KLUmatrixNumeric)
+        return 0 ;
+
+    n   = km->KLUmatrixN ;
+    map = km->KLUmatrixNodeCollapsingNewToOld ;
+    r   = km->KLUmatrixIntermediate ;
+
+    if (km->KLUmatrixIdentityMap < 0)
+    {
+        int is_id = 1 ;
+        for (unsigned int k = 0 ; k < n ; k++)
+        {
+            if (map [k + 1] != k + 1) { is_id = 0 ; break ; }
+        }
+        km->KLUmatrixIdentityMap = is_id ;
+    }
+
+    if (km->KLUmatrixIdentityMap == 1)
+    {
+        memcpy (r, MinusF + 1, (size_t) n * sizeof (double)) ;
+    }
+    else
+    {
+        for (j = 0 ; j < n ; j++) {
+            unsigned int idx = map [j + 1] ;
+            r [j] = idx ? MinusF [idx] : 0.0 ;
+        }
+    }
+
+    ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                     r, km->KLUmatrixCommon) ;
+    if (ret == 0)
+        return 0 ;
+
+    double max_dx = 0.0 ;
+    for (j = 0 ; j < n ; j++) {
+        double a = fabs (r [j]) ;
+        if (!(a < 1.0e100))
+            return 0 ;
+        if (a > max_dx)
+            max_dx = a ;
+    }
+    *dx_norm_out = max_dx ;
+    return 1 ;
+}
+
 void
 SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
 {
@@ -1927,6 +1993,16 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
         }
     }
 #endif
+
+    if (km->KLUmatrixIdentityMap == 1)
+    {
+        RHS [0] = 0.0 ;
+        for (j = 0 ; j < n ; j++)
+            RHS [j + 1] = Xold [j + 1] + dx [j] ;
+        if (km->KLUmatrixNrhs > n + 1)
+            memset (RHS + n + 1, 0, (size_t) (km->KLUmatrixNrhs - (n + 1)) * sizeof (double)) ;
+        return ;
+    }
 
     if (km->KLUmatrixNrhs > 0)
         memset (RHS, 0, (size_t) km->KLUmatrixNrhs * sizeof (double)) ;
@@ -1987,6 +2063,9 @@ typedef struct sKLUsubEntry {
     int *RailFAxMap ;
     int *RailFColRhs ;
     double rail_saved_rhs [KLU_SUB_MAX_RAILS] ;
+    int    rail_delta_valid ;
+    double lu_ag0 ;
+    double lu_gmin ;
     klu_common Common ;
     klu_symbolic *Symbolic ;
     klu_numeric *Numeric ;
@@ -2637,6 +2716,19 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
     return 1 ;
 }
 
+int
+SMPkluSubGetCachedLu (SMPmatrix *Matrix, double *lu_ag0_out, double *lu_gmin_out)
+{
+    KLUmatrix *km = Matrix ? Matrix->SMPkluMatrix : NULL ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e || !e->numeric_valid || !e->Numeric || !(e->lu_ag0 > 0.0))
+        return 0 ;
+    if (lu_ag0_out) *lu_ag0_out = e->lu_ag0 ;
+    if (lu_gmin_out) *lu_gmin_out = e->lu_gmin ;
+    return 1 ;
+}
+
 void
 SMPkluSubInitLoad (SMPmatrix *Matrix, double * restrict ax_main, double * restrict rhs_main,
                    const double * restrict res_base, const double * restrict cap_unit,
@@ -2648,6 +2740,7 @@ SMPkluSubInitLoad (SMPmatrix *Matrix, double * restrict ax_main, double * restri
     KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
     KLUsubEntry *e = sc ? sc->active : NULL ;
     if (!e) return ;
+    e->rail_delta_valid = 0 ;
 
     const int * restrict smap = e->SubAxMap ;
     const int * restrict bmap = e->BndAxMap ;
@@ -2787,6 +2880,183 @@ SMPkluSubInitLoad (SMPmatrix *Matrix, double * restrict ax_main, double * restri
     }
 }
 
+void
+SMPkluSubInitLoadRhsOnly (SMPmatrix *Matrix, double * restrict rhs_main,
+                          const double * restrict xold, double gmin,
+                          const double * restrict res_base, const double * restrict cap_unit,
+                          const double * restrict cap_rhs, const double * restrict lat_dc,
+                          const double * restrict lat_cap, const double * restrict lat_rhs_dc,
+                          const double * restrict lat_rhs_cap, double ag0)
+{
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e) return ;
+
+    const int * restrict smap = e->SubAxMap ;
+    const int * restrict bmap = e->BndAxMap ;
+    const int * restrict frhs = e->SubToRhs ;
+    int snz = e->sub_nz ;
+    int bnz = e->bnd_nz ;
+    int nF  = e->nF ;
+    int rtot = (e->n_rails > 0) ? e->rail_f_ptr [e->n_rails] : 0 ;
+    int has_lat = (lat_dc != NULL && lat_cap != NULL) ? 1 : 0 ;
+    int flags = (res_base != NULL ? 1 : 0) | (cap_unit != NULL ? 2 : 0) | (has_lat ? 4 : 0) ;
+
+    double * restrict sbase = e->SubBaseAx ;
+    double * restrict bbase = e->BndBaseAx ;
+    double * restrict rbase = e->RailBaseAx ;
+    if (!e->base_valid || e->base_ag0 != ag0 ||
+        e->base_lat_ops != km->KLUmatrixLatentOps ||
+        e->base_lat_cnt != km->KLUmatrixLatentCount ||
+        e->base_flags != flags)
+    {
+        if (has_lat) {
+            if (res_base && cap_unit) {
+                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+            } else if (res_base) {
+                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = (res_base [p] + lat_dc [p]) + ag0 * lat_cap [p] ; }
+            } else if (cap_unit) {
+                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = lat_dc [p] + ag0 * (cap_unit [p] + lat_cap [p]) ; }
+            } else {
+                for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+                for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+                for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = lat_dc [p] + ag0 * lat_cap [p] ; }
+            }
+        } else if (res_base && cap_unit) {
+            for (int k = 0 ; k < snz ; k++) { int p = smap [k] ; sbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+            for (int k = 0 ; k < bnz ; k++) { int p = bmap [k] ; bbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+            for (int k = 0 ; k < rtot ; k++) { int p = e->RailFAxMap [k] ; rbase [k] = res_base [p] + ag0 * cap_unit [p] ; }
+        } else if (res_base) {
+            for (int k = 0 ; k < snz ; k++) sbase [k] = res_base [smap [k]] ;
+            for (int k = 0 ; k < bnz ; k++) bbase [k] = res_base [bmap [k]] ;
+            for (int k = 0 ; k < rtot ; k++) rbase [k] = res_base [e->RailFAxMap [k]] ;
+        } else if (cap_unit) {
+            for (int k = 0 ; k < snz ; k++) sbase [k] = ag0 * cap_unit [smap [k]] ;
+            for (int k = 0 ; k < bnz ; k++) bbase [k] = ag0 * cap_unit [bmap [k]] ;
+            for (int k = 0 ; k < rtot ; k++) rbase [k] = ag0 * cap_unit [e->RailFAxMap [k]] ;
+        } else {
+            memset (sbase, 0, (size_t) snz * sizeof (double)) ;
+            memset (bbase, 0, (size_t) bnz * sizeof (double)) ;
+            memset (rbase, 0, (size_t) rtot * sizeof (double)) ;
+        }
+        e->base_ag0 = ag0 ;
+        e->base_lat_ops = km->KLUmatrixLatentOps ;
+        e->base_lat_cnt = km->KLUmatrixLatentCount ;
+        e->base_flags = flags ;
+        e->base_valid = 1 ;
+    }
+
+    double * restrict srhs = e->SubRhs ;
+    if (lat_rhs_dc && lat_rhs_cap) {
+        if (cap_rhs) {
+            for (int sf = 0 ; sf < nF ; sf++) {
+                int f = frhs [sf] ;
+                srhs [sf] = cap_rhs [f] + lat_rhs_dc [f] + ag0 * lat_rhs_cap [f] ;
+            }
+        } else {
+            for (int sf = 0 ; sf < nF ; sf++) {
+                int f = frhs [sf] ;
+                srhs [sf] = lat_rhs_dc [f] + ag0 * lat_rhs_cap [f] ;
+            }
+        }
+    } else if (cap_rhs) {
+        for (int sf = 0 ; sf < nF ; sf++)
+            srhs [sf] = cap_rhs [frhs [sf]] ;
+    } else {
+        memset (srhs, 0, (size_t) nF * sizeof (double)) ;
+    }
+
+    if (gmin != 0.0) {
+        for (int sf = 0 ; sf < nF ; sf++)
+            srhs [sf] -= gmin * xold [frhs [sf]] ;
+    }
+
+    const int * restrict sap = e->SubAp ;
+    const int * restrict sai = e->SubAi ;
+    for (int j = 0 ; j < nF ; j++) {
+        double xj = xold [frhs [j]] ;
+        if (xj == 0.0) continue ;
+        int p0 = sap [j], p1 = sap [j + 1] ;
+        for (int p = p0 ; p < p1 ; p++)
+            srhs [sai [p]] -= sbase [p] * xj ;
+    }
+
+    const int * restrict brow = e->BndRow ;
+    const int * restrict bcol = e->BndColRhs ;
+    for (int k = 0 ; k < bnz ; k++)
+        srhs [brow [k]] -= bbase [k] * xold [bcol [k]] ;
+
+    for (int sf = 0 ; sf < nF ; sf++)
+        rhs_main [frhs [sf]] = srhs [sf] ;
+
+    for (int r = 0 ; r < e->n_rails ; r++) {
+        int u = e->rail_node [r] ;
+        double rval = (cap_rhs ? cap_rhs [u] : 0.0) ;
+        if (lat_rhs_dc && lat_rhs_cap)
+            rval += lat_rhs_dc [u] + ag0 * lat_rhs_cap [u] ;
+        int p0 = e->rail_f_ptr [r], p1 = e->rail_f_ptr [r + 1] ;
+        for (int k = p0 ; k < p1 ; k++)
+            rval -= rbase [k] * xold [e->RailFColRhs [k]] ;
+        rhs_main [u] = rval ;
+    }
+}
+
+int
+SMPkluSubDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
+{
+    KLUmatrix *km = Matrix ? Matrix->SMPkluMatrix : NULL ;
+    KLUsubCache *sc = km ? km->KLUmatrixSubCache : NULL ;
+    KLUsubEntry *e = sc ? sc->active : NULL ;
+    if (!e || !e->Symbolic || !e->numeric_valid || !e->Numeric)
+        return 0 ;
+
+    int nF = e->nF ;
+    const int * restrict frhs = e->SubToRhs ;
+    double * restrict srhs = e->SubRhs ;
+
+    for (int r = 0 ; r < e->n_rails ; r++)
+        e->rail_saved_rhs [r] = MinusF [e->rail_node [r]] ;
+    e->rail_delta_valid = 1 ;
+
+    for (int sf = 0 ; sf < nF ; sf++)
+        srhs [sf] = MinusF [frhs [sf]] ;
+
+    int ret = klu_solve (e->Symbolic, e->Numeric, nF, 1, srhs, &e->Common) ;
+    if (ret == 0)
+        return 0 ;
+
+    double max_dx = 0.0 ;
+    for (int j = 0 ; j < nF ; j++) {
+        double a = fabs (srhs [j]) ;
+        if (!(a < 1.0e100))
+            return 0 ;
+        if (a > max_dx)
+            max_dx = a ;
+    }
+    *dx_norm_out = max_dx ;
+    return 1 ;
+}
+
+void
+SMPkluSubDeltaCommit (SMPmatrix *Matrix, double RHS[], const double Xold[], int rhs_len)
+{
+    KLUmatrix *km = Matrix->SMPkluMatrix ;
+    KLUsubEntry *e = km->KLUmatrixSubCache->active ;
+    int nF = e->nF ;
+    const int * restrict frhs = e->SubToRhs ;
+    const double * restrict srhs = e->SubRhs ;
+    memcpy (RHS, Xold, (size_t) rhs_len * sizeof (double)) ;
+    for (int sf = 0 ; sf < nF ; sf++)
+        RHS [frhs [sf]] = Xold [frhs [sf]] + srhs [sf] ;
+}
+
 int
 SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                 int rhs_len, double Gmin, double ag0, int iterno,
@@ -2817,6 +3087,7 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     if (solve_time_out) *solve_time_out = 0.0 ;
 
     /* Save rail RHS before overwriting RHS with solution */
+    e->rail_delta_valid = 0 ;
     for (int r = 0 ; r < e->n_rails ; r++)
         e->rail_saved_rhs [r] = RHS [e->rail_node [r]] ;
 
@@ -2966,6 +3237,8 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     if (lu_ag0_io) *lu_ag0_io = ag0 ;
     if (lu_gmin_io) *lu_gmin_io = Gmin ;
     if (chord_cnt_io) *chord_cnt_io = 0 ;
+    e->lu_ag0 = ag0 ;
+    e->lu_gmin = Gmin ;
 
     /* 5. Backsolve nF x nF system */
     int sret = klu_solve (e->Symbolic, e->Numeric, nF, 1, srhs, &e->Common) ;
@@ -3039,6 +3312,10 @@ SMPkluSubRailUpdate (SMPmatrix *Matrix, const double * restrict ax_main,
         int u = e->rail_node [r] ;
         if (u != rail_nodes [r] || rail_br [r] <= 0)
             continue ;
+        if (e->rail_delta_valid) {
+            x_sol [rail_br [r]] = rail_sgn [r] * e->rail_saved_rhs [r] ;
+            continue ;
+        }
         double sum = e->rail_saved_rhs [r] ;
         int p0 = e->rail_f_ptr [r], p1 = e->rail_f_ptr [r + 1] ;
         for (int k = p0 ; k < p1 ; k++)

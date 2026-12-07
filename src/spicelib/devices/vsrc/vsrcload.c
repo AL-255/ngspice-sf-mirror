@@ -24,8 +24,8 @@ Modified: 2000 AlansFixes
 extern double getvsrcval(double, char*);
 #endif
 
-int
-VSRCload(GENmodel *inModel, CKTcircuit *ckt)
+static int
+vsrc_load_impl(GENmodel *inModel, CKTcircuit *ckt, int rhs_only, double *my_rhs)
         /* actually load the current value into the
          * sparse matrix previously provided
          */
@@ -42,35 +42,47 @@ VSRCload(GENmodel *inModel, CKTcircuit *ckt)
         for (here = VSRCinstances(model); here != NULL ;
                 here=VSRCnextInstance(here)) {
 
+            if (!rhs_only) {
 #ifndef RFSPICE
-            *(here->VSRCposIbrPtr) += 1.0;
-            *(here->VSRCnegIbrPtr) -= 1.0;
-            *(here->VSRCibrPosPtr) += 1.0;
-            *(here->VSRCibrNegPtr) -= 1.0;
+                *(here->VSRCposIbrPtr) += 1.0;
+                *(here->VSRCnegIbrPtr) -= 1.0;
+                *(here->VSRCibrPosPtr) += 1.0;
+                *(here->VSRCibrNegPtr) -= 1.0;
 #else
-            if (here->VSRCisPort)
-            {
-                // here->VSRCcurrent = (*(ckt->CKTrhs[Old] + (here->VSRCbranch))
+                if (here->VSRCisPort)
+                {
+                    *(here->VSRCposIbrPtr) += 1.0;
+                    *(here->VSRCnegIbrPtr) -= 1.0;
+                    *(here->VSRCibrPosPtr) += 1.0;
+                    *(here->VSRCibrNegPtr) -= 1.0;
 
-                *(here->VSRCposIbrPtr) += 1.0;
-                *(here->VSRCnegIbrPtr) -= 1.0;
-                *(here->VSRCibrPosPtr) += 1.0;
-                *(here->VSRCibrNegPtr) -= 1.0;
-
-                double g0 = here->VSRCportY0;
-                *(here->VSRCposPosPtr) += g0;
-                *(here->VSRCnegNegPtr) += g0;
-                *(here->VSRCposNegPtr) -= g0;
-                *(here->VSRCnegPosPtr) -= g0;
+                    double g0 = here->VSRCportY0;
+                    *(here->VSRCposPosPtr) += g0;
+                    *(here->VSRCnegNegPtr) += g0;
+                    *(here->VSRCposNegPtr) -= g0;
+                    *(here->VSRCnegPosPtr) -= g0;
+                }
+                else
+                {
+                    *(here->VSRCposIbrPtr) += 1.0;
+                    *(here->VSRCnegIbrPtr) -= 1.0;
+                    *(here->VSRCibrPosPtr) += 1.0;
+                    *(here->VSRCibrNegPtr) -= 1.0;
+                }
+#endif
             }
-            else
-            {
-                *(here->VSRCposIbrPtr) += 1.0;
-                *(here->VSRCnegIbrPtr) -= 1.0;
-                *(here->VSRCibrPosPtr) += 1.0;
-                *(here->VSRCibrNegPtr) -= 1.0;
+#ifdef RFSPICE
+            else if (here->VSRCisPort) {
+                return (-1);
             }
 #endif
+
+            if (rhs_only && here->VSRCfunctionType == 0 &&
+                !(ckt->CKTmode & (MODEDCOP | MODEDCTRANCURVE | MODETRANOP)))
+            {
+                value = here->VSRCdcValue;
+                goto vsrc_have_val;
+            }
 
             if( (ckt->CKTmode & (MODEDCOP | MODEDCTRANCURVE)) &&
                     here->VSRCdcGiven ) {
@@ -472,10 +484,51 @@ VNoi3 3 0  DC 0 TRNOISE(0 0 0 0 15m 22u 50u) : generate RTS noise
 /* gtri - end - wbk - modify to process srcFact, etc. for all sources */
 
             /* load the new voltage value into the matrix */
-            *(ckt->CKTrhs + (here->VSRCbranch)) += value;
+        vsrc_have_val:
+            if (!rhs_only) {
+                *(ckt->CKTrhs + (here->VSRCbranch)) += value;
+            } else {
+                const double * restrict xold = ckt->CKTrhsOld;
+                int p = here->VSRCposNode;
+                int n = here->VSRCnegNode;
+                int br = here->VSRCbranch;
+#if NGSPICE_OPT_GENERAL
+                if (ckt->CKTmrSubActive) {
+                    const unsigned char * restrict is_f = ckt->CKTmrIsFast;
+                    if (is_f) {
+                        double ibr = xold[br];
+                        if (p > 0 && is_f[p]) my_rhs[p] -= ibr;
+                        if (n > 0 && is_f[n]) my_rhs[n] += ibr;
+                        if (br > 0 && is_f[br]) my_rhs[br] += value - (xold[p] - xold[n]);
+                    }
+                } else
+#endif
+                {
+                    double ibr = xold[br];
+                    if (p) my_rhs[p] -= ibr;
+                    if (n) my_rhs[n] += ibr;
+                    my_rhs[br] += value - (xold[p] - xold[n]);
+                }
+            }
 
         } // for loop instances
     } // for loop models
 
     return(OK);
 }
+
+int
+VSRCload(GENmodel *inModel, CKTcircuit *ckt)
+{
+    return vsrc_load_impl(inModel, ckt, 0, ckt->CKTrhs);
+}
+
+#ifdef KLU
+int
+VSRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
+{
+    if (my_ax != NULL)
+        return VSRCload(inModel, ckt);
+    return vsrc_load_impl(inModel, ckt, 1, my_rhs ? my_rhs : ckt->CKTrhs);
+}
+#endif

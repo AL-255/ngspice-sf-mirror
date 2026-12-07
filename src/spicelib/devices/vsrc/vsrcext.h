@@ -27,4 +27,5 @@ extern int VSRCspinit(GENmodel* inModel, CKTcircuit* ckt, CMat* zref, CMat* gn, 
 extern int VSRCbindCSC (GENmodel*, CKTcircuit*) ;
 extern int VSRCbindCSCComplex (GENmodel*, CKTcircuit*) ;
 extern int VSRCbindCSCComplexToReal (GENmodel*, CKTcircuit*) ;
+extern int VSRCloadKluPar (GENmodel*, CKTcircuit*, double*, double*) ;
 #endif

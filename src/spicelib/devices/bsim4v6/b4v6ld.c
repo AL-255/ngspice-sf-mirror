@@ -289,6 +289,11 @@ BSIM4v6loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
             act_list = lat->activeList;
             n_iter = lat->nActive;
         }
+        if (my_ax == NULL) {
+            if (is_dc_avx || nFb > 0 || BSIM4v6AvxNeedAosSync)
+                return (-1);
+            return BSIM4v6evalAvxRangeListRhsOnly(blocks, dyn, nBlocks, act_list, n_iter, InstArray, ckt, my_rhs);
+        }
         BSIM4v6evalAvxRangeList(blocks, dyn, nBlocks, act_list, n_iter, InstArray, ckt, my_ax, my_rhs, 0, is_dc_avx, force_aos);
         for (int fi = 0; fi < nFb; fi++) {
             int idx = fbIdx[fi];
@@ -299,6 +304,8 @@ BSIM4v6loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
         return error;
     }
 #endif
+    if (my_ax == NULL)
+        return (-1);
 
     if (omp_in_parallel()) {
         #pragma omp for schedule(static) nowait

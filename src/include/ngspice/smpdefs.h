@@ -73,6 +73,7 @@ void SMPsolve( SMPmatrix *, double [], double []);
 #if defined(KLU) && NGSPICE_OPT_GENERAL
 int SMPkluChordSolve(SMPmatrix *Matrix, const double RHS[], const double Xold[],
                      double Gmin, double *dx_norm_out);
+int SMPkluDeltaSolve(SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out);
 void SMPkluChordCommit(SMPmatrix *Matrix, double RHS[], const double Xold[]);
 void SMPkluSubExpand1Hop(SMPmatrix *Matrix, unsigned char *is_fast, int n_rhs,
                          const unsigned char *is_rail);
@@ -82,11 +83,20 @@ int  SMPkluSubPrepare(SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs
                       int *same_as_prev_out,
                       unsigned long long *cache_hits_out,
                       unsigned long long *cache_misses_out);
+int  SMPkluSubGetCachedLu(SMPmatrix *Matrix, double *lu_ag0_out, double *lu_gmin_out);
 void SMPkluSubInitLoad(SMPmatrix *Matrix, double *ax_main, double *rhs_main,
                        const double *res_base, const double *cap_unit,
                        const double *cap_rhs, const double *lat_dc,
                        const double *lat_cap, const double *lat_rhs_dc,
                        const double *lat_rhs_cap, double ag0);
+void SMPkluSubInitLoadRhsOnly(SMPmatrix *Matrix, double *rhs_main, const double *xold,
+                              double gmin,
+                              const double *res_base, const double *cap_unit,
+                              const double *cap_rhs, const double *lat_dc,
+                              const double *lat_cap, const double *lat_rhs_dc,
+                              const double *lat_rhs_cap, double ag0);
+int  SMPkluSubDeltaSolve(SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out);
+void SMPkluSubDeltaCommit(SMPmatrix *Matrix, double RHS[], const double Xold[], int rhs_len);
 int  SMPkluSubSolve(SMPmatrix *Matrix, double RHS[], const double Xold[],
                     int rhs_len, double Gmin, double ag0, int iterno,
                     double prev_dx_norm, int chord_disabled,

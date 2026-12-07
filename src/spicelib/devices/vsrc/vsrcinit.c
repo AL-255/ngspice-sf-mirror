@@ -71,6 +71,8 @@ SPICEdev VSRCinfo = {
     .DEVbindCSC = VSRCbindCSC,
     .DEVbindCSCComplex = VSRCbindCSCComplex,
     .DEVbindCSCComplexToReal = VSRCbindCSCComplexToReal,
+    .DEVkluPrep = NULL,
+    .DEVkluLoadPar = VSRCloadKluPar,
 #endif
 };
 

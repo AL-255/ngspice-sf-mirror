@@ -106,6 +106,8 @@ CKTdestroy(CKTcircuit *ckt)
     FREE(ckt->CKTwarmDcOpState0);
     FREE(ckt->CKTcachedNameList);
     ckt->CKTcachedNumNames = 0;
+    FREE(ckt->CKTkluLuX);
+    ckt->CKTkluLuXCap = 0;
 #endif
 
 #ifdef PREDICTOR

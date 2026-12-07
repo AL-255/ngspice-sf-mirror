@@ -71,6 +71,8 @@ SPICEdev VCVSinfo = {
     .DEVbindCSC = VCVSbindCSC,
     .DEVbindCSCComplex = VCVSbindCSCComplex,
     .DEVbindCSCComplexToReal = VCVSbindCSCComplexToReal,
+    .DEVkluPrep = NULL,
+    .DEVkluLoadPar = VCVSloadKluPar,
 #endif
 };
 

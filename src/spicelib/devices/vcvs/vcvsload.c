@@ -41,3 +41,30 @@ VCVSload(GENmodel *inModel, CKTcircuit *ckt)
     }
     return(OK);
 }
+
+#ifdef KLU
+int
+VCVSloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
+{
+    if (my_ax != NULL)
+        return (-1);
+    VCVSmodel *model = (VCVSmodel *)inModel;
+    const double * restrict xold = ckt->CKTrhsOld;
+    for (; model != NULL; model = VCVSnextModel(model)) {
+        for (VCVSinstance *here = VCVSinstances(model); here != NULL;
+             here = VCVSnextInstance(here))
+        {
+            int pos = here->VCVSposNode;
+            int neg = here->VCVSnegNode;
+            int cpos = here->VCVScontPosNode;
+            int cneg = here->VCVScontNegNode;
+            int br = here->VCVSbranch;
+            double ibr = xold[br];
+            my_rhs[pos] -= ibr;
+            my_rhs[neg] += ibr;
+            my_rhs[br] -= (xold[pos] - xold[neg]) - here->VCVScoeff * (xold[cpos] - xold[cneg]);
+        }
+    }
+    return (OK);
+}
+#endif

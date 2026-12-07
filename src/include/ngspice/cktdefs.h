@@ -407,6 +407,12 @@ struct CKTcircuit {
     int CKTacIsLinearOmega;
     int CKTcachedNumNames;
     IFuid *CKTcachedNameList;
+
+    /* Universal Delta-Form Chord & RHS-Only BSIM4 / Linear evaluation state */
+    int CKTrhsOnlyChecked;
+    int CKTrhsOnlyEligible;
+    double *CKTkluLuX;
+    int CKTkluLuXCap;
 #endif
 };
 
@@ -455,6 +461,10 @@ extern int CKTinit(CKTcircuit **);
 extern int CKTinst2Node(CKTcircuit *, void *, int , CKTnode **, IFuid *);
 extern int CKTlinkEq(CKTcircuit *, CKTnode *);
 extern int CKTload(CKTcircuit *);
+#if NGSPICE_OPT_GENERAL
+extern int CKTcanLoadRhsOnly(CKTcircuit *);
+extern int CKTloadRhsOnly(CKTcircuit *);
+#endif
 extern int CKTmapNode(CKTcircuit *, CKTnode **, IFuid);
 extern int CKTmkCur(CKTcircuit  *, CKTnode **, IFuid , char *);
 extern int CKTmkNode(CKTcircuit *, CKTnode **);

@@ -24,6 +24,7 @@ Modified: 2000 AlansFixes
 
 #ifdef XSPICE
 #include "ngspice/enh.h"
+#include "ngspice/evt.h"
 /* gtri - add - wbk - 11/26/90 - add include for MIF global data */
 #include "ngspice/mif.h"
 /* gtri - end - wbk - 11/26/90 */
@@ -646,6 +647,448 @@ after_device_loads:
 #endif
     return(OK);
 }
+
+#if NGSPICE_OPT_GENERAL && defined(KLU) && defined(USE_OMP)
+int
+CKTcanLoadRhsOnly(CKTcircuit *ckt)
+{
+    if (!ckt || !ckt->CKTkluMODE || !ckt->CKTmatrix || !ckt->CKTmatrix->CKTkluMODE ||
+        !ckt->CKTmatrix->SMPkluMatrix ||
+        ckt->CKTmatrix->SMPkluMatrix->KLUmatrixIsComplex != KLUmatrixReal ||
+        ckt->CKTmatrix->SMPkluMatrix->KLUmatrixAx == NULL ||
+        ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNZ == 0)
+        return 0;
+    if (!(ckt->CKTmode & MODETRAN) ||
+        (ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX | MODEINITSMSIG | MODEDC)))
+        return 0;
+    if (ckt->CKTbypass || ckt->CKTsenInfo != NULL)
+        return 0;
+#ifdef XSPICE
+    if (ckt->evt && ckt->evt->counts.num_insts > 0)
+        return 0;
+#endif
+    if (!ckt->CKTactiveDevsValid && DEVmaxnum <= 256) {
+        int na = 0;
+        for (int i = 0; i < DEVmaxnum; i++) {
+            if (DEVices[i] && ckt->CKThead[i])
+                ckt->CKTactiveDevs[na++] = (short)i;
+        }
+        ckt->CKTnumActiveDevs = na;
+        ckt->CKTactiveDevsValid = 1;
+    }
+    if (!ckt->CKTactiveDevsValid)
+        return 0;
+    if (!ckt->CKTrhsOnlyChecked) {
+        int ok = 1;
+        for (int ai = 0; ai < ckt->CKTnumActiveDevs; ai++) {
+            int di = ckt->CKTactiveDevs[ai];
+            if (!DEVices[di]->DEVkluPrep && !DEVices[di]->DEVkluLoadPar) {
+                ok = 0;
+                break;
+            }
+        }
+        ckt->CKTrhsOnlyEligible = ok;
+        ckt->CKTrhsOnlyChecked = 1;
+    }
+    return ckt->CKTrhsOnlyEligible;
+}
+
+/*
+ * True Delta-Form Residual Evaluator: accumulates exact nodal KCL/KVL residual
+ *     CKTrhs[1..size] = -F(CKTrhsOld)
+ * directly in O(nnz_linear + N_active_mos) WITHOUT writing KLUmatrixAx or computing
+ * any BSIM4 partial derivatives. Returns 0 (OK) on success, <0 if any device
+ * requested fallback to standard CKTload.
+ */
+int
+CKTloadRhsOnly(CKTcircuit *ckt)
+{
+    if (!CKTcanLoadRhsOnly(ckt))
+        return (-1);
+
+    double startTime = ckt->CKTfromStash ? 0.0 : SPfrontEnd->IFseconds();
+    int size = SMPmatSize(ckt->CKTmatrix);
+    KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+    int nz = (int)km->KLUmatrixNZ;
+    int rhs_len = (int)km->KLUmatrixNrhs + 1;
+    if (rhs_len < size + 1)
+        rhs_len = size + 1;
+    double * restrict rhs_main = ckt->CKTrhs;
+    const double * restrict xold = ckt->CKTrhsOld;
+
+    int tls_devs[16];
+    int tls_count = 0;
+    int state_devs[16];
+    int state_count = 0;
+    int has_res_base = 0;
+    int has_cap_base = 0;
+    unsigned char handled[256];
+    int n_active = ckt->CKTnumActiveDevs;
+    const short * restrict active_devs = ckt->CKTactiveDevs;
+
+    for (int ai = 0; ai < n_active; ai++)
+        handled[active_devs[ai]] = 0;
+
+    for (int ai = 0; ai < n_active; ai++) {
+        int i = active_devs[ai];
+        if (DEVices[i]->DEVkluPrep) {
+            int prep = DEVices[i]->DEVkluPrep(ckt->CKThead[i], ckt);
+            int pmode = prep & 0x7;
+            if (pmode == 0) {
+                ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+                return (-1);
+            }
+            if (pmode == 2) {
+                has_res_base = 1;
+                handled[i] = 1;
+            } else if (pmode == 4) {
+                has_cap_base = 1;
+                handled[i] = 1;
+            } else if (pmode == 5) {
+                handled[i] = 1;
+            } else if (pmode == 3 && DEVices[i]->DEVkluLoadPar && state_count < 16) {
+                has_cap_base = 1;
+                state_devs[state_count++] = i;
+                handled[i] = 1;
+            } else if (pmode == 1 && DEVices[i]->DEVkluLoadPar && tls_count < 16) {
+                tls_devs[tls_count++] = i;
+                handled[i] = 1;
+            } else {
+                ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+                return (-1);
+            }
+        }
+    }
+
+    const double * restrict res_base = has_res_base ? km->KLUmatrixAxResConst : NULL;
+    const double * restrict cap_unit = has_cap_base ? km->KLUmatrixAxCapUnit : NULL;
+    const double * restrict cap_rhs  = has_cap_base ? km->KLUmatrixRhsCapCache : NULL;
+    const double cap_ag0 = ckt->CKTag[0];
+    int want_latent = (km->KLUmatrixLatentCount > 0 &&
+                       km->KLUmatrixAxLatentDC != NULL &&
+                       km->KLUmatrixAxLatentCap != NULL) ? 1 : 0;
+    const double * restrict lat_dc  = want_latent ? km->KLUmatrixAxLatentDC : NULL;
+    const double * restrict lat_cap = want_latent ? km->KLUmatrixAxLatentCap : NULL;
+    const double * restrict lat_rhs_dc  = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentDC : NULL;
+    const double * restrict lat_rhs_cap = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentCap : NULL;
+
+    if (ckt->CKTmrSubActive) {
+        SMPkluSubInitLoadRhsOnly(ckt->CKTmatrix, rhs_main, xold, ckt->CKTdiagGmin,
+                                 res_base, cap_unit, cap_rhs,
+                                 lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap, cap_ag0);
+    } else {
+        const double * restrict lin_ax = NULL;
+        if (cap_unit != NULL || want_latent) {
+            int want_res = (res_base != NULL) ? 1 : 0;
+            int want_cap = (cap_unit != NULL) ? 1 : 0;
+            if (!km->KLUmatrixAxResCapBase) {
+                if (posix_memalign((void **)&km->KLUmatrixAxResCapBase, 128,
+                                   ((size_t)nz + 1) * sizeof(double)) != 0)
+                    km->KLUmatrixAxResCapBase = NULL;
+            }
+            if (!km->KLUmatrixAxResCapBase) {
+                ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+                return (-1);
+            }
+            if (!km->KLUmatrixResCapValid ||
+                km->KLUmatrixResCapAg0 != cap_ag0 ||
+                km->KLUmatrixResCapHasRes != (want_res | (want_cap << 1)) ||
+                km->KLUmatrixResCapHasLatent != want_latent)
+            {
+                double * restrict rcb = km->KLUmatrixAxResCapBase;
+                if (want_latent) {
+                    if (res_base != NULL && cap_unit != NULL) {
+                        for (int j = 0; j < nz; j++)
+                            rcb[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * (cap_unit[j] + lat_cap[j]);
+                    } else if (res_base != NULL) {
+                        for (int j = 0; j < nz; j++)
+                            rcb[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * lat_cap[j];
+                    } else if (cap_unit != NULL) {
+                        for (int j = 0; j < nz; j++)
+                            rcb[j] = lat_dc[j] + cap_ag0 * (cap_unit[j] + lat_cap[j]);
+                    } else {
+                        for (int j = 0; j < nz; j++)
+                            rcb[j] = lat_dc[j] + cap_ag0 * lat_cap[j];
+                    }
+                } else if (res_base != NULL) {
+                    for (int j = 0; j < nz; j++)
+                        rcb[j] = res_base[j] + cap_ag0 * cap_unit[j];
+                } else {
+                    for (int j = 0; j < nz; j++)
+                        rcb[j] = cap_ag0 * cap_unit[j];
+                }
+                rcb[nz] = 0.0;
+                km->KLUmatrixResCapAg0 = cap_ag0;
+                km->KLUmatrixResCapHasRes = want_res | (want_cap << 1);
+                km->KLUmatrixResCapHasLatent = want_latent;
+                km->KLUmatrixResCapValid = 1;
+            }
+            lin_ax = km->KLUmatrixAxResCapBase;
+        } else if (res_base != NULL) {
+            lin_ax = res_base;
+        }
+
+        if (lat_rhs_dc != NULL) {
+            if (cap_rhs != NULL) {
+                for (int j = 0; j < rhs_len; j++)
+                    rhs_main[j] = cap_rhs[j] + lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
+            } else {
+                for (int j = 0; j < rhs_len; j++)
+                    rhs_main[j] = lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
+            }
+        } else if (cap_rhs != NULL) {
+            memcpy(rhs_main, cap_rhs, (size_t)rhs_len * sizeof(double));
+        } else {
+            memset(rhs_main, 0, (size_t)rhs_len * sizeof(double));
+        }
+
+        unsigned int n = km->KLUmatrixN;
+        const unsigned int * restrict map = km->KLUmatrixNodeCollapsingNewToOld;
+        if (km->KLUmatrixIdentityMap < 0) {
+            int is_id = 1;
+            for (unsigned int k = 0; k < n; k++) {
+                if (map[k + 1] != k + 1) { is_id = 0; break; }
+            }
+            km->KLUmatrixIdentityMap = is_id;
+        }
+
+        double gmin = ckt->CKTdiagGmin;
+        if (lin_ax != NULL) {
+            const int * restrict Ap = km->KLUmatrixAp;
+            const int * restrict Ai = km->KLUmatrixAi;
+            if (km->KLUmatrixIdentityMap == 1 && n < 10000u) {
+                for (unsigned int j = 0; j < n; j++) {
+                    double xj = xold[j + 1];
+                    if (xj == 0.0) continue;
+                    if (gmin != 0.0)
+                        rhs_main[j + 1] -= gmin * xj;
+                    int p = Ap[j], pend = Ap[j + 1];
+                    for (; p + 3 < pend; p += 4) {
+                        rhs_main[Ai[p]     + 1] -= lin_ax[p]     * xj;
+                        rhs_main[Ai[p + 1] + 1] -= lin_ax[p + 1] * xj;
+                        rhs_main[Ai[p + 2] + 1] -= lin_ax[p + 2] * xj;
+                        rhs_main[Ai[p + 3] + 1] -= lin_ax[p + 3] * xj;
+                    }
+                    for (; p < pend; p++)
+                        rhs_main[Ai[p] + 1] -= lin_ax[p] * xj;
+                }
+            } else if (km->KLUmatrixIdentityMap == 1) {
+                static const CKTcircuit *s_inc_ckt = NULL;
+                static unsigned int      s_inc_epoch = 0;
+                static const KLUmatrix  *s_inc_km = NULL;
+                static const double     *s_inc_lax = NULL;
+                static double            s_inc_ag0 = -1.0;
+                static double            s_inc_gmin = -1.0;
+                static int               s_inc_hasres = -1;
+                static int               s_inc_lat_ops = -1;
+                static int               s_inc_lat_cnt = -1;
+                static int               s_inc_streak = 0;
+                static unsigned int      s_inc_cap = 0;
+                static double           *s_inc_xprev = NULL;
+                static double           *s_inc_axprev = NULL;
+                static unsigned int     *s_inc_chg = NULL;
+
+                int cur_hasres = km->KLUmatrixResCapHasRes;
+                int cur_lops = want_latent ? km->KLUmatrixLatentOps : 0;
+                int cur_lcnt = want_latent ? km->KLUmatrixLatentCount : 0;
+
+                if (s_inc_cap < (unsigned int)rhs_len) {
+                    unsigned int ncap = (unsigned int)rhs_len + 256u;
+                    free(s_inc_xprev);
+                    free(s_inc_axprev);
+                    free(s_inc_chg);
+                    s_inc_xprev  = (double *)malloc((size_t)ncap * sizeof(double));
+                    s_inc_axprev = (double *)malloc((size_t)ncap * sizeof(double));
+                    s_inc_chg    = (unsigned int *)malloc((size_t)ncap * sizeof(unsigned int));
+                    s_inc_cap    = (s_inc_xprev && s_inc_axprev && s_inc_chg) ? ncap : 0u;
+                    s_inc_ckt    = NULL;
+                }
+
+                int can_inc = (s_inc_cap >= (unsigned int)rhs_len &&
+                               s_inc_ckt == ckt && s_inc_epoch == ckt->CKTjobEpoch &&
+                               s_inc_km == km && s_inc_lax == lin_ax &&
+                               s_inc_ag0 == cap_ag0 && s_inc_gmin == gmin &&
+                               s_inc_hasres == cur_hasres &&
+                               s_inc_lat_ops == cur_lops && s_inc_lat_cnt == cur_lcnt &&
+                               s_inc_streak < 16);
+                unsigned int n_chg = 0;
+                unsigned int chg_lim = (n * 9u) >> 4; /* 56.25% threshold */
+                if (can_inc) {
+                    for (unsigned int j = 0; j < n; j++) {
+                        if (xold[j + 1] != s_inc_xprev[j + 1]) {
+                            s_inc_chg[n_chg++] = j;
+                            if (n_chg > chg_lim) {
+                                can_inc = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (can_inc) {
+                    double * restrict axp = s_inc_axprev;
+                    double * restrict xpr = s_inc_xprev;
+                    for (unsigned int ci = 0; ci < n_chg; ci++) {
+                        unsigned int j = s_inc_chg[ci];
+                        double xnew = xold[j + 1];
+                        double dxj  = xnew - xpr[j + 1];
+                        xpr[j + 1]  = xnew;
+                        if (gmin != 0.0)
+                            axp[j + 1] += gmin * dxj;
+                        int p = Ap[j], pend = Ap[j + 1];
+                        for (; p + 3 < pend; p += 4) {
+                            axp[Ai[p]     + 1] += lin_ax[p]     * dxj;
+                            axp[Ai[p + 1] + 1] += lin_ax[p + 1] * dxj;
+                            axp[Ai[p + 2] + 1] += lin_ax[p + 2] * dxj;
+                            axp[Ai[p + 3] + 1] += lin_ax[p + 3] * dxj;
+                        }
+                        for (; p < pend; p++)
+                            axp[Ai[p] + 1] += lin_ax[p] * dxj;
+                    }
+                    for (unsigned int j = 1; j <= n; j++)
+                        rhs_main[j] -= axp[j];
+                    s_inc_streak++;
+                } else if (s_inc_cap >= (unsigned int)rhs_len) {
+                    double * restrict axp = s_inc_axprev;
+                    memset(axp, 0, (size_t)(n + 1u) * sizeof(double));
+                    memcpy(s_inc_xprev + 1, xold + 1, (size_t)n * sizeof(double));
+                    for (unsigned int j = 0; j < n; j++) {
+                        double xj = xold[j + 1];
+                        if (xj == 0.0) continue;
+                        if (gmin != 0.0)
+                            axp[j + 1] += gmin * xj;
+                        int p = Ap[j], pend = Ap[j + 1];
+                        for (; p + 3 < pend; p += 4) {
+                            axp[Ai[p]     + 1] += lin_ax[p]     * xj;
+                            axp[Ai[p + 1] + 1] += lin_ax[p + 1] * xj;
+                            axp[Ai[p + 2] + 1] += lin_ax[p + 2] * xj;
+                            axp[Ai[p + 3] + 1] += lin_ax[p + 3] * xj;
+                        }
+                        for (; p < pend; p++)
+                            axp[Ai[p] + 1] += lin_ax[p] * xj;
+                    }
+                    for (unsigned int j = 1; j <= n; j++)
+                        rhs_main[j] -= axp[j];
+                    s_inc_ckt     = ckt;
+                    s_inc_epoch   = ckt->CKTjobEpoch;
+                    s_inc_km      = km;
+                    s_inc_lax     = lin_ax;
+                    s_inc_ag0     = cap_ag0;
+                    s_inc_gmin    = gmin;
+                    s_inc_hasres  = cur_hasres;
+                    s_inc_lat_ops = cur_lops;
+                    s_inc_lat_cnt = cur_lcnt;
+                    s_inc_streak  = 0;
+                } else {
+                    for (unsigned int j = 0; j < n; j++) {
+                        double xj = xold[j + 1];
+                        if (xj == 0.0) continue;
+                        if (gmin != 0.0)
+                            rhs_main[j + 1] -= gmin * xj;
+                        int p = Ap[j], pend = Ap[j + 1];
+                        for (; p + 3 < pend; p += 4) {
+                            rhs_main[Ai[p]     + 1] -= lin_ax[p]     * xj;
+                            rhs_main[Ai[p + 1] + 1] -= lin_ax[p + 1] * xj;
+                            rhs_main[Ai[p + 2] + 1] -= lin_ax[p + 2] * xj;
+                            rhs_main[Ai[p + 3] + 1] -= lin_ax[p + 3] * xj;
+                        }
+                        for (; p < pend; p++)
+                            rhs_main[Ai[p] + 1] -= lin_ax[p] * xj;
+                    }
+                }
+            } else {
+                for (unsigned int j = 0; j < n; j++) {
+                    unsigned int cidx = map[j + 1];
+                    double xj = cidx ? xold[cidx] : 0.0;
+                    if (xj == 0.0) continue;
+                    if (gmin != 0.0)
+                        rhs_main[cidx] -= gmin * xj;
+                    int p = Ap[j], pend = Ap[j + 1];
+                    for (; p < pend; p++) {
+                        unsigned int ridx = map[Ai[p] + 1];
+                        if (ridx)
+                            rhs_main[ridx] -= lin_ax[p] * xj;
+                    }
+                }
+            }
+        } else if (gmin != 0.0) {
+            for (unsigned int j = 0; j < n; j++) {
+                unsigned int cidx = map[j + 1];
+                if (cidx)
+                    rhs_main[cidx] -= gmin * xold[cidx];
+            }
+        }
+    }
+
+    for (int k = 0; k < tls_count; k++) {
+        int di = tls_devs[k];
+        int error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+        if (ckt->CKTnoncon)
+            ckt->CKTtroubleNode = 0;
+        if (error) {
+            ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+            return error;
+        }
+    }
+    for (int k = 0; k < state_count; k++) {
+        int di = state_devs[k];
+        int error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+        if (ckt->CKTnoncon)
+            ckt->CKTtroubleNode = 0;
+        if (error) {
+            ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+            return error;
+        }
+    }
+
+    for (int ai = 0; ai < n_active; ai++) {
+        int i = active_devs[ai];
+        if (handled[i]) continue;
+        if (!DEVices[i]->DEVkluLoadPar) {
+            ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+            return (-1);
+        }
+        int error = DEVices[i]->DEVkluLoadPar(ckt->CKThead[i], ckt, NULL, rhs_main);
+        if (ckt->CKTnoncon)
+            ckt->CKTtroubleNode = 0;
+        if (error) {
+            ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+            return error;
+        }
+    }
+
+    rhs_main[0] = 0.0;
+#ifdef XSPICE
+    if (ckt->enh && ckt->enh->rshunt_data.enabled) {
+        double gsh = ckt->enh->rshunt_data.gshunt;
+        if (gsh != 0.0) {
+            if (!ckt->CKTnodeIsVolt || ckt->CKTnodeIsVoltSize != size) {
+                FREE(ckt->CKTnodeIsVolt);
+                ckt->CKTnodeIsVolt = TMALLOC(unsigned char, size + 1);
+                ckt->CKTnodeIsVoltSize = size;
+                ckt->CKTnodeIsVolt[0] = 0;
+                CKTnode *nd = ckt->CKTnodes;
+                for (int k = 1; k <= size && nd && nd->next; k++) {
+                    nd = nd->next;
+                    ckt->CKTnodeIsVolt[k] = (nd->type == SP_VOLTAGE) ? 1 : 0;
+                }
+            }
+            const unsigned char * restrict isVolt = ckt->CKTnodeIsVolt;
+            for (int k = 1; k <= size; k++) {
+                if (isVolt[k])
+                    rhs_main[k] -= gsh * xold[k];
+            }
+        }
+    }
+#endif
+    if (!ckt->CKTfromStash)
+        ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+    return OK;
+}
+#elif NGSPICE_OPT_GENERAL
+int CKTcanLoadRhsOnly(CKTcircuit *ckt) { NG_IGNORE(ckt); return 0; }
+int CKTloadRhsOnly(CKTcircuit *ckt) { NG_IGNORE(ckt); return (-1); }
+#endif
 
 static int
 ZeroNoncurRow(SMPmatrix *matrix, CKTnode *nodes, int rownum)

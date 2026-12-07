@@ -72,6 +72,8 @@ SPICEdev DIOinfo = {
     .DEVbindCSC = DIObindCSC,
     .DEVbindCSCComplex = DIObindCSCComplex,
     .DEVbindCSCComplexToReal = DIObindCSCComplexToReal,
+    .DEVkluPrep = NULL,
+    .DEVkluLoadPar = DIOloadKluPar,
 #endif
 };
 

@@ -73,6 +73,8 @@ SPICEdev ASRCinfo = {
     .DEVbindCSC = ASRCbindCSC,
     .DEVbindCSCComplex = ASRCbindCSCComplex,
     .DEVbindCSCComplexToReal = ASRCbindCSCComplexToReal,
+    .DEVkluPrep = NULL,
+    .DEVkluLoadPar = ASRCloadKluPar,
 #endif
 };
 

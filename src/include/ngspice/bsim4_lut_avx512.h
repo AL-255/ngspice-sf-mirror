@@ -559,6 +559,277 @@ b4_lut2d_eval_core(
     return 1;
 }
 
+/*
+ * Fast RHS-Only Zero-Gather 8-Wide AVX-512 2D Bicubic Hermite Evaluator (exp_fast Chord iterations):
+ * Populates exact dyn->C*, dyn->mdc*, dyn->cd_*, dyn->cb_*, dyn->base_*, dyn->last_* (phys_valid=1!)
+ * and stores true KCL residual -F_mos(vds, vgs, vbs) in dyn->st_rhs*, skipping all 16 st_v* stores!
+ */
+static inline int
+b4_lut2d_eval_core_rhs_only(
+    BSIM4AvxLutSet * restrict lut,
+    const int16_t gids[8],
+    const BSIM4Avx512Block * restrict b_unit,
+    v8d v_vth0s,
+    BSIM4Avx512Dyn * restrict dyn,
+    v8d vds, v8d vgs, v8d vbs,
+    double ckt_gmin,
+    int reuse_hist,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3)
+{
+    const v8d z0 = v8_set1(0.0);
+    const v8d one = v8_set1(1.0);
+    const v8d two = v8_set1(2.0);
+    const v8d three = v8_set1(3.0);
+    const v8d four = v8_set1(4.0);
+    const v8d six = v8_set1(6.0);
+    int nact = dyn->n_active;
+    __mmask8 active_mask = (__mmask8)((1u << nact) - 1u);
+
+    __mmask8 m_rev = v8_lt(vds, z0) & active_mask;
+    v8d x = v8_sel(m_rev, vgs - vds, vgs);
+    v8d y = v8_abs(vds);
+
+    v8d v_inv_dx = v8_set1(lut->inv_dx);
+    v8d fx_idx = (x - v8_set1(lut->x_min2d)) * v_inv_dx;
+    v8d fy_idx = y * v_inv_dx;
+    v8d ix_fl = (v8d)_mm512_roundscale_pd((__m512d)fx_idx, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    v8d iy_fl = (v8d)_mm512_roundscale_pd((__m512d)fy_idx, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    ix_fl = v8_min(v8_max(ix_fl, z0), v8_set1((double)(lut->ng2d - 2)));
+    iy_fl = v8_min(v8_max(iy_fl, z0), v8_set1((double)(lut->nd - 2)));
+    v8d u = fx_idx - ix_fl;
+    v8d v = fy_idx - iy_fl;
+
+    v8d u2 = u * u, u3 = u2 * u;
+    v8d hu00  = one - three * u2 + two * u3;
+    v8d hu10  = u - two * u2 + u3;
+    v8d hu01  = three * u2 - two * u3;
+    v8d hu11  = u3 - u2;
+    v8d dhu00 = six * (u2 - u);
+    v8d dhu10 = one - four * u + three * u2;
+    v8d dhu01 = six * (u - u2);
+    v8d dhu11 = three * u2 - two * u;
+
+    v8d v2 = v * v, v3 = v2 * v;
+    v8d hv00  = one - three * v2 + two * v3;
+    v8d hv10  = v - two * v2 + v3;
+    v8d hv01  = three * v2 - two * v3;
+    v8d hv11  = v3 - v2;
+    v8d dhv00 = six * (v2 - v);
+    v8d dhv10 = one - four * v + three * v2;
+    v8d dhv01 = six * (v - v2);
+    v8d dhv11 = three * v2 - two * v;
+
+    double d_ix[8], d_iy[8];
+    v8_store(d_ix, ix_fl);
+    v8_store(d_iy, iy_fl);
+
+    const int nd = lut->nd;
+    const size_t fn_stride   = lut->fn_stride;
+    const size_t geom_stride = lut->geom_stride;
+    const size_t row_step    = (size_t)nd * 4u;
+    const double *p[8];
+
+    for (int ln = 0; ln < nact; ln++) {
+        int gid = (int)gids[ln];
+        if (__builtin_expect(!lut->pool2d || !lut->built2d[gid] || lut->gmin != ckt_gmin, 0)) {
+            b4_lut_ensure_geom2d(lut, gid, ckt_gmin);
+            if (!lut->pool2d) return 0;
+        }
+        int ix = (int)d_ix[ln];
+        int iy = (int)d_iy[ln];
+        p[ln] = lut->pool2d + (size_t)gid * geom_stride + (size_t)(ix * nd + iy) * 4u;
+    }
+    for (int ln = nact; ln < 8; ln++)
+        p[ln] = p[0];
+
+    v8d F_val[5], F_g_p[5], F_d_p[5];
+    for (int fn = 0; fn < 5; fn++) {
+        v8d c0[8], c1[8];
+        b4_transpose_8x8_u(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], c0);
+        b4_transpose_8x8_u(p[0] + row_step, p[1] + row_step, p[2] + row_step, p[3] + row_step,
+                           p[4] + row_step, p[5] + row_step, p[6] + row_step, p[7] + row_step, c1);
+        for (int ln = 0; ln < 8; ln++)
+            p[ln] += fn_stride;
+
+        v8d r00  = hv00 * c0[0] + hv01 * c0[4] + hv10 * c0[2] + hv11 * c0[6];
+        v8d r10  = hv00 * c0[1] + hv01 * c0[5] + hv10 * c0[3] + hv11 * c0[7];
+        v8d r01  = hv00 * c1[0] + hv01 * c1[4] + hv10 * c1[2] + hv11 * c1[6];
+        v8d r11  = hv00 * c1[1] + hv01 * c1[5] + hv10 * c1[3] + hv11 * c1[7];
+
+        v8d dr00 = dhv00 * c0[0] + dhv01 * c0[4] + dhv10 * c0[2] + dhv11 * c0[6];
+        v8d dr10 = dhv00 * c0[1] + dhv01 * c0[5] + dhv10 * c0[3] + dhv11 * c0[7];
+        v8d dr01 = dhv00 * c1[0] + dhv01 * c1[4] + dhv10 * c1[2] + dhv11 * c1[6];
+        v8d dr11 = dhv00 * c1[1] + dhv01 * c1[5] + dhv10 * c1[3] + dhv11 * c1[7];
+
+        F_val[fn] = hu00 * r00 + hu10 * r10 + hu01 * r01 + hu11 * r11;
+        F_g_p[fn] = (dhu00 * r00 + dhu10 * r10 + dhu01 * r01 + dhu11 * r11) * v_inv_dx;
+        F_d_p[fn] = (hu00 * dr00 + hu10 * dr10 + hu01 * dr01 + hu11 * dr11) * v_inv_dx;
+    }
+
+    v8d Id = F_val[0], Id_g = F_g_p[0], Id_d = F_d_p[0];
+    v8d Ib = F_val[1], Ib_g = F_g_p[1], Ib_d = F_d_p[1];
+    v8d Qg = F_val[2], Qg_g = F_g_p[2], Qg_d = F_d_p[2];
+    v8d Qd = F_val[3], Qd_g = F_g_p[3], Qd_d = F_d_p[3];
+    v8d Qb = F_val[4], Qb_g = F_g_p[4], Qb_d = F_d_p[4];
+
+    if (m_rev) {
+        v8d Is_p   = -(Id + Ib);
+        v8d Is_g_p = -(Id_g + Ib_g);
+        v8d Is_d_p = -(Id_d + Ib_d);
+
+        Id   = v8_sel(m_rev, Is_p, Id);
+        Id_d = v8_sel(m_rev, -(Is_g_p + Is_d_p), Id_d);
+        Id_g = v8_sel(m_rev, Is_g_p, Id_g);
+        Ib_d = v8_sel(m_rev, -(Ib_g + Ib_d), Ib_d);
+
+        v8d Qs_p   = -(Qg + Qb + Qd);
+        v8d Qs_g_p = -(Qg_g + Qb_g + Qd_g);
+        v8d Qs_d_p = -(Qg_d + Qb_d + Qd_d);
+
+        Qd   = v8_sel(m_rev, Qs_p, Qd);
+        Qd_d = v8_sel(m_rev, -(Qs_g_p + Qs_d_p), Qd_d);
+        Qd_g = v8_sel(m_rev, Qs_g_p, Qd_g);
+        Qg_d = v8_sel(m_rev, -(Qg_g + Qg_d), Qg_d);
+        Qb_d = v8_sel(m_rev, -(Qb_g + Qb_d), Qb_d);
+    }
+
+    v8d vbd = vbs - vds;
+    v8d vgb = vgs - vbs;
+    v8d vm_type = b_unit->type;
+
+    dyn->von      = v_vth0s;
+    dyn->base_vds = dyn->last_vds = vds;
+    dyn->base_vgs = dyn->last_vgs = vgs;
+    dyn->base_vbs = dyn->last_vbs = vbs;
+    dyn->qg_st = Qg; dyn->qd_st = Qd; dyn->qb_st = Qb;
+
+    v8d Cggb = Qg_g, Cgdb = Qg_d, Cgsb = -(Qg_g + Qg_d);
+    v8d Cdgb = Qd_g, Cddb = Qd_d, Cdsb = -(Qd_g + Qd_d);
+    v8d Cbgb = Qb_g, Cbdb = Qb_d, Cbsb = -(Qb_g + Qb_d);
+
+    dyn->Cggb = Cggb; dyn->Cgdb = Cgdb; dyn->Cgsb = Cgsb;
+    dyn->Cdgb = Cdgb; dyn->Cddb = Cddb; dyn->Cdsb = Cdsb;
+    dyn->Cbgb = Cbgb; dyn->Cbdb = Cbdb; dyn->Cbsb = Cbsb;
+    dyn->Csgb = -(Cggb + Cdgb + Cbgb);
+    dyn->Csdb = -(Cgdb + Cddb + Cbdb);
+    dyn->Cssb = -(Cgsb + Cdsb + Cbsb);
+
+    dyn->mdc44 = Id_d;
+    dyn->mdc46 = Id_g;
+    dyn->mdc48 = z0;
+    dyn->mdc47 = Id_d + Id_g;
+
+    dyn->mdc58 = Ib_d;
+    dyn->mdc59 = Ib_g;
+    dyn->mdc61 = z0;
+    dyn->mdc60 = -(Ib_d + Ib_g);
+
+    dyn->mdc51 = Id_d + Ib_d;
+    dyn->mdc52 = -(Id_g + Ib_g);
+    dyn->mdc55 = z0;
+    dyn->mdc53 = Id_d + Id_g + Ib_d + Ib_g;
+
+    v8d rhsd = vm_type * (Id_d * vds + Id_g * vgs - Id);
+    v8d rhsb = vm_type * (Ib_d * vds + Ib_g * vgs - Ib);
+    dyn->mdc_rhsd = rhsd;
+    dyn->mdc_rhsb = rhsb;
+    dyn->mdc_rhss = -(rhsd + rhsb);
+
+    dyn->q_lin_g = -Cggb * vgb + Cgdb * vbd + Cgsb * vbs;
+    dyn->q_lin_d = -Cdgb * vgb + Cddb * vbd + Cdsb * vbs;
+    dyn->q_lin_b = -Cbgb * vgb + Cbdb * vbd + Cbsb * vbs;
+
+    dyn->Idtot = dyn->base_Idtot = v8_sel(m_rev, -Id, Id);
+    dyn->cd_g  = v8_sel(m_rev, -Id_g, Id_g);
+    dyn->cd_d  = v8_sel(m_rev, -Id_d, Id_d);
+    dyn->cd_b  = z0;
+
+    dyn->Ibtot = dyn->base_Ibtot = Ib;
+    dyn->cb_g  = Ib_g;
+    dyn->cb_d  = Ib_d;
+    dyn->cb_b  = z0;
+
+    if (!reuse_hist) {
+        double a_hb[8] = {0}, a_hg[8] = {0}, a_hd[8] = {0};
+        if (is_gear3) {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                a_hg[lane] = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                a_hd[lane] = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15];
+            }
+        } else if (is_gear2) {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                a_hg[lane] = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                a_hd[lane] = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+            }
+        } else if (is_trap2) {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = -s1[st + 12] * ag1 - ag0 * s1[st + 11];
+                a_hg[lane] = -s1[st + 14] * ag1 - ag0 * s1[st + 13];
+                a_hd[lane] = -s1[st + 16] * ag1 - ag0 * s1[st + 15];
+            }
+        } else {
+            for (int lane = 0; lane < nact; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag1 * s1[st + 11];
+                a_hg[lane] = ag1 * s1[st + 13];
+                a_hd[lane] = ag1 * s1[st + 15];
+            }
+        }
+        dyn->hist_b = v8_load(a_hb);
+        dyn->hist_g = v8_load(a_hg);
+        dyn->hist_d = v8_load(a_hd);
+    }
+
+    v8d v_ag0  = v8_set1(ag0);
+    v8d cqbody = dyn->hist_b + v_ag0 * Qb;
+    v8d cqgate = dyn->hist_g + v_ag0 * Qg;
+    v8d cqdrn  = dyn->hist_d + v_ag0 * Qd;
+
+    {
+        double lvbd[8], lvbs[8], lvgs[8], lvds[8];
+        double lqb[8], lqg[8], lqd[8];
+        double lcqb[8], lcqg[8], lcqd[8];
+        v8_store(lvbd, vbd); v8_store(lvbs, vbs);
+        v8_store(lvgs, vgs); v8_store(lvds, vds);
+        v8_store(lqb, Qb);     v8_store(lqg, Qg);     v8_store(lqd, Qd);
+        v8_store(lcqb, cqbody); v8_store(lcqg, cqgate); v8_store(lcqd, cqdrn);
+        for (int lane = 0; lane < nact; lane++) {
+            int st = dyn->stateBase[lane];
+            s0[st + 0]  = lvbd[lane];
+            s0[st + 1]  = lvbs[lane];
+            s0[st + 2]  = lvgs[lane];
+            s0[st + 3]  = lvds[lane];
+            s0[st + 11] = lqb[lane];
+            s0[st + 12] = lcqb[lane];
+            s0[st + 13] = lqg[lane];
+            s0[st + 14] = lcqg[lane];
+            s0[st + 15] = lqd[lane];
+            s0[st + 16] = lcqd[lane];
+        }
+    }
+
+    v8d r_g_pos = cqgate * vm_type;
+    v8d r_d     = -(Id + cqdrn) * vm_type;
+    v8d r_b     = -(Ib + cqbody) * vm_type;
+    v8d r_s     = r_g_pos - (r_d + r_b);
+
+    v8_store(dyn->st_rhsd, r_d);
+    v8_store(dyn->st_rhsg, r_g_pos);
+    v8_store(dyn->st_rhsb, r_b);
+    v8_store(dyn->st_rhss, r_s);
+    return 1;
+}
+
 static inline int
 b4_lut2d_eval_block(
     BSIM4AvxLutSet * restrict lut,

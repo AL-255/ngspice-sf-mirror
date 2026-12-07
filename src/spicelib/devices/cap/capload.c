@@ -838,6 +838,28 @@ CAPloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
         }
     }
 #endif
+    if (my_ax == NULL) {
+        for (int k = 0; k < n; k++) {
+            const CAPfastEntry *e = &arr[k];
+            int qidx = e->qcap;
+            double q0 = e->capac * (rhsOld[e->posNode] - rhsOld[e->negNode]);
+            s0[qidx] = q0;
+            double ccap_val;
+            if (is_gear3)
+                ccap_val = ag3 * s3[qidx] + ag2 * s2[qidx] + ag1 * s1[qidx] + ag0 * q0;
+            else if (is_gear2)
+                ccap_val = ag2 * s2[qidx] + ag1 * s1[qidx] + ag0 * q0;
+            else if (is_trap2)
+                ccap_val = -s1[qidx + 1] * ag1 + ag0 * (q0 - s1[qidx]);
+            else
+                ccap_val = ag0 * q0 + ag1 * s1[qidx];
+            s0[qidx + 1] = ccap_val;
+            double mc = e->m * ccap_val;
+            my_rhs[e->posNode] -= mc;
+            my_rhs[e->negNode] += mc;
+        }
+        return OK;
+    }
 
 #ifdef USE_OMP
     if (omp_in_parallel()) {

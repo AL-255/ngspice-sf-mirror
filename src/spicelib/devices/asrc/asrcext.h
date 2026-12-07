@@ -20,4 +20,5 @@ extern int ASRCtemp(GENmodel *, CKTcircuit *);
 extern int ASRCbindCSC (GENmodel *, CKTcircuit *) ;
 extern int ASRCbindCSCComplex (GENmodel *, CKTcircuit *) ;
 extern int ASRCbindCSCComplexToReal (GENmodel *, CKTcircuit *) ;
+extern int ASRCloadKluPar (GENmodel *, CKTcircuit *, double *, double *) ;
 #endif

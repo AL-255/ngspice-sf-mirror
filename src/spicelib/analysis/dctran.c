@@ -2225,6 +2225,13 @@ DCtran(CKTcircuit *ckt,
 #if NGSPICE_OPT_GENERAL
         ckt->CKTtaSolCount = 0;
         ckt->CKTtaPredActive = 0;
+#ifdef KLU
+        ckt->CKTkluLuValid = 0;
+        ckt->CKTkluChordCount = 0;
+        ckt->CKTkluLastStepSmooth = 0;
+        ckt->CKTmrSubLuValid = 0;
+        ckt->CKTmrSubChordCount = 0;
+#endif
         ta_eff_maxord = ckt->CKTmaxOrder;
         if (ta_ord3_mode > 0 && ckt->CKTintegrateMethod == GEAR && ta_eff_maxord < 3) {
             ta_eff_maxord = 3;
