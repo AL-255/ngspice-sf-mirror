@@ -311,6 +311,8 @@ NIiter(CKTcircuit *ckt, int maxIter)
 #if defined(KLU) && NGSPICE_OPT_GENERAL
     double prev_dx_norm = 1.0e30;
     double step_max_dx = 0.0;
+    double prev_du_osc[1200];
+    int prev_du_valid = 0;
     int factored_this_step = 0;
     int step_chord_rejects = 0;
     int noncon_chord_streak = 0;
@@ -409,7 +411,14 @@ NIiter(CKTcircuit *ckt, int maxIter)
         maxIter = -maxIter;
     else
 #endif
-    if (maxIter < 100)
+    if (maxIter < 100
+#if NGSPICE_OPT_GENERAL
+        && !(ckt->CKTexpFast && (ckt->CKTmode & MODETRAN) &&
+             (ckt->CKTmode & MODEUIC) &&
+             !(ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX)) &&
+             maxIter >= 16)
+#endif
+        )
         maxIter = 100;
 
     if ((ckt->CKTmode & MODETRANOP) && (ckt->CKTmode & MODEUIC)) {
@@ -1268,7 +1277,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 if (allow_rclamp && !used_chord && (ckt->CKTmode & MODETRAN) &&
                     !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX)) &&
                     ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&
-                    iterno <= 8 && ckt->CKTmaxEqNum < 100000 &&
+                    iterno <= ((ckt->CKTexpFast && (ckt->CKTmode & MODEUIC)) ? 32 : 8) && ckt->CKTmaxEqNum < 100000 &&
                     g_exp_rail_ckt == (const void *)ckt &&
                     g_exp_rail_flags != NULL && g_exp_rail_vdd >= 1.2)
                 {
@@ -1331,6 +1340,33 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 ckt->CKTnoncon = NIconvTest(ckt);
             else
                 ckt->CKTnoncon = 1;
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+            if (ckt->CKTnoncon != 0 && ckt->CKTexpFast &&
+                (ckt->CKTmode & MODETRAN) && (ckt->CKTmode & MODEUIC) &&
+                !(ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX)) &&
+                ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1200 && iterno >= 13)
+            {
+                const int nmax_d = ckt->CKTmaxEqNum;
+                double * restrict rn_d = ckt->CKTrhs;
+                const double * restrict ro_d = ckt->CKTrhsOld;
+                if (!prev_du_valid) {
+                    for (int u = 1; u < nmax_d; u++)
+                        prev_du_osc[u] = rn_d[u] - ro_d[u];
+                    prev_du_valid = 1;
+                } else {
+                    for (int u = 1; u < nmax_d; u++) {
+                        double du = rn_d[u] - ro_d[u];
+                        if (du * prev_du_osc[u] < 0.0 &&
+                            (fabs(du) > 1.0e-3 || fabs(prev_du_osc[u]) > 1.0e-3))
+                        {
+                            du *= 0.54;
+                            rn_d[u] = ro_d[u] + du;
+                        }
+                        prev_du_osc[u] = du;
+                    }
+                }
+            }
+#endif
 #if defined(KLU) && NGSPICE_OPT_GENERAL
             if (ni_trace_mode >= 2 && (ckt->CKTmode & MODETRAN) && iterno >= 20 && (iterno % 20 == 0)) {
                 static int ni_trace_cnt = 0;

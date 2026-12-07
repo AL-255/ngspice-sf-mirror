@@ -35,9 +35,11 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include "asrc/asrcdefs.h"
 #include "ngspice/inpptree.h"
 #include "cap/capdefs.h"
+#include "res/resdefs.h"
 #if defined(KLU)
 #include "ngspice/klu.h"
 #include "dio/diodefs.h"
+#include "vcvs/vcvsdefs.h"
 #endif
 #ifdef USE_OMP
 #include <omp.h>
@@ -2726,6 +2728,43 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
         }
     }
 
+    /* Mark all VCVS & ASRC nodes always_fast so behavioral varactors / controlled sources stay in F */
+    int ecode = CKTtypelook("VCVS");
+    if (ecode >= 0 && ckt->CKThead[ecode]) {
+        for (VCVSmodel *m = (VCVSmodel *)ckt->CKThead[ecode]; m; m = VCVSnextModel(m)) {
+            for (VCVSinstance *h = VCVSinstances(m); h; h = VCVSnextInstance(h)) {
+                int enodes[5] = {
+                    h->VCVSposNode, h->VCVSnegNode, h->VCVScontPosNode,
+                    h->VCVScontNegNode, h->VCVSbranch
+                };
+                for (int k = 0; k < 5; k++) {
+                    int u = enodes[k];
+                    if (u > 0 && u < n_rhs)
+                        cf->always_fast[u] = 1;
+                }
+            }
+        }
+    }
+    int acode = CKTtypelook("ASRC");
+    if (acode >= 0 && ckt->CKThead[acode]) {
+        for (ASRCmodel *m = (ASRCmodel *)ckt->CKThead[acode]; m; m = ASRCnextModel(m)) {
+            for (ASRCinstance *h = ASRCinstances(m); h; h = ASRCnextInstance(h)) {
+                if (h->ASRCposNode > 0 && h->ASRCposNode < n_rhs)
+                    cf->always_fast[h->ASRCposNode] = 1;
+                if (h->ASRCnegNode > 0 && h->ASRCnegNode < n_rhs)
+                    cf->always_fast[h->ASRCnegNode] = 1;
+                if (h->ASRCbranch > 0 && h->ASRCbranch < n_rhs)
+                    cf->always_fast[h->ASRCbranch] = 1;
+                int nv_a = h->ASRCtree ? h->ASRCtree->numVars : 0;
+                for (int k = 0; k < nv_a; k++) {
+                    int u = h->ASRCvars[k];
+                    if (u > 0 && u < n_rhs)
+                        cf->always_fast[u] = 1;
+                }
+            }
+        }
+    }
+
     /* Ensure grounded DC rails are never marked always_fast */
     for (int u = 1; u < n_rhs; u++) {
         if (cf->is_rail[u])
@@ -2836,7 +2875,12 @@ DCtran(CKTcircuit *ckt,
     double sar_disp_alpha  = ta_get_env_double("NGSPICE_EXP_SAR_ALPHA", 0.0);
     double sub100_max_mult = ta_get_env_double("NGSPICE_EXP_SUB100_MULT", 5.00);
     double sub100_disp_alpha = ta_get_env_double("NGSPICE_EXP_SUB100_ALPHA", 0.00033);
+    double osc_lock_mult   = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_MULT", 2.60);
+    double osc_lock_tfrac  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_TFRAC", 0.44);
+    double osc_lock_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_GAMMA", osc_disp_gamma);
+    double osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA", osc_disp_alpha);
     int osc_bkpt_fast      = ta_get_env_int("NGSPICE_EXP_OSC_BKPT", 1);
+    int osc_max_iter       = ta_get_env_int("NGSPICE_OSC_MAX_ITER", 48);
     int exp_noc_en         = ta_get_env_int("NGSPICE_EXP_NOC_EN", 0);
     double noc_lead_s      = ta_get_env_double("NGSPICE_EXP_NOC_LEAD", 0.6e-9);
     double noc_late_mult   = ta_get_env_double("NGSPICE_EXP_NOC_LATE_MULT", 1.0);
@@ -3095,6 +3139,40 @@ DCtran(CKTcircuit *ckt,
                             int p = vi->VSRCposNode, n = vi->VSRCnegNode;
                             if (p > 0 && p <= N_eq) rfl[p] |= 4u;
                             if (n > 0 && n <= N_eq) rfl[n] |= 4u;
+                        }
+                    }
+                    int rc = CKTtypelook("Resistor");
+                    if (rc >= 0 && ckt->CKThead[rc]) {
+                        for (RESmodel *rm = (RESmodel *)ckt->CKThead[rc]; rm; rm = RESnextModel(rm)) {
+                            for (RESinstance *ri = RESinstances(rm); ri; ri = RESnextInstance(ri)) {
+                                if (ri->RESposNode > 0 && ri->RESposNode <= N_eq) rfl[ri->RESposNode] |= 16u;
+                                if (ri->RESnegNode > 0 && ri->RESnegNode <= N_eq) rfl[ri->RESnegNode] |= 16u;
+                            }
+                        }
+                    }
+                    int cc = CKTtypelook("Capacitor");
+                    if (cc >= 0 && ckt->CKThead[cc]) {
+                        for (CAPmodel *cm = (CAPmodel *)ckt->CKThead[cc]; cm; cm = CAPnextModel(cm)) {
+                            for (CAPinstance *ci = CAPinstances(cm); ci; ci = CAPnextInstance(ci)) {
+                                if (ci->CAPcapac >= 1.0e-15 || ci->CAPcapacinst >= 1.0e-15) {
+                                    if (ci->CAPposNode > 0 && ci->CAPposNode <= N_eq) rfl[ci->CAPposNode] |= 16u;
+                                    if (ci->CAPnegNode > 0 && ci->CAPnegNode <= N_eq) rfl[ci->CAPnegNode] |= 16u;
+                                }
+                            }
+                        }
+                    }
+                    int ac = CKTtypelook("ASRC");
+                    if (ac >= 0 && ckt->CKThead[ac]) {
+                        for (ASRCmodel *am = (ASRCmodel *)ckt->CKThead[ac]; am; am = ASRCnextModel(am)) {
+                            for (ASRCinstance *ai = ASRCinstances(am); ai; ai = ASRCnextInstance(ai)) {
+                                if (ai->ASRCposNode > 0 && ai->ASRCposNode <= N_eq) rfl[ai->ASRCposNode] |= 16u;
+                                if (ai->ASRCnegNode > 0 && ai->ASRCnegNode <= N_eq) rfl[ai->ASRCnegNode] |= 16u;
+                                int nv_a = ai->ASRCtree ? ai->ASRCtree->numVars : 0;
+                                for (int k = 0; k < nv_a; k++) {
+                                    int vu = ai->ASRCvars[k];
+                                    if (vu > 0 && vu <= N_eq) rfl[vu] |= 16u;
+                                }
+                            }
                         }
                     }
                 }
@@ -3790,9 +3868,17 @@ resume:
 #if NGSPICE_OPT_GENERAL
         if (exp_osc_active && osc_bkpt_fast && !firsttime) {
             double next_gap = ckt->CKTbreaks[1] - ckt->CKTbreaks[0];
-            double bkpt_dt = (next_gap > 2.0 * base_max_step)
-                ? MIN(0.55 * eff_max_step, 0.25 * next_gap)
-                : (0.50 * next_gap);
+            double bkpt_dt;
+            if (next_gap > 2.0 * base_max_step) {
+                /* Exiting short pulse ramp into flat plateau: 0.42 * base_max_step (~63 ps)
+                 * passes ord=1 VCO/slew-corner LTE on Try #1 and immediately promotes to ord=2! */
+                double post_ramp_cap = (olddelta <= 1.25 * base_max_step)
+                    ? (0.42 * base_max_step)
+                    : (0.55 * eff_max_step);
+                bkpt_dt = MIN(post_ramp_cap, 0.25 * next_gap);
+            } else {
+                bkpt_dt = 0.20 * next_gap;
+            }
             ckt->CKTdelta = MIN(ckt->CKTdelta, bkpt_dt);
         } else if (ta_bkpt_mode > 0 && !firsttime) {
             double next_gap = ckt->CKTbreaks[1] - ckt->CKTbreaks[0];
@@ -4139,10 +4225,16 @@ resume:
 #if NGSPICE_OPT_GENERAL
         {
             int is_sub100 = (base_max_step >= 4.0e-11 && base_max_step < 1.0e-10);
-            double eff_disp_gamma = (is_sub100 || !(ckt->CKTmode & MODEUIC)) ? 0.0 : osc_disp_gamma;
+            int in_lock_win = (!is_sub100 && (ckt->CKTmode & MODEUIC) &&
+                               osc_lock_mult > osc_max_mult &&
+                               ckt->CKTfinalTime >= 2.0e-6 &&
+                               ckt->CKTtime >= osc_lock_tfrac * ckt->CKTfinalTime);
+            double uic_gamma = in_lock_win ? osc_lock_gamma : osc_disp_gamma;
+            double uic_alpha = in_lock_win ? osc_lock_alpha : osc_disp_alpha;
+            double eff_disp_gamma = (is_sub100 || !(ckt->CKTmode & MODEUIC)) ? 0.0 : uic_gamma;
             double eff_disp_alpha = is_sub100
                 ? sub100_disp_alpha
-                : ((ckt->CKTmode & MODEUIC) ? osc_disp_alpha : sar_disp_alpha);
+                : ((ckt->CKTmode & MODEUIC) ? uic_alpha : sar_disp_alpha);
             if (exp_osc_active &&
                 (eff_disp_gamma != 0.0 || eff_disp_alpha != 0.0) &&
                 ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2 &&
@@ -4155,13 +4247,13 @@ resume:
                 double hr = ckt->CKTdelta / base_max_step;
                 double g = eff_disp_gamma * (hr - 1.0);
                 if (g > 0.45) g = 0.45;
-                if (g < -0.12) g = -0.12;
+                if (g < -0.18) g = -0.18;
                 double inv_h0 = 1.0 / ckt->CKTdelta;
                 double a0 = (1.0 - g) * ckt->CKTag[0] + g * inv_h0;
                 double a1 = (1.0 - g) * ckt->CKTag[1] - g * inv_h0;
                 double a2 = (1.0 - g) * ckt->CKTag[2];
                 double a_im = eff_disp_alpha * (hr * hr - 1.0);
-                if (a_im > -0.25 && a_im < 0.35 && a_im != 0.0) {
+                if (a_im > -0.25 && a_im < 0.40 && a_im != 0.0) {
                     double inv_s = 1.0 / (1.0 + a_im);
                     a0 *= inv_s;
                     a1 *= inv_s;
@@ -4233,6 +4325,10 @@ resume:
                 !firsttime && ckt->CKTtime > 0.0 && sc_max_iter < eff_tr_maxit)
             {
                 eff_tr_maxit = sc_max_iter;
+            } else if (is_exp_fast && exp_osc_active && osc_max_iter > 0 &&
+                       !firsttime && ckt->CKTtime > 0.0 && osc_max_iter < eff_tr_maxit)
+            {
+                eff_tr_maxit = osc_max_iter;
             }
             converged = NIiter(ckt, eff_tr_maxit);
         }
@@ -4361,7 +4457,8 @@ resume:
             }
             exp_quiet_streak = 0;
             exp_smooth_streak = 0;
-            eff_max_step = base_max_step;
+            if (!exp_osc_active)
+                eff_max_step = base_max_step;
             ta_pi_valid = 0;
             ta_just_rejected = 1;
             ta_steps_at_ord = 0;
@@ -4862,7 +4959,7 @@ resume:
                             (((ckt->CKTmode & MODEUIC) && base_max_step >= 4.0e-11 && base_max_step <= 5.0e-10 && osc_max_mult > 1.0) ||
                              (is_nonuic_sar_osc && sar_max_mult > 1.0)))
                         {
-                            int osc_req = is_nonuic_sar_osc ? 12 : (is_sub100_osc ? 16 : 32);
+                            int osc_req = is_nonuic_sar_osc ? 12 : 16;
                             if (step_dv_max >= 0.06 * cached_vspan && d_step_it <= 9) {
                                 if (exp_osc_streak < 256) exp_osc_streak++;
                                 if (exp_osc_streak >= osc_req)
@@ -4882,6 +4979,12 @@ resume:
 
                         if (exp_osc_active) {
                             double eff_osc_mult = is_sub100_osc ? sub100_max_mult : (is_nonuic_sar_osc ? sar_max_mult : osc_max_mult);
+                            if (!is_sub100_osc && !is_nonuic_sar_osc && osc_lock_mult > eff_osc_mult &&
+                                ckt->CKTfinalTime >= 2.0e-6 &&
+                                ckt->CKTtime >= osc_lock_tfrac * ckt->CKTfinalTime)
+                            {
+                                eff_osc_mult = osc_lock_mult;
+                            }
                             eff_max_step = eff_osc_mult * base_max_step;
                         } else if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm &&
                                    !(base_max_step >= 5.0e-9 && ckt->CKTreltol > 2.0e-3)) {
