@@ -66,6 +66,12 @@ typedef struct sASRCinstance {
     unsigned char ASRCisAffine;   /* 1 if parse tree is structurally affine in vars */
     unsigned char ASRCaffHasTemp; /* 1 if affine coefficients depend on temper */
     unsigned char ASRCaffValid;   /* 1 if ASRCaffC0/ASRCaffDerivs are populated */
+    unsigned char ASRCevalValid;  /* 1 if ASRCeval* last-point cache is valid */
+    double ASRCevalTime;
+    double ASRCevalGmin;
+    double ASRCevalRhs;
+    double ASRCevalVals[8];
+    double ASRCevalDerivs[8];
 #endif
 
 } ASRCinstance;

@@ -39,19 +39,57 @@ ASRCconvTest(GENmodel *inModel, CKTcircuit *ckt)
             } else
 #endif
             {
-                i = here->ASRCtree->numVars;
+                int nvars = here->ASRCtree->numVars;
+#if NGSPICE_OPT_GENERAL
+                if (nvars <= 8 && here->ASRCevalValid &&
+                    here->ASRCevalTime == ckt->CKTtime &&
+                    here->ASRCevalGmin == ckt->CKTgmin)
+                {
+                    int exact = 1;
+                    for (i = 0; i < nvars; i++) {
+                        if (ckt->CKTrhs[here->ASRCvars[i]] != here->ASRCevalVals[i]) {
+                            exact = 0;
+                            break;
+                        }
+                    }
+                    if (exact) {
+                        rhs = here->ASRCevalRhs;
+                        goto have_conv_rhs;
+                    }
+                }
+#endif
+                i = nvars;
                 if (asrc_nvals < i) {
                     asrc_nvals = i;
                     asrc_vals = TREALLOC(double, asrc_vals, i);
                     asrc_derivs = TREALLOC(double, asrc_derivs, i);
                 }
 
-                for (i = 0; i < here->ASRCtree->numVars; i++)
+                for (i = 0; i < nvars; i++)
                     asrc_vals[i] = ckt->CKTrhs[here->ASRCvars[i]];
 
                 if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &rhs,
                                            asrc_vals, asrc_derivs) != OK)
                     return(E_BADPARM);
+#if NGSPICE_OPT_GENERAL
+                if (nvars <= 8 && isfinite(rhs)) {
+                    int all_fin = 1;
+                    for (i = 0; i < nvars; i++) {
+                        if (!isfinite(asrc_derivs[i])) { all_fin = 0; break; }
+                    }
+                    if (all_fin) {
+                        for (i = 0; i < nvars; i++) {
+                            here->ASRCevalVals[i]   = asrc_vals[i];
+                            here->ASRCevalDerivs[i] = asrc_derivs[i];
+                        }
+                        here->ASRCevalRhs   = rhs;
+                        here->ASRCevalTime  = ckt->CKTtime;
+                        here->ASRCevalGmin  = ckt->CKTgmin;
+                        here->ASRCevalValid = 1;
+                    }
+                }
+have_conv_rhs: ;
+#endif
             }
 
             prev = here->ASRCprev_value;
