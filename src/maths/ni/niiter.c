@@ -1244,8 +1244,12 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 extern int            g_exp_rail_len;
                 extern double         g_exp_rail_vdd;
                 extern unsigned char *g_exp_rail_flags;
-                if (!used_chord && (ckt->CKTmode & MODETRAN) &&
+                static int allow_rclamp = -1;
+                if (allow_rclamp < 0)
+                    allow_rclamp = (getenv("NGSPICE_NO_RAIL_CLAMP") == NULL) ? 1 : 0;
+                if (allow_rclamp && !used_chord && (ckt->CKTmode & MODETRAN) &&
                     !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX)) &&
+                    ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&
                     iterno <= 8 && ckt->CKTmaxEqNum < 100000 &&
                     g_exp_rail_ckt == (const void *)ckt &&
                     g_exp_rail_flags != NULL && g_exp_rail_vdd >= 1.2)

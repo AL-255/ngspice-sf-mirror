@@ -80,6 +80,9 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
         init = 1;
     }
     if (has_ov) return ov;
+    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTreltol <= 2.0e-3)
+        return 4.5e-5;
     double vt = ckt->CKTvoltTol;
     double vcap = (ckt->CKTmaxEqNum >= 10000) ? 1.0e-4 : 1.0e-5;
     return (vt < vcap) ? vt : vcap;
@@ -118,7 +121,9 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
         init = 1;
     }
     if (has_ov) return req;
-    (void)ckt;
+    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTreltol <= 2.0e-3)
+        return 1;
     (void)is_digital_blk;
     return 3;
 }
@@ -489,7 +494,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
         B4P(sort_geom_id)      = (!tiny_ckt && nDigGeoms > 0) ? instGeomId : NULL;
         B4P(sort_exp_fast)     = (!tiny_ckt && ckt->CKTexpFast != 0);
         B4P(sort_by_name)      = (!tiny_ckt && getenv("NGSPICE_NO_MR_PACK") == NULL);
-        B4P(sort_by_topo)      = (getenv("NGSPICE_TOPO_SORT") != NULL);
+        B4P(sort_by_topo)      = ((!tiny_ckt && ckt->CKTexpFast != 0 &&
+                                   !(ckt->CKTmode & MODEUIC) && ckt->CKTmaxStep >= 5.0e-9 &&
+                                   ckt->CKTreltol <= 2.0e-3) ||
+                                  getenv("NGSPICE_TOPO_SORT") != NULL);
         qsort(eligIdx, (size_t)nElig, sizeof(int), B4P(cmpEligIdx));
         B4P(sort_geom_id)      = NULL;
         B4P(sort_exp_fast)     = 0;
@@ -1312,6 +1320,9 @@ B4P(avxBypassTol)(const CKTcircuit *ckt)
     }
     if (mode == 1) return -1.0;
     if (mode == 2) return override_tol;
+    if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTreltol <= 2.0e-3)
+        return 4.5e-5;
     double vt = ckt->CKTvoltTol;
     return (vt < 1.5e-5) ? vt : 1.5e-5;
 }
@@ -5027,7 +5038,9 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         act_list = lat->activeList;
         n_iter = lat->nActive;
     }
-    const int use_curv_cv = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1400 && nBlocks >= 16 && B4P(isAvxEligibleTran)(ckt));
+    const int use_curv_cv = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1400 && nBlocks >= 16 &&
+                             ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&
+                             B4P(isAvxEligibleTran)(ckt));
     for (int ii = 0; ii < n_iter; ii++) {
         int bi = act_list ? act_list[ii] : ii;
         const BSIM4Avx512Dyn *d = &dyn[bi];

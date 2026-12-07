@@ -515,6 +515,10 @@ typedef struct {
     uint8_t  is_analog_sd;
     uint8_t  is_mim_node;
     uint8_t  is_mos_dgs;
+    uint8_t  rail_mesh;
+    uint8_t  is_pass_sd;
+    uint8_t  is_dummy_gate;
+    uint8_t  is_sum_node;
     double   c_tot;
     double   tau_acc;
 } MnaNode;
@@ -673,10 +677,14 @@ nodetab_union(MnaNodeTable *nt, int u, int v)
     nt->nodes[root].is_vsrc_driven |= nt->nodes[child].is_vsrc_driven;
     nt->nodes[root].is_const_dc_rail |= nt->nodes[child].is_const_dc_rail;
     if (!nt->nodes[root].is_vsrc_driven) {
-        nt->nodes[root].is_analog_sd |= nt->nodes[child].is_analog_sd;
-        nt->nodes[root].is_mim_node  |= nt->nodes[child].is_mim_node;
-        nt->nodes[root].is_mos_dgs   |= nt->nodes[child].is_mos_dgs;
-        nt->nodes[root].c_tot        += nt->nodes[child].c_tot;
+        nt->nodes[root].is_analog_sd  |= nt->nodes[child].is_analog_sd;
+        nt->nodes[root].is_mim_node   |= nt->nodes[child].is_mim_node;
+        nt->nodes[root].is_mos_dgs    |= nt->nodes[child].is_mos_dgs;
+        nt->nodes[root].rail_mesh     |= nt->nodes[child].rail_mesh;
+        nt->nodes[root].is_pass_sd    |= nt->nodes[child].is_pass_sd;
+        nt->nodes[root].is_dummy_gate |= nt->nodes[child].is_dummy_gate;
+        nt->nodes[root].is_sum_node   |= nt->nodes[child].is_sum_node;
+        nt->nodes[root].c_tot         += nt->nodes[child].c_tot;
     }
     return root;
 }
@@ -1585,8 +1593,6 @@ mna_compile_expanded_deck(struct card *deck_head,
     int savecurrents = 0;
     int is_exp_fast = detect_exp_fast_and_opts(options, com_options, controls, &cshunt_val, &reltol_val, &savecurrents);
     int is_chaotic_sdm = (reltol_val > 2.0e-3 && cshunt_val <= 0.0);
-    if (is_chaotic_sdm)
-        return;
 
     size_t n_cards = 0;
     int has_exotic_devs = 0;
@@ -1993,6 +1999,14 @@ mna_compile_expanded_deck(struct card *deck_head,
                 int u = rec->nids[0], v = rec->nids[1];
                 if (u != 0 && !nt.nodes[u].is_vsrc_driven) nt.nodes[u].c_tot += rec->val;
                 if (v != 0 && !nt.nodes[v].is_vsrc_driven) nt.nodes[v].c_tot += rec->val;
+                /* Protect floating >=50 fF switched-capacitor CMFB charge-transfer caps (e.g. Ccm1/2) */
+                if (is_chaotic_sdm && rec->val >= 50.0e-15 &&
+                    u != 0 && v != 0 &&
+                    !nt.nodes[u].is_vsrc_driven && !nt.nodes[v].is_vsrc_driven)
+                {
+                    nt.nodes[u].is_mim_node = 1;
+                    nt.nodes[v].is_mim_node = 1;
+                }
             } else if (rec->kind == MC_C_MIM) {
                 int u = rec->nids[0], v = rec->nids[1];
                 double est = 50e-15 * rec->val * rec->val2;
@@ -2044,6 +2058,97 @@ mna_compile_expanded_deck(struct card *deck_head,
         }
         strset_free(&analog_scopes);
 
+        int sdm_rc_mask = 0x3C5;
+        double sdm_pass_rlim = 8.0;
+        if (is_chaotic_sdm) {
+            const char *env_sdm_mask = getenv("NGSPICE_SDM_RC_MASK");
+            if (env_sdm_mask && *env_sdm_mask)
+                sdm_rc_mask = (int)strtol(env_sdm_mask, NULL, 0);
+            const char *env_pass_r = getenv("NGSPICE_SDM_PASS_RLIM");
+            if (env_pass_r && *env_pass_r)
+                sdm_pass_rlim = strtod(env_pass_r, NULL);
+
+            /* 1. Seed DC rail_mesh and leaf op-amp summing-input gates */
+            nt.nodes[0].rail_mesh = 1;
+            for (int u = 1; u < nt.count; u++) {
+                if (nt.nodes[u].is_const_dc_rail)
+                    nt.nodes[u].rail_mesh = 1;
+            }
+            for (int i = 0; i < n_recs; i++) {
+                const MnaCardRec *rec = &recs[i];
+                if (rec->deleted || rec->kind != MC_M4_FAST) continue;
+                int nd = rec->nids[0], ng = rec->nids[1], ns = rec->nids[2];
+                if (ng != 0 && !nt.nodes[ng].is_vsrc_driven && nt.nodes[ng].is_analog_sd)
+                    nt.nodes[ng].is_sum_node = 1;
+                if (nd == ns && nd != 0 && !nt.nodes[nd].is_vsrc_driven) {
+                    nt.nodes[nd].is_pass_sd = 1;
+                    if (ng != 0 && !nt.nodes[ng].is_vsrc_driven)
+                        nt.nodes[ng].is_dummy_gate = 1;
+                }
+            }
+            /* Propagate rail_mesh and is_sum_node across <= 10 kOhm PEX metal/tap resistors */
+            for (int pass = 0; pass < 16; pass++) {
+                int chg = 0;
+                for (int i = 0; i < n_recs; i++) {
+                    const MnaCardRec *rec = &recs[i];
+                    if (rec->deleted || rec->kind != MC_R_PLAIN || rec->val > 10000.0) continue;
+                    int u = rec->nids[0], v = rec->nids[1];
+                    if (nt.nodes[u].rail_mesh && !nt.nodes[v].rail_mesh && !nt.nodes[v].is_vsrc_driven) {
+                        nt.nodes[v].rail_mesh = 1; chg = 1;
+                    } else if (nt.nodes[v].rail_mesh && !nt.nodes[u].rail_mesh && !nt.nodes[u].is_vsrc_driven) {
+                        nt.nodes[u].rail_mesh = 1; chg = 1;
+                    }
+                    if (rec->val <= 500.0) {
+                        if (nt.nodes[u].is_sum_node && !nt.nodes[v].is_sum_node && !nt.nodes[v].is_vsrc_driven && !nt.nodes[v].rail_mesh) {
+                            nt.nodes[v].is_sum_node = 1; chg = 1;
+                        } else if (nt.nodes[v].is_sum_node && !nt.nodes[u].is_sum_node && !nt.nodes[u].is_vsrc_driven && !nt.nodes[u].rail_mesh) {
+                            nt.nodes[u].is_sum_node = 1; chg = 1;
+                        }
+                    }
+                }
+                if (!chg) break;
+            }
+            /* Seed floating bulk/bootstrapped switch FETs (rail_mesh[nb] == 0) & propagate is_pass_sd */
+            for (int i = 0; i < n_recs; i++) {
+                const MnaCardRec *rec = &recs[i];
+                if (rec->deleted || rec->kind != MC_M4_FAST) continue;
+                int nd = rec->nids[0], ns = rec->nids[2], nb = rec->nids[3];
+                if (!nt.nodes[nb].rail_mesh && !nt.nodes[nb].is_vsrc_driven) {
+                    nt.nodes[nb].is_pass_sd = 1;
+                    if (!nt.nodes[nd].rail_mesh && !nt.nodes[nd].is_vsrc_driven) nt.nodes[nd].is_pass_sd = 1;
+                    if (!nt.nodes[ns].rail_mesh && !nt.nodes[ns].is_vsrc_driven) nt.nodes[ns].is_pass_sd = 1;
+                }
+            }
+            for (int hop = 0; hop < 2; hop++) {
+                for (int pass = 0; pass < 16; pass++) {
+                    int chg = 0;
+                    for (int i = 0; i < n_recs; i++) {
+                        const MnaCardRec *rec = &recs[i];
+                        if (rec->deleted || rec->kind != MC_R_PLAIN || rec->val > 10000.0) continue;
+                        int u = rec->nids[0], v = rec->nids[1];
+                        if (nt.nodes[u].is_pass_sd && !nt.nodes[v].is_pass_sd && !nt.nodes[v].is_vsrc_driven && !nt.nodes[v].rail_mesh) {
+                            nt.nodes[v].is_pass_sd = 1; chg = 1;
+                        } else if (nt.nodes[v].is_pass_sd && !nt.nodes[u].is_pass_sd && !nt.nodes[u].is_vsrc_driven && !nt.nodes[u].rail_mesh) {
+                            nt.nodes[u].is_pass_sd = 1; chg = 1;
+                        }
+                    }
+                    if (!chg) break;
+                }
+                if (hop == 0) {
+                    /* Hop across transmission-gate pass MOSFETs from out__* to in__* */
+                    for (int i = 0; i < n_recs; i++) {
+                        const MnaCardRec *rec = &recs[i];
+                        if (rec->deleted || rec->kind != MC_M4_FAST) continue;
+                        int nd = rec->nids[0], ns = rec->nids[2];
+                        if (nt.nodes[nd].is_pass_sd || nt.nodes[ns].is_pass_sd) {
+                            if (!nt.nodes[nd].rail_mesh && !nt.nodes[nd].is_vsrc_driven) nt.nodes[nd].is_pass_sd = 1;
+                            if (!nt.nodes[ns].rail_mesh && !nt.nodes[ns].is_vsrc_driven) nt.nodes[ns].is_pass_sd = 1;
+                        }
+                    }
+                }
+            }
+        }
+
         if (has_explicit_outputs && n_res_cards > 0) {
             RcCandidateEdge *edges = (RcCandidateEdge *)malloc((size_t)n_res_cards * sizeof(RcCandidateEdge));
             size_t n_edges = 0;
@@ -2064,7 +2169,8 @@ mna_compile_expanded_deck(struct card *deck_head,
             int is_small_ms = (n_res_cards < 1500);
             int is_large_digital = (nt.count >= 15000);
 
-            for (int round = 0; round < 3 && n_edges > 0; round++) {
+            int max_rc_rounds = is_chaotic_sdm ? 6 : 3;
+            for (int round = 0; round < max_rc_rounds && n_edges > 0; round++) {
                 PairMap pm_adj;
                 pmap_init(&pm_adj, n_edges + 64);
                 for (size_t ei = 0; ei < n_edges; ei++) {
@@ -2133,16 +2239,43 @@ mna_compile_expanded_deck(struct card *deck_head,
                         r_lim = touch_dc_rail ? 1500.0 : 0.0;
                         tau_lim = touch_dc_rail ? 1.0e-12 : 0.0;
                     } else if (is_chaotic_sdm) {
-                        /* Chaotic 1-bit SDM (e.g. sdm16): collapse interior 2D pure-bulk well-tap meshes
-                         * (.vdd__* / .vss__*) into a single internal well-tap node (!touch_dc_rail keeps
-                         * rail_kind[bNodePrime]==0 so switch FETs stay on exact fp64 BSIM4 instead of 2D LUT!) */
-                        int touch_dgs = (!nt.nodes[ru].is_vsrc_driven && nt.nodes[ru].is_mos_dgs) ||
-                                        (!nt.nodes[rv].is_vsrc_driven && nt.nodes[rv].is_mos_dgs);
-                        int u_wtap = (strstr(nt.nodes[ru].name, ".vdd__") != NULL || strstr(nt.nodes[ru].name, ".vss__") != NULL);
-                        int v_wtap = (strstr(nt.nodes[rv].name, ".vdd__") != NULL || strstr(nt.nodes[rv].name, ".vss__") != NULL);
-                        int ok_wtap = (!touch_dc_rail && !touch_dgs && u_wtap && v_wtap);
-                        r_lim = ok_wtap ? 2500.0 : 0.0;
-                        tau_lim = ok_wtap ? 1.00e-12 : 0.0;
+                        /* Topological SC-SDM RC contraction classes (sdm_rc_mask, default 0x0F):
+                         *  0x01: interior supply/well/substrate tap meshes (rail_mesh && !touch_dc_rail)
+                         *  0x02: supply/well/substrate tap to DC rail (rail_mesh && touch_dc_rail)
+                         *  0x04: pure switch clock / digital gate RC trees (!touch_pass && !touch_dum_g)
+                         *  0x08: dummy charge-cancellation FET gate poly skew (!touch_pass && touch_dum_g)
+                         *  0x10: non-summing analog switch D/S finger buses (touch_pass && !touch_sum)
+                         *  0x20: virtual-ground summing switch D/S buses (touch_pass && touch_sum) */
+                        int is_rmesh = (nt.nodes[ru].rail_mesh != 0) && (nt.nodes[rv].rail_mesh != 0);
+                        int touch_pass = (!nt.nodes[ru].is_vsrc_driven && nt.nodes[ru].is_pass_sd) ||
+                                         (!nt.nodes[rv].is_vsrc_driven && nt.nodes[rv].is_pass_sd);
+                        int touch_dum_g = (!nt.nodes[ru].is_vsrc_driven && nt.nodes[ru].is_dummy_gate) ||
+                                          (!nt.nodes[rv].is_vsrc_driven && nt.nodes[rv].is_dummy_gate);
+                        int touch_sum = (!nt.nodes[ru].is_vsrc_driven && nt.nodes[ru].is_sum_node) ||
+                                        (!nt.nodes[rv].is_vsrc_driven && nt.nodes[rv].is_sum_node);
+                        r_lim = 0.0;
+                        tau_lim = 0.0;
+                        if (is_rmesh) {
+                            if (touch_dc_rail) {
+                                if (sdm_rc_mask & 0x02) { r_lim = 3000.0; tau_lim = 1.50e-12; }
+                            } else {
+                                if (sdm_rc_mask & 0x01) { r_lim = 3000.0; tau_lim = 1.50e-12; }
+                            }
+                        } else if (!touch_pass && !touch_sum) {
+                            if (touch_dum_g) {
+                                if (sdm_rc_mask & 0x08) { r_lim = 600.0; tau_lim = 0.40e-12; }
+                            } else {
+                                if (sdm_rc_mask & 0x04) { r_lim = 1200.0; tau_lim = 0.50e-12; }
+                            }
+                        } else if (touch_pass) {
+                            if (touch_sum) {
+                                if (sdm_rc_mask & 0x20) { r_lim = 400.0; tau_lim = 0.25e-12; }
+                                else if (sdm_rc_mask & 0x40) { r_lim = sdm_pass_rlim; tau_lim = 0.08e-12; }
+                            } else {
+                                if (sdm_rc_mask & 0x10) { r_lim = 600.0; tau_lim = 0.35e-12; }
+                                else if (sdm_rc_mask & 0x40) { r_lim = sdm_pass_rlim; tau_lim = 0.08e-12; }
+                            }
+                        }
                     } else if (touch_dc_rail) {
                         r_lim = 3000.0;
                         tau_lim = 1.5e-12;
@@ -2164,13 +2297,26 @@ mna_compile_expanded_deck(struct card *deck_head,
                     double dtau = edges[ei].r * cmin;
                     double tu = (ru == 0 || nt.nodes[ru].is_vsrc_driven) ? 0.0 : nt.nodes[ru].tau_acc;
                     double tv = (rv == 0 || nt.nodes[rv].is_vsrc_driven) ? 0.0 : nt.nodes[rv].tau_acc;
-                    double tmax_prev = (tu > tv) ? tu : tv;
-                    if (tmax_prev + dtau > tau_lim)
+                    double t_new;
+                    if (is_chaotic_sdm) {
+                        /* Star-tree Elmore branch delay: merging leaf into hub takes max(t_hub, t_leaf + r*c_leaf) */
+                        if (cu <= cv) {
+                            double tb = tu + edges[ei].r * cu;
+                            t_new = (tv > tb) ? tv : tb;
+                        } else {
+                            double tb = tv + edges[ei].r * cv;
+                            t_new = (tu > tb) ? tu : tb;
+                        }
+                    } else {
+                        double tmax_prev = (tu > tv) ? tu : tv;
+                        t_new = tmax_prev + dtau;
+                    }
+                    if (t_new > tau_lim)
                         continue;
 
                     int root = nodetab_union(&nt, ru, rv);
                     if (root != 0 && !nt.nodes[root].is_vsrc_driven)
-                        nt.nodes[root].tau_acc = tmax_prev + dtau;
+                        nt.nodes[root].tau_acc = t_new;
                     st.fast_rc_nodes_contracted++;
                     merged_this_round++;
                 }
@@ -2194,6 +2340,108 @@ mna_compile_expanded_deck(struct card *deck_head,
                            rec->nids[0] == 0 && rec->nids[1] == 0 && rec->nids[2] == 0 && rec->nids[3] == 0) {
                     rec->deleted = 1;
                     st.self_loops_deleted++;
+                }
+            }
+
+            /* 0x80|0x100|0x200: Exact Symmetric Equipotential Sibling Leaf-Gate Union (R/k || k*C || m=k FET) */
+            if (is_chaotic_sdm && (sdm_rc_mask & 0x380)) {
+                int *lg_rpar = (int *)malloc((size_t)nt.count * sizeof(int));
+                double *lg_gsum = (double *)calloc((size_t)nt.count, sizeof(double));
+                double *lg_cpar = (double *)calloc((size_t)nt.count, sizeof(double));
+                int *lg_mdeg = (int *)calloc((size_t)nt.count, sizeof(int));
+                int *lg_mrec = (int *)calloc((size_t)nt.count, sizeof(int));
+                uint8_t *lg_bad = (uint8_t *)calloc((size_t)nt.count, sizeof(uint8_t));
+                for (int u = 0; u < nt.count; u++)
+                    lg_rpar[u] = -1;
+                for (int i = 0; i < n_recs; i++) {
+                    const MnaCardRec *rec = &recs[i];
+                    if (rec->deleted) continue;
+                    if (rec->kind == MC_R_PLAIN) {
+                        int u = rec->nids[0], v = rec->nids[1];
+                        if (u == v || rec->val <= 0.0) continue;
+                        double gval = 1.0 / rec->val;
+                        if (lg_rpar[u] == -1) { lg_rpar[u] = v; lg_gsum[u] = gval; }
+                        else if (lg_rpar[u] == v) { lg_gsum[u] += gval; }
+                        else { lg_rpar[u] = -2; }
+                        if (lg_rpar[v] == -1) { lg_rpar[v] = u; lg_gsum[v] = gval; }
+                        else if (lg_rpar[v] == u) { lg_gsum[v] += gval; }
+                        else { lg_rpar[v] = -2; }
+                    } else if (rec->kind == MC_C_PLAIN) {
+                        int u = rec->nids[0], v = rec->nids[1];
+                        if (rec->val > 0.0) {
+                            lg_cpar[u] += rec->val;
+                            lg_cpar[v] += rec->val;
+                        }
+                        if (!(v == 0 || nt.nodes[v].is_const_dc_rail || nt.nodes[v].rail_mesh))
+                            lg_bad[u] = 1;
+                        if (!(u == 0 || nt.nodes[u].is_const_dc_rail || nt.nodes[u].rail_mesh))
+                            lg_bad[v] = 1;
+                    } else if (rec->kind == MC_M4_FAST) {
+                        int nd = rec->nids[0], ng = rec->nids[1], ns = rec->nids[2], nb = rec->nids[3];
+                        lg_mdeg[ng]++;
+                        lg_mrec[ng] = i;
+                        if (nd == ng || ns == ng || nb == ng)
+                            lg_bad[ng] = 1;
+                        lg_bad[nd] = 1;
+                        lg_bad[ns] = 1;
+                        lg_bad[nb] = 1;
+                    } else {
+                        for (int k = 0; k < rec->nterms; k++)
+                            lg_bad[rec->nids[k]] = 1;
+                    }
+                }
+                StrRecMap eq_map;
+                srmap_init(&eq_map, 512);
+                char eq_key[256];
+                int any_eq = 0;
+                for (int g = 1; g < nt.count; g++) {
+                    if (lg_bad[g] || nt.nodes[g].parent != g || nt.nodes[g].is_protected ||
+                        nt.nodes[g].is_vsrc_driven || nt.nodes[g].is_mim_node ||
+                        nt.nodes[g].is_analog_sd || nt.nodes[g].is_pass_sd ||
+                        nt.nodes[g].rail_mesh || lg_cpar[g] > 1.0e-15)
+                        continue;
+                    if (lg_rpar[g] < 0 || lg_gsum[g] <= 0.0 || lg_mdeg[g] != 1)
+                        continue;
+                    const MnaCardRec *mr = &recs[lg_mrec[g]];
+                    int is_dum = (mr->nids[0] == mr->nids[2]);
+                    if (is_dum) {
+                        if (!(sdm_rc_mask & 0x80)) continue;
+                    } else if (nt.nodes[g].is_sum_node) {
+                        if (!(sdm_rc_mask & 0x200)) continue;
+                    } else {
+                        if (!(sdm_rc_mask & 0x100)) continue;
+                    }
+                    int p = nodetab_find(&nt, lg_rpar[g]);
+                    double r_eq = 1.0 / lg_gsum[g];
+                    int r_bin = (int)(r_eq * 0.5 + 0.5); /* 2-ohm bin keeps <1.5% match across parallel poly stubs */
+                    snprintf(eq_key, sizeof(eq_key), "%d:%d:%d:%d:%d:%d:%llu:%llu:%llu",
+                             p, mr->nids[0], mr->nids[2], mr->nids[3], r_bin, mr->n_mparams,
+                             (unsigned long long)mr->mod_h,
+                             (unsigned long long)mr->p_sum,
+                             (unsigned long long)mr->p_xor);
+                    int is_new = 0;
+                    StrRecBucket *bk = srmap_find_or_insert(&eq_map, eq_key, &is_new);
+                    if (is_new) {
+                        bk->rec_idx = g;
+                    } else {
+                        nodetab_union(&nt, bk->rec_idx, g);
+                        st.fast_rc_nodes_contracted++;
+                        any_eq = 1;
+                    }
+                }
+                srmap_free(&eq_map);
+                free(lg_rpar); free(lg_gsum); free(lg_cpar); free(lg_mdeg); free(lg_mrec); free(lg_bad);
+                if (any_eq) {
+                    for (int i = 0; i < n_recs; i++) {
+                        MnaCardRec *rec = &recs[i];
+                        if (rec->deleted) continue;
+                        for (int k = 0; k < rec->nterms; k++)
+                            rec->nids[k] = nodetab_find(&nt, rec->nids[k]);
+                        if ((rec->kind == MC_R_PLAIN || rec->kind == MC_C_PLAIN) && rec->nids[0] == rec->nids[1]) {
+                            rec->deleted = 1;
+                            st.self_loops_deleted++;
+                        }
+                    }
                 }
             }
         }
@@ -2318,8 +2566,8 @@ mna_compile_expanded_deck(struct card *deck_head,
             }
         } else if (rec->kind == MC_M4_FAST) {
             /* In exp_fast mode, canonicalize symmetric D/S orientation ONLY when D or S is a DC rail
-             * (floating analog D-S-D-S sampling switches rely on anti-parallel 40/60 xpart=0 cancellation!) */
-            if (is_exp_fast && !has_ac_or_smallsig && rec->is_sym_ds &&
+             * and NOT on switched-capacitor SDMs (xpart=0 40/60 DAC reference switches must keep D/S!). */
+            if (is_exp_fast && !has_ac_or_smallsig && !is_chaotic_sdm && rec->is_sym_ds &&
                 (rec->nids[0] == 0 || rec->nids[2] == 0 ||
                  nt.nodes[rec->nids[0]].is_const_dc_rail || nt.nodes[rec->nids[2]].is_const_dc_rail) &&
                 rec->nids[0] > rec->nids[2])

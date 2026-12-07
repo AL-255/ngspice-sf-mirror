@@ -4419,7 +4419,7 @@ resume:
                 lte_acc_ratio = osc_lte_acc;
             else if (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9)
                 lte_acc_ratio = noc_lte_acc;
-            else if (is_exp_fast && ckt->CKTreltol <= 2.0e-3)
+            else if (is_exp_fast && ckt->CKTreltol <= 2.0e-3 && ((ckt->CKTmode & MODEUIC) || base_max_step <= 1.0e-9))
                 lte_acc_ratio = 0.78;
             else if (zr_active && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3 && base_max_step >= 1.0e-10)
                 lte_acc_ratio = 0.85;
@@ -4668,7 +4668,8 @@ resume:
                         double q_min_tm = zr_vlsi ? 0.8e-9 : 2.5e-9;
                         double quiet_dv = (zr_vlsi ? 0.015 : 0.008) * cached_vspan;
                         ta_measure_step_activity(ckt, 0.04 * cached_vspan, &step_dv_max, &active_cnt);
-                        if (!zr_vlsi && active_cnt == 0 && !(ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3) {
+                        if (!zr_vlsi && active_cnt == 0 && !(ckt->CKTmode & MODEUIC) &&
+                            base_max_step <= 1.0e-9 && ckt->CKTreltol <= 2.0e-3) {
                             double slew_allow = MIN(0.055 * cached_vspan, 1.5e6 * h_cur);
                             if (slew_allow > quiet_dv)
                                 quiet_dv = slew_allow;
