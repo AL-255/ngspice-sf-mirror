@@ -407,12 +407,28 @@ struct CKTcircuit {
     int CKTacIsLinearOmega;
     int CKTcachedNumNames;
     IFuid *CKTcachedNameList;
-
     /* Universal Delta-Form Chord & RHS-Only BSIM4 / Linear evaluation state */
     int CKTrhsOnlyChecked;
     int CKTrhsOnlyEligible;
     double *CKTkluLuX;
     int CKTkluLuXCap;
+
+    unsigned int CKTdcOpGen;
+    unsigned int CKTacSavedOpGen;
+    int CKTacSavedValid;
+    int CKTacSavedNz;
+    int CKTacSavedNc;
+    int CKTacSavedCapNz;
+    int CKTacSavedCapNc;
+    double *CKTacSavedG;
+    int *CKTacSavedCIdx;
+    double *CKTacSavedCVal;
+    double CKTwarmVdd;
+    int CKTprobeOnlyMode;
+    int CKTprobeEq;
+    double CKTprobeRes0;
+    double CKTprobeRes1;
+    double CKTprobeResMax;
 #endif
 };
 

@@ -540,6 +540,12 @@ beginPlot(JOB *analysisPtr, CKTcircuit *circuitPtr, char *cktName, char *analNam
     return (OK);
 }
 
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+static dataDesc *g_rundata_pool = NULL;
+static int g_rundata_pool_cap = 0;
+static int g_rundata_in_use = 0;
+#endif
+
 /* Initialze memory for the list of all vectors in the current plot.
    Add a standard vector to this plot */
 static int
@@ -549,21 +555,55 @@ addDataDesc(runDesc *run, char *name, int type, int ind, int meminit)
 
     /* initialize memory (for all vectors or given by 'save') */
     if (!run->numData) {
-        /* even if input 0, do a malloc */
-        run->data = TMALLOC(dataDesc, ++meminit);
-        run->maxData = meminit;
+        ++meminit;
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+        if (!g_rundata_in_use) {
+            if (g_rundata_pool_cap < meminit) {
+                int newcap = (meminit < 512) ? 512 : meminit * 2;
+                g_rundata_pool = TREALLOC(dataDesc, g_rundata_pool, newcap);
+                g_rundata_pool_cap = newcap;
+            }
+            run->data = g_rundata_pool;
+            run->maxData = g_rundata_pool_cap;
+            g_rundata_in_use = 1;
+        } else
+#endif
+        {
+            /* even if input 0, do a malloc */
+            run->data = TMALLOC(dataDesc, meminit);
+            run->maxData = meminit;
+        }
     }
     /* If there is need for more memory */
     else if (run->numData == run->maxData) {
         run->maxData = (int)(run->maxData * 1.1) + 1;
-        run->data = TREALLOC(dataDesc, run->data, run->maxData);
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+        if (run->data == g_rundata_pool) {
+            g_rundata_pool = TREALLOC(dataDesc, g_rundata_pool, run->maxData);
+            g_rundata_pool_cap = run->maxData;
+            run->data = g_rundata_pool;
+        } else
+#endif
+        {
+            run->data = TREALLOC(dataDesc, run->data, run->maxData);
+        }
     }
 
     data = &run->data[run->numData];
     /* so freeRun will get nice NULL pointers for the fields we don't set */
     memset(data, 0, sizeof(dataDesc));
 
+#if NGSPICE_OPT_GENERAL
+    if (run->circuit && run->circuit->CKTfromStash && !ft_ngdebug) {
+        data->name = name;
+        data->nameBorrowed = TRUE;
+    } else {
+        data->name = copy(name);
+        data->nameBorrowed = FALSE;
+    }
+#else
     data->name = copy(name);
+#endif
     data->type = type;
     data->gtype = GRID_LIN;
     data->regular = TRUE;
@@ -588,13 +628,37 @@ addSpecialDesc(runDesc *run, char *name, char *devname, char *param, int depind,
     int ret;
 
     if (!run->numData) {
-        /* even if input 0, do a malloc */
-        run->data = TMALLOC(dataDesc, ++meminit);
-        run->maxData = meminit;
+        ++meminit;
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+        if (!g_rundata_in_use) {
+            if (g_rundata_pool_cap < meminit) {
+                int newcap = (meminit < 512) ? 512 : meminit * 2;
+                g_rundata_pool = TREALLOC(dataDesc, g_rundata_pool, newcap);
+                g_rundata_pool_cap = newcap;
+            }
+            run->data = g_rundata_pool;
+            run->maxData = g_rundata_pool_cap;
+            g_rundata_in_use = 1;
+        } else
+#endif
+        {
+            /* even if input 0, do a malloc */
+            run->data = TMALLOC(dataDesc, meminit);
+            run->maxData = meminit;
+        }
     }
     else if (run->numData == run->maxData) {
         run->maxData = (int)(run->maxData * 1.1) + 1;
-        run->data = TREALLOC(dataDesc, run->data, run->maxData);
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+        if (run->data == g_rundata_pool) {
+            g_rundata_pool = TREALLOC(dataDesc, g_rundata_pool, run->maxData);
+            g_rundata_pool_cap = run->maxData;
+            run->data = g_rundata_pool;
+        } else
+#endif
+        {
+            run->data = TREALLOC(dataDesc, run->data, run->maxData);
+        }
     }
 
     data = &run->data[run->numData];
@@ -1237,20 +1301,18 @@ plotInit(runDesc *run)
 
     for (i = 0; i < run->numData; i++) {
         dataDesc *dd = &run->data[i];
-        char *name;
+        short vflags = run->isComplex
+            ? (VF_COMPLEX | VF_PERMANENT)
+            : (VF_REAL | VF_PERMANENT);
 
-        if (isdigit_c(dd->name[0]))
-            name = tprintf("V(%s)", dd->name);
-        else
-            name = copy(dd->name);
-
-        /* Use pl->pl_typename to detect SP analysis */
-        v = dvec_alloc(name,
-                       guess_type(name, pl->pl_typename),
-                       run->isComplex
-                       ? (VF_COMPLEX | VF_PERMANENT)
-                       : (VF_REAL | VF_PERMANENT),
-                       0, NULL);
+        if (isdigit_c(dd->name[0])) {
+            char *name = tprintf("V(%s)", dd->name);
+            v = dvec_alloc(name, guess_type(name, pl->pl_typename), vflags, 0, NULL);
+        } else {
+            v = dvec_alloc_pooled_name(dd->name,
+                                       guess_type(dd->name, pl->pl_typename),
+                                       vflags);
+        }
 
         vec_new(v);
         dd->vec = v;
@@ -1444,6 +1506,47 @@ OUTpAcBatch8(runDesc *run, int nbatch, const double *freqs,
     return 1;
 #endif
 }
+
+int
+OUTpTranBatch(runDesc *run, int npts, const double *times, int nEq, const double *sol_pts)
+{
+#if defined(TCL_MODULE) || defined(SHARED_MODULE)
+    NG_IGNORE(run); NG_IGNORE(npts); NG_IGNORE(times);
+    NG_IGNORE(nEq); NG_IGNORE(sol_pts);
+    return 0;
+#else
+    if (!run || run->writeOut || !run->allRegularReal || npts <= 0 || run->numData <= 0)
+        return 0;
+    int n = run->numData;
+    dataDesc * restrict dd = run->data;
+    struct dvec *v0 = dd[0].vec;
+    int pt = v0->v_length;
+    int need_len = pt + npts;
+    if (need_len > v0->v_alloc_length) {
+        int grow = (need_len <= 64) ? 64 : ((need_len <= 256) ? 256 : need_len + 32);
+        for (int i = 0; i < n; i++) {
+            if (dd[i].vec->v_alloc_length < need_len)
+                dvec_extend(dd[i].vec, grow);
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        struct dvec * restrict v = dd[i].vec;
+        double * restrict rd = v->v_realdata + pt;
+        int idx = dd[i].outIndex;
+        if (idx == -1) {
+            memcpy(rd, times, (size_t)npts * sizeof(double));
+        } else if (idx >= 0 && idx < nEq) {
+            const double * restrict src = sol_pts + idx;
+            for (int k = 0; k < npts; k++)
+                rd[k] = src[(size_t)k * (size_t)nEq];
+        }
+        v->v_length = need_len;
+        v->v_dims[0] = need_len;
+    }
+    run->pointCount += npts;
+    return 1;
+#endif
+}
 #endif
 
 
@@ -1560,11 +1663,22 @@ freeRun(runDesc *run)
     int i;
 
     for (i = 0; i < run->numData; i++) {
-        tfree(run->data[i].name);
+#if NGSPICE_OPT_GENERAL
+        if (!run->data[i].nameBorrowed)
+#endif
+            tfree(run->data[i].name);
         tfree(run->data[i].specParamName);
     }
 
-    tfree(run->data);
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+    if (run->data == g_rundata_pool) {
+        g_rundata_in_use = 0;
+        run->data = NULL;
+    } else
+#endif
+    {
+        tfree(run->data);
+    }
     tfree(run->type);
     tfree(run->name);
 

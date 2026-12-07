@@ -1307,6 +1307,18 @@ alter_parse_pure_double(const char *s, double *out)
  * wildcards, SPICE suffix expressions, or vector expressions.
  */
 static bool
+try_fast_numeric_alter(wordlist *wl, int do_model);
+
+bool
+com_alter_try_fast_wl(wordlist *wl);
+
+bool
+com_alter_try_fast_wl(wordlist *wl)
+{
+    return try_fast_numeric_alter(wl, 0);
+}
+
+static bool
 try_fast_numeric_alter(wordlist *wl, int do_model)
 {
     if (do_model || !wl || !wl->wl_word || !ft_curckt || !ft_curckt->ci_ckt)
@@ -1314,6 +1326,7 @@ try_fast_numeric_alter(wordlist *wl, int do_model)
 
     const char *lhs = wl->wl_word;
     const wordlist *rhs_wl = NULL;
+    wordlist synth_lbracket, synth_first;
     size_t lhs_len = 0;
 
     const char *eq_in_lhs = strchr(lhs, '=');
@@ -1321,7 +1334,20 @@ try_fast_numeric_alter(wordlist *wl, int do_model)
         if (eq_in_lhs == lhs)
             return FALSE;
         lhs_len = (size_t)(eq_in_lhs - lhs);
-        if (eq_in_lhs[1] != '\0') {
+        if (eq_in_lhs[1] == '[') {
+            /* '@dev[pwl]=[' or '@dev[pwl]=[0' produced by inp_remove_excess_ws() */
+            synth_lbracket.wl_word = "[";
+            synth_lbracket.wl_prev = NULL;
+            if (eq_in_lhs[2] == '\0') {
+                synth_lbracket.wl_next = wl->wl_next;
+            } else {
+                synth_first.wl_word = (char *)(eq_in_lhs + 2);
+                synth_first.wl_prev = &synth_lbracket;
+                synth_first.wl_next = wl->wl_next;
+                synth_lbracket.wl_next = &synth_first;
+            }
+            rhs_wl = &synth_lbracket;
+        } else if (eq_in_lhs[1] != '\0') {
             /* Single token 'dev=val' */
             if (wl->wl_next != NULL)
                 return FALSE;
@@ -1417,8 +1443,15 @@ try_fast_numeric_alter(wordlist *wl, int do_model)
 
     double vals[32];
     int nvals = 0;
-    if (rhs_wl->wl_word[0] == '[' && rhs_wl->wl_word[1] == '\0') {
+    if (rhs_wl->wl_word[0] == '[') {
+        wordlist synth_after_lb;
         const wordlist *cur = rhs_wl->wl_next;
+        if (rhs_wl->wl_word[1] != '\0') {
+            synth_after_lb.wl_word = rhs_wl->wl_word + 1;
+            synth_after_lb.wl_prev = NULL;
+            synth_after_lb.wl_next = rhs_wl->wl_next;
+            cur = &synth_after_lb;
+        }
         bool closed = FALSE;
         for (; cur; cur = cur->wl_next) {
             const char *tok = cur->wl_word;
@@ -1427,6 +1460,19 @@ try_fast_numeric_alter(wordlist *wl, int do_model)
             if (tok[0] == ']' && tok[1] == '\0') {
                 if (cur->wl_next != NULL)
                     return FALSE;
+                closed = TRUE;
+                break;
+            }
+            size_t tlen = strlen(tok);
+            if (tlen > 1 && tok[tlen - 1] == ']') {
+                if (cur->wl_next != NULL || nvals >= 32 || tlen >= 64)
+                    return FALSE;
+                char tbuf[64];
+                memcpy(tbuf, tok, tlen - 1);
+                tbuf[tlen - 1] = '\0';
+                if (!alter_parse_pure_double(tbuf, &vals[nvals]))
+                    return FALSE;
+                nvals++;
                 closed = TRUE;
                 break;
             }

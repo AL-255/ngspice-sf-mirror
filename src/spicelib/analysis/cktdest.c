@@ -113,6 +113,10 @@ CKTdestroy(CKTcircuit *ckt)
     ckt->CKTcachedNumNames = 0;
     FREE(ckt->CKTkluLuX);
     ckt->CKTkluLuXCap = 0;
+    FREE(ckt->CKTacSavedG);
+    FREE(ckt->CKTacSavedCIdx);
+    FREE(ckt->CKTacSavedCVal);
+    ckt->CKTacSavedValid = 0;
 #endif
 
 #ifdef PREDICTOR

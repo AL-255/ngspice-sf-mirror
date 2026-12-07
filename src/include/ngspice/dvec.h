@@ -18,7 +18,8 @@ enum dvec_flags {
   VF_MINGIVEN = (1 << 5),   /* The v_minsignal value is valid. */
   VF_MAXGIVEN = (1 << 6),   /* The v_maxsignal value is valid. */
   VF_PERMANENT = (1 << 7),  /* Don't garbage collect this vector. */
-  VF_EVENT_NODE = (1 << 8)  /* Derived from and XSPICE event node. */
+  VF_EVENT_NODE = (1 << 8), /* Derived from and XSPICE event node. */
+  VF_POOLED_NAME = (1 << 9) /* v_name comes from 64B TMALLOC name pool. */
 };
 
 
@@ -79,6 +80,7 @@ struct dveclist {
 
 struct dvec *dvec_alloc(/* NOT CONST -- assigned to const */ char *name,
         int type, short flags, int length, void *storage);
+struct dvec *dvec_alloc_pooled_name(const char *src_name, int type, short flags);
 void dvec_realloc(struct dvec *v, int length, void *storage);
 void dvec_extend(struct dvec *v, int length);
 void dvec_trunc(struct dvec *v, int length);

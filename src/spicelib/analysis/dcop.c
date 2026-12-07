@@ -9,6 +9,9 @@ Modified: 2000  AlansFixes
 #include "ngspice/cktdefs.h"
 #include "ngspice/sperror.h"
 #include "ngspice/ifsim.h"
+#if NGSPICE_OPT_GENERAL
+#include "vsrc/vsrcdefs.h"
+#endif
 
 #ifdef XSPICE
 /* gtri - add - wbk - 12/19/90 - Add headers */
@@ -45,19 +48,24 @@ DCop(CKTcircuit *ckt, int notused)
 #endif
 
 #if NGSPICE_OPT_GENERAL
-    if (!ckt->CKTcachedNameList || ckt->CKTcachedNumNames <= 0 || ckt->CKTtopologyDirty) {
-        FREE(ckt->CKTcachedNameList);
-        ckt->CKTcachedNumNames = 0;
-        error = CKTnames(ckt, &ckt->CKTcachedNumNames, &ckt->CKTcachedNameList);
+    int probe_only_op = (ckt->CKTprobeOnlyMode == 1);
+    plot = NULL;
+    if (!probe_only_op) {
+        if (!ckt->CKTcachedNameList || ckt->CKTcachedNumNames <= 0 || ckt->CKTtopologyDirty) {
+            FREE(ckt->CKTcachedNameList);
+            ckt->CKTcachedNumNames = 0;
+            error = CKTnames(ckt, &ckt->CKTcachedNumNames, &ckt->CKTcachedNameList);
+            if (error) return(error);
+        }
+        numNames = ckt->CKTcachedNumNames;
+        nameList = ckt->CKTcachedNameList;
+        error = SPfrontEnd->OUTpBeginPlot (ckt, ckt->CKTcurJob,
+                                           ckt->CKTcurJob->JOBname,
+                                           NULL, IF_REAL,
+                                           numNames, nameList, IF_REAL,
+                                           &plot);
         if (error) return(error);
     }
-    numNames = ckt->CKTcachedNumNames;
-    nameList = ckt->CKTcachedNameList;
-    error = SPfrontEnd->OUTpBeginPlot (ckt, ckt->CKTcurJob,
-                                       ckt->CKTcurJob->JOBname,
-                                       NULL, IF_REAL,
-                                       numNames, nameList, IF_REAL,
-                                       &plot);
 #else
     error = CKTnames(ckt,&numNames,&nameList);
     if(error) return(error);
@@ -67,8 +75,8 @@ DCop(CKTcircuit *ckt, int notused)
                                        numNames, nameList, IF_REAL,
                                        &plot);
     tfree(nameList); /* va: nameList not used any longer, it was a memory leak */
-#endif
     if(error) return(error);
+#endif
 
     /* initialize CKTsoaCheck `warn' counters */
     if (ckt->CKTsoaCheck)
@@ -175,8 +183,37 @@ DCop(CKTcircuit *ckt, int notused)
             ckt->CKTdcOpValid = 1;
             ckt->CKTdcOpSmsigValid = 1;
             ckt->CKThasWarmDcOp = 1;
+            ckt->CKTdcOpGen++;
+            if (ckt->CKTdcOpGen == 0)
+                ckt->CKTdcOpGen = 1;
+            {
+                static int v_code = -2;
+                if (v_code == -2)
+                    v_code = CKTtypelook("Vsource");
+                double max_vdd = 0.0;
+                if (v_code >= 0 && ckt->CKThead[v_code]) {
+                    for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[v_code]; vm; vm = VSRCnextModel(vm)) {
+                        for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+                            if (vi->VSRCdcGiven && vi->VSRCnegNode == 0 && vi->VSRCposNode > 0 &&
+                                vi->VSRCdcValue > max_vdd)
+                                max_vdd = vi->VSRCdcValue;
+                        }
+                    }
+                }
+                ckt->CKTwarmVdd = max_vdd;
+            }
         }
-#endif
+        if (!probe_only_op)
+            CKTdump(ckt, 0.0, plot);
+        if (ckt->CKTsoaCheck)
+            error = CKTsoaCheck(ckt);
+    } else {
+         fprintf(stderr,"error: circuit reload failed.\n");
+    }
+
+    if (plot)
+        SPfrontEnd->OUTendPlot (plot);
+#else
         CKTdump(ckt, 0.0, plot);
         if (ckt->CKTsoaCheck)
             error = CKTsoaCheck(ckt);
@@ -185,5 +222,6 @@ DCop(CKTcircuit *ckt, int notused)
     }
 
     SPfrontEnd->OUTendPlot (plot);
+#endif
     return(converged);
 }

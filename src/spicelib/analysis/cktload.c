@@ -70,7 +70,7 @@ CKTload(CKTcircuit *ckt)
 #endif
 
 #if NGSPICE_OPT_GENERAL
-    startTime = ckt->CKTfromStash ? 0.0 : SPfrontEnd->IFseconds();
+    startTime = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode) ? 0.0 : SPfrontEnd->IFseconds();
 #else
     startTime = SPfrontEnd->IFseconds();
 #endif
@@ -640,7 +640,7 @@ after_device_loads:
     good place to start ... */
 
 #if NGSPICE_OPT_GENERAL
-    if (!ckt->CKTfromStash)
+    if (!ckt->CKTfromStash && !ckt->CKTprobeOnlyMode)
         ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
 #else
     ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds()-startTime;

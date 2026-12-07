@@ -412,36 +412,14 @@ let_eval_fast_rhs(char *rhs_in, double *out_val, struct dvec **out_scale)
     return FALSE;
 }
 
-static bool
-try_fast_scalar_let(wordlist *wl)
+bool
+com_let_resolve_fast_lhs(char *lhs, struct dvec **out_vec, bool *out_has_idx, int *out_idx);
+bool
+com_let_fast_line(char *line);
+
+bool
+com_let_resolve_fast_lhs(char *lhs, struct dvec **out_vec, bool *out_has_idx, int *out_idx)
 {
-    if (!wl || !wl->wl_word)
-        return FALSE;
-    if (cp_getvar("plainlet", CP_BOOL, NULL, 0))
-        return FALSE;
-
-    /* Flatten onto stack buffer with zero heap allocations */
-    char line[384];
-    size_t pos = 0;
-    for (const wordlist *w = wl; w; w = w->wl_next) {
-        if (!w->wl_word)
-            return FALSE;
-        size_t wlen = strlen(w->wl_word);
-        if (pos + wlen + 2 >= sizeof(line))
-            return FALSE;
-        if (pos > 0)
-            line[pos++] = ' ';
-        memcpy(line + pos, w->wl_word, wlen);
-        pos += wlen;
-    }
-    line[pos] = '\0';
-
-    char *rhs = strchr(line, '=');
-    if (!rhs)
-        return FALSE;
-    *rhs++ = '\0';
-
-    char *lhs = line;
     char *idx_start = strchr(lhs, '[');
     char *idx_expr = NULL;
     if (idx_start) {
@@ -495,12 +473,35 @@ try_fast_scalar_let(wordlist *wl)
             return FALSE;
     }
 
+    *out_vec = vec_dst;
+    *out_has_idx = (idx_expr != NULL);
+    *out_idx = dst_idx;
+    return TRUE;
+}
+
+bool
+com_let_fast_line(char *line)
+{
+    if (cp_getvar("plainlet", CP_BOOL, NULL, 0))
+        return FALSE;
+
+    char *rhs = strchr(line, '=');
+    if (!rhs)
+        return FALSE;
+    *rhs++ = '\0';
+
+    struct dvec *vec_dst = NULL;
+    bool has_idx = FALSE;
+    int dst_idx = 0;
+    if (!com_let_resolve_fast_lhs(line, &vec_dst, &has_idx, &dst_idx))
+        return FALSE;
+
     double val = 0.0;
     struct dvec *vscale = NULL;
     if (!let_eval_fast_rhs(rhs, &val, &vscale))
         return FALSE;
 
-    if (idx_expr) {
+    if (has_idx) {
         vec_dst->v_realdata[dst_idx] = val;
     } else {
         vec_dst->v_length = 1;
@@ -513,6 +514,30 @@ try_fast_scalar_let(wordlist *wl)
     vec_dst->v_scale = vscale;
     ng_cmd_fast_clean = 1;
     return TRUE;
+}
+
+static bool
+try_fast_scalar_let(wordlist *wl)
+{
+    if (!wl || !wl->wl_word)
+        return FALSE;
+
+    /* Flatten onto stack buffer with zero heap allocations */
+    char line[384];
+    size_t pos = 0;
+    for (const wordlist *w = wl; w; w = w->wl_next) {
+        if (!w->wl_word)
+            return FALSE;
+        size_t wlen = strlen(w->wl_word);
+        if (pos + wlen + 2 >= sizeof(line))
+            return FALSE;
+        if (pos > 0)
+            line[pos++] = ' ';
+        memcpy(line + pos, w->wl_word, wlen);
+        pos += wlen;
+    }
+    line[pos] = '\0';
+    return com_let_fast_line(line);
 }
 #endif
 

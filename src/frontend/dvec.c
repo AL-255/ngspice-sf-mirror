@@ -12,13 +12,17 @@
 static struct dvec *ng_dvec_pool[NG_DVEC_POOL_CAP];
 static int ng_dvec_pool_cnt = 0;
 
-/* 3 exact-capacity TMALLOC double-buffer pools: 8, 256, 512 doubles */
+/* 4 exact-capacity TMALLOC double-buffer pools: 8, 64, 256, 512 doubles + 64B name pool */
 static void *ng_dbuf_pool_8[NG_DVEC_POOL_CAP];
 static int   ng_dbuf_cnt_8 = 0;
+static void *ng_dbuf_pool_64[NG_DVEC_POOL_CAP];
+static int   ng_dbuf_cnt_64 = 0;
 static void *ng_dbuf_pool_256[NG_DVEC_POOL_CAP];
 static int   ng_dbuf_cnt_256 = 0;
 static void *ng_dbuf_pool_512[NG_DVEC_POOL_CAP];
 static int   ng_dbuf_cnt_512 = 0;
+static char *ng_namebuf_pool[1024];
+static int   ng_namebuf_cnt = 0;
 
 static inline void *
 ng_dbuf_pop(int * inout_doubles)
@@ -29,6 +33,12 @@ ng_dbuf_pop(int * inout_doubles)
         if (ng_dbuf_cnt_8 > 0)
             return ng_dbuf_pool_8[--ng_dbuf_cnt_8];
         return TMALLOC(double, 8);
+    }
+    if (nd <= 64) {
+        *inout_doubles = 64;
+        if (ng_dbuf_cnt_64 > 0)
+            return ng_dbuf_pool_64[--ng_dbuf_cnt_64];
+        return TMALLOC(double, 64);
     }
     if (nd <= 256) {
         *inout_doubles = 256;
@@ -52,6 +62,10 @@ ng_dbuf_try_push(void *ptr, int alloc_doubles)
         return 0;
     if (alloc_doubles == 8 && ng_dbuf_cnt_8 < NG_DVEC_POOL_CAP) {
         ng_dbuf_pool_8[ng_dbuf_cnt_8++] = ptr;
+        return 1;
+    }
+    if (alloc_doubles == 64 && ng_dbuf_cnt_64 < NG_DVEC_POOL_CAP) {
+        ng_dbuf_pool_64[ng_dbuf_cnt_64++] = ptr;
         return 1;
     }
     if (alloc_doubles == 256 && ng_dbuf_cnt_256 < NG_DVEC_POOL_CAP) {
@@ -136,7 +150,7 @@ struct dvec *dvec_alloc(/* NOT const -- assigned to char */ char *name,
      * the name string belongs to the dvec when this function returns. */
     rv->v_name = name;
     rv->v_type = type;
-    rv->v_flags = flags;
+    rv->v_flags = (short)(flags & ~VF_POOLED_NAME);
     rv->v_length = length;
     rv->v_alloc_length = length;
     rv->v_numdims = 1; /* Assume 1 D */
@@ -169,6 +183,27 @@ struct dvec *dvec_alloc(/* NOT const -- assigned to char */ char *name,
 
     return rv;
 } /* end of function dvec_alloc */
+
+struct dvec *
+dvec_alloc_pooled_name(const char *src_name, int type, short flags)
+{
+    if (!src_name)
+        return dvec_alloc(NULL, type, flags, 0, NULL);
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+    size_t len = strlen(src_name);
+    if (len < 64) {
+        char *nb = (ng_namebuf_cnt > 0)
+            ? ng_namebuf_pool[--ng_namebuf_cnt]
+            : TMALLOC(char, 64);
+        memcpy(nb, src_name, len + 1);
+        struct dvec *rv = dvec_alloc(nb, type, flags, 0, NULL);
+        if (rv)
+            rv->v_flags |= VF_POOLED_NAME;
+        return rv;
+    }
+#endif
+    return dvec_alloc(copy(src_name), type, flags, 0, NULL);
+}
 
 
 /* Resize dvec to length if storage is NULL or replace
@@ -263,7 +298,15 @@ void dvec_free(struct dvec *v)
 
     /* Free the various allocations */
     if (v->v_name) {
-        txfree(v->v_name);
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+        if ((v->v_flags & VF_POOLED_NAME) && ng_namebuf_cnt < 1024) {
+            ng_namebuf_pool[ng_namebuf_cnt++] = v->v_name;
+            v->v_name = NULL;
+        } else
+#endif
+        {
+            txfree(v->v_name);
+        }
     }
 #if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
     if (v->v_realdata) {

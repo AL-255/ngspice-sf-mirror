@@ -13,10 +13,32 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #include "com_cdump.h"
 #include "variable.h"
 #include "ngspice/fteext.h"
+#if NGSPICE_OPT_GENERAL
+#include "ngspice/const.h"
+#include "ngspice/cktdefs.h"
+#include "ngspice/acdefs.h"
+#include "ngspice/trandefs.h"
+#include "ngspice/tskdefs.h"
+#include "ngspice/inpdefs.h"
+#include "ngspice/ftedebug.h"
+#include "spiceif.h"
+#ifdef XSPICE
+#include "ngspice/evt.h"
+#endif
+extern struct dbcomm *dbs;
+extern void NIresetwarnmsg(void);
+extern int ft_find_analysis(char *name);
+extern bool com_let_resolve_fast_lhs(char *lhs, struct dvec **out_vec, bool *out_has_idx, int *out_idx);
+extern bool com_let_fast_line(char *line);
+extern bool com_alter_try_fast_wl(wordlist *wl);
+#endif
 
 
 /* Return values from doblock().  I am assuming that nobody will use
  * these characters in a string.  */
+#ifdef NORMAL
+#undef NORMAL
+#endif
 #define NORMAL      '\001'
 #define BROKEN      '\002'
 #define CONTINUED   '\003'
@@ -197,6 +219,199 @@ control_prepare_fast_stmt(struct control *bl)
     {
         bl->co_vlink2_clean = 1;
     }
+
+    if (!bl->co_has_dollar && !bl->co_has_bquote && !bl->co_has_glob) {
+        if (strcasecmp(cmd0, "op") == 0 && wt->wl_next == NULL) {
+            bl->co_peep_kind = 1;
+            bl->co_direct_job_ready = 1;
+        } else if (strcasecmp(cmd0, "ac") == 0 && wt->wl_next != NULL) {
+            bl->co_peep_kind = 2;
+            const wordlist *w1 = wt->wl_next;
+            const wordlist *w2 = w1 ? w1->wl_next : NULL;
+            const wordlist *w3 = w2 ? w2->wl_next : NULL;
+            const wordlist *w4 = w3 ? w3->wl_next : NULL;
+            if (w1 && w2 && w3 && w4 && w4->wl_next == NULL &&
+                w1->wl_word && w2->wl_word && w3->wl_word && w4->wl_word)
+            {
+                int stype = 0;
+                if (strcasecmp(w1->wl_word, "dec") == 0) stype = DECADE;
+                else if (strcasecmp(w1->wl_word, "oct") == 0) stype = OCTAVE;
+                else if (strcasecmp(w1->wl_word, "lin") == 0) stype = LINEAR;
+                if (stype != 0) {
+                    int e2 = 0, e3 = 0, e4 = 0;
+                    char *p2 = w2->wl_word, *p3 = w3->wl_word, *p4 = w4->wl_word;
+                    double ns = INPevaluate(&p2, &e2, 1);
+                    double fs = INPevaluate(&p3, &e3, 1);
+                    double fe = INPevaluate(&p4, &e4, 1);
+                    if (!e2 && !e3 && !e4 && *p2 == '\0' && *p3 == '\0' && *p4 == '\0' &&
+                        ns >= 1.0 && fs > 0.0 && fe >= fs)
+                    {
+                        bl->co_ac_step_type = stype;
+                        bl->co_ac_nsteps = (int)(ns + 0.5);
+                        bl->co_ac_fstart = fs;
+                        bl->co_ac_fstop  = fe;
+                        bl->co_direct_job_ready = 1;
+                    }
+                }
+            }
+        } else if (strcasecmp(cmd0, "tran") == 0 && wt->wl_next != NULL) {
+            bl->co_peep_kind = 3;
+            const wordlist *w1 = wt->wl_next;
+            const wordlist *w2 = w1 ? w1->wl_next : NULL;
+            if (w1 && w2 && w2->wl_next == NULL && w1->wl_word && w2->wl_word) {
+                int e1 = 0, e2 = 0;
+                char *p1 = w1->wl_word, *p2 = w2->wl_word;
+                double ts = INPevaluate(&p1, &e1, 1);
+                double te = INPevaluate(&p2, &e2, 1);
+                if (!e1 && !e2 && *p1 == '\0' && *p2 == '\0' && ts > 0.0 && te > 0.0) {
+                    bl->co_tr_tstep = ts;
+                    bl->co_tr_tstop = te;
+                    bl->co_direct_job_ready = 1;
+                }
+            }
+        } else {
+            bl->co_peep_kind = 255;
+        }
+    } else {
+        bl->co_peep_kind = 255;
+    }
+}
+
+/*
+ * Zero-allocation single-word expander for simple $var, {$var}, $&vec, and $&{$var}.vec
+ * tokens. Rejects and falls back cleanly on quotes, wildcards, lists, backquotes,
+ * multi-branch braces {a,b}, or complex variable ranges.
+ */
+static bool
+control_expand_word_fast(const char *src, char *dst, size_t cap, size_t *out_len)
+{
+    if (!src || cap < 2)
+        return FALSE;
+    size_t pos = 0;
+    int brace_depth = 0;
+
+    while (*src) {
+        char c = *src;
+        if (c == '`' || c == '\'' || c == '"' || c == '\\' || c == '~' ||
+            c == '*' || c == '?' || c == ';' || c == '<' || c == '>')
+        {
+            return FALSE;
+        }
+        if (c == '$' && src[1] == '&' && src[2] == '{') {
+            src += 2;
+            continue;
+        }
+        if (c == '{') {
+            const char *q = src + 1;
+            int d = 1;
+            while (*q && d > 0) {
+                if (*q == '{')
+                    d++;
+                else if (*q == '}')
+                    d--;
+                else if (*q == ',' && d == 1)
+                    return FALSE;
+                q++;
+            }
+            if (d != 0)
+                return FALSE;
+            brace_depth++;
+            src++;
+            continue;
+        }
+        if (c == '}') {
+            if (brace_depth <= 0)
+                return FALSE;
+            brace_depth--;
+            src++;
+            continue;
+        }
+        if (c == '$') {
+            src++;
+            if (*src == '&') {
+                src++;
+                char vname[96];
+                size_t vi = 0;
+                while (*src && (isalnum_c(*src) || *src == '_' || *src == '.')) {
+                    if (vi + 1 >= sizeof(vname))
+                        return FALSE;
+                    vname[vi++] = *src++;
+                }
+                if (vi == 0 || (*src && strchr("$-_<#?@()[&", *src)))
+                    return FALSE;
+                vname[vi] = '\0';
+                struct dvec *dv = vec_get(vname);
+                if (!dv || dv->v_link2 || !isreal(dv) || dv->v_length != 1 || !dv->v_realdata)
+                    return FALSE;
+                int csnump = 0;
+                for (struct variable *v = variables; v; v = v->va_next) {
+                    if (eq(v->va_name, "csnumprec") && v->va_type == CP_NUM) {
+                        csnump = v->va_num;
+                        break;
+                    }
+                }
+                int nw = (csnump > 0)
+                    ? snprintf(dst + pos, cap - pos, "%.*g", csnump, dv->v_realdata[0])
+                    : snprintf(dst + pos, cap - pos, "%G", dv->v_realdata[0]);
+                if (nw <= 0 || (size_t)nw >= cap - pos)
+                    return FALSE;
+                pos += (size_t)nw;
+                continue;
+            }
+            if (isalpha_c(*src) || *src == '_') {
+                char vname[96];
+                size_t vi = 0;
+                while (*src && (isalnum_c(*src) || *src == '_')) {
+                    if (vi + 1 >= sizeof(vname))
+                        return FALSE;
+                    vname[vi++] = *src++;
+                }
+                if (*src && strchr("$-_<#?@.()[]&", *src))
+                    return FALSE;
+                vname[vi] = '\0';
+                const char *sval = NULL;
+                char numbuf[32];
+                for (struct variable *v = variables; v; v = v->va_next) {
+                    if (eq(v->va_name, vname)) {
+                        if (v->va_type == CP_STRING && v->va_string) {
+                            for (const char *p = v->va_string; *p; p++) {
+                                if (*p == ' ' || *p == '\t' || *p == '"' || *p == '\'')
+                                    return FALSE;
+                            }
+                            sval = v->va_string;
+                        } else if (v->va_type == CP_NUM) {
+                            snprintf(numbuf, sizeof(numbuf), "%d", v->va_num);
+                            sval = numbuf;
+                        } else {
+                            return FALSE;
+                        }
+                        break;
+                    }
+                }
+                if (!sval && eq(vname, "curplot") && plot_cur && plot_cur->pl_typename)
+                    sval = plot_cur->pl_typename;
+                if (!sval)
+                    return FALSE;
+                size_t slen = strlen(sval);
+                if (pos + slen + 1 >= cap)
+                    return FALSE;
+                memcpy(dst + pos, sval, slen);
+                pos += slen;
+                continue;
+            }
+            return FALSE;
+        }
+        if (pos + 2 >= cap)
+            return FALSE;
+        dst[pos++] = c;
+        src++;
+    }
+    if (brace_depth != 0)
+        return FALSE;
+    dst[pos] = '\0';
+    if (out_len)
+        *out_len = pos;
+    return TRUE;
 }
 
 static bool
@@ -222,6 +437,90 @@ docommand_try_fast(struct control *bl)
             ng_skip_vlink2_gc = 1;
         cp_periodic();
         return TRUE;
+    }
+
+    /* Zero-heap-allocation stack fast-paths for 'let', 'alter', and 'option temp=...' */
+    const char *cname = command->co_comname;
+    if ((cname[0] == 'l' || cname[0] == 'L') && strcasecmp(cname, "let") == 0 &&
+        bl->co_text->wl_next != NULL)
+    {
+        char line_buf[384];
+        size_t lpos = 0;
+        bool exp_ok = TRUE;
+        for (const wordlist *w = bl->co_text->wl_next; w; w = w->wl_next) {
+            if (lpos > 0) {
+                if (lpos + 2 >= sizeof(line_buf)) { exp_ok = FALSE; break; }
+                line_buf[lpos++] = ' ';
+            }
+            size_t wlen = 0;
+            if (!control_expand_word_fast(w->wl_word, line_buf + lpos, sizeof(line_buf) - lpos, &wlen)) {
+                exp_ok = FALSE;
+                break;
+            }
+            lpos += wlen;
+        }
+        if (exp_ok) {
+            line_buf[lpos] = '\0';
+            ng_cmd_fast_clean = 0;
+            if (com_let_fast_line(line_buf)) {
+                ng_skip_vlink2_gc = 1;
+                cp_periodic();
+                return TRUE;
+            }
+        }
+    } else if ((cname[0] == 'a' || cname[0] == 'A') && strcasecmp(cname, "alter") == 0 &&
+               bl->co_text->wl_next != NULL)
+    {
+        wordlist stack_wl[16];
+        char word_pool[384];
+        size_t ppos = 0;
+        int nw = 0;
+        bool exp_ok = TRUE;
+        for (const wordlist *w = bl->co_text->wl_next; w; w = w->wl_next) {
+            if (nw >= 16 || ppos + 2 >= sizeof(word_pool)) {
+                exp_ok = FALSE;
+                break;
+            }
+            size_t wlen = 0;
+            if (!control_expand_word_fast(w->wl_word, word_pool + ppos, sizeof(word_pool) - ppos, &wlen)) {
+                exp_ok = FALSE;
+                break;
+            }
+            stack_wl[nw].wl_word = word_pool + ppos;
+            stack_wl[nw].wl_prev = (nw > 0) ? &stack_wl[nw - 1] : NULL;
+            stack_wl[nw].wl_next = NULL;
+            if (nw > 0)
+                stack_wl[nw - 1].wl_next = &stack_wl[nw];
+            ppos += wlen + 1;
+            nw++;
+        }
+        if (exp_ok && nw >= command->co_minargs && nw <= command->co_maxargs) {
+            ng_cmd_fast_clean = 0;
+            if (com_alter_try_fast_wl(&stack_wl[0])) {
+                ng_skip_vlink2_gc = 1;
+                cp_periodic();
+                return TRUE;
+            }
+        }
+    } else if ((cname[0] == 'o' || cname[0] == 'O') &&
+               (strcasecmp(cname, "option") == 0 || strcasecmp(cname, "options") == 0) &&
+               bl->co_text->wl_next != NULL && bl->co_text->wl_next->wl_next == NULL &&
+               ft_curckt && ft_curckt->ci_ckt && ft_curckt->ci_ckt->CKTfromStash)
+    {
+        char opt_buf[96];
+        size_t olen = 0;
+        if (control_expand_word_fast(bl->co_text->wl_next->wl_word, opt_buf, sizeof(opt_buf), &olen) &&
+            strncasecmp(opt_buf, "temp=", 5) == 0 && opt_buf[5] != '\0')
+        {
+            char *endp = NULL;
+            double tc = strtod(opt_buf + 5, &endp);
+            if (endp != opt_buf + 5 && *endp == '\0') {
+                if_option(ft_curckt->ci_ckt, "temp", CP_REAL, &tc);
+                ng_skip_vlink2_gc = 1;
+                cp_periodic();
+                return TRUE;
+            }
+        }
     }
 
     wordlist *wlist = wl_copy(bl->co_text);
@@ -288,6 +587,613 @@ docommand_try_fast(struct control *bl)
     if (bl->co_vlink2_clean || ng_cmd_fast_clean)
         ng_skip_vlink2_gc = 1;
     cp_periodic();
+    return TRUE;
+}
+
+enum {
+    PEEP_OP_VAL = 1,
+    PEEP_RES_0  = 2,
+    PEEP_RES_1  = 3,
+    PEEP_RES_MAX = 4
+};
+
+typedef struct {
+    struct dvec *vec;
+    bool has_idx;
+    int idx;
+    int kind;
+    int eq_num;
+    double sign;
+    char defer_br[96];
+} PeepProbeTarget;
+
+static void
+peep_compact_nospace(const wordlist *w_start, char *out, size_t cap)
+{
+    size_t pos = 0;
+    for (const wordlist *w = w_start; w; w = w->wl_next) {
+        const char *s = w->wl_word;
+        if (!s)
+            continue;
+        while (*s) {
+            if (*s != ' ' && *s != '\t') {
+                if (pos + 1 >= cap) {
+                    out[0] = '\0';
+                    return;
+                }
+                out[pos++] = (char)tolower_c((unsigned char)*s);
+            }
+            s++;
+        }
+    }
+    out[pos] = '\0';
+}
+
+static int
+peep_lookup_ckt_eq(const CKTcircuit *ckt, const char *name, bool is_branch)
+{
+    if (!ckt || !name || !*name)
+        return -1;
+    if (!is_branch && name[0] == '0' && name[1] == '\0')
+        return 0;
+    char target[128];
+    if (is_branch) {
+        int nw = snprintf(target, sizeof(target), "%s#branch", name);
+        if (nw <= 0 || (size_t)nw >= sizeof(target))
+            return -1;
+    } else {
+        size_t nlen = strlen(name);
+        if (nlen >= sizeof(target))
+            return -1;
+        memcpy(target, name, nlen + 1);
+    }
+    int want_type = is_branch ? SP_CURRENT : SP_VOLTAGE;
+    for (const CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+        if (nd->type == want_type && nd->name && strcasecmp(nd->name, target) == 0)
+            return nd->number;
+    }
+    return -1;
+}
+
+static bool
+peep_has_vsrc_instance(const CKTcircuit *ckt, const char *name)
+{
+    static int v_init = 0, v_code = -1;
+    if (!v_init) {
+        v_code = CKTtypelook("Vsource");
+        v_init = 1;
+    }
+    if (v_code < 0 || !ckt->CKThead[v_code])
+        return FALSE;
+    for (const GENmodel *gm = ckt->CKThead[v_code]; gm; gm = gm->GENnextModel) {
+        for (const GENinstance *gi = gm->GENinstances; gi; gi = gi->GENnextInstance) {
+            if (gi->GENname && strcasecmp(gi->GENname, name) == 0)
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static bool
+peep_parse_rhs_probe(int anal_kind, const char *rhs, const CKTcircuit *ckt,
+                     int *inout_shared_eq, int *out_kind, int *out_eq, double *out_sign,
+                     char *out_defer_br)
+{
+    out_defer_br[0] = '\0';
+    if (!rhs || !*rhs || strchr(rhs, '$') || strchr(rhs, '{') || strstr(rhs, "v(/"))
+        return FALSE;
+
+    if (anal_kind == 1) {
+        /* OP: [+-]v(node) or [+-]i(vsrc) */
+        double sgn = 1.0;
+        while (*rhs == '+' || *rhs == '-') {
+            if (*rhs == '-')
+                sgn = -sgn;
+            rhs++;
+        }
+        bool is_br = FALSE;
+        if (rhs[0] == 'v' && rhs[1] == '(') {
+            is_br = FALSE;
+        } else if (rhs[0] == 'i' && rhs[1] == '(') {
+            is_br = TRUE;
+        } else {
+            return FALSE;
+        }
+        const char *inner = rhs + 2;
+        size_t ilen = strlen(inner);
+        if (ilen < 2 || inner[ilen - 1] != ')' || strpbrk(inner, "(),[]+-*/") != inner + ilen - 1)
+            return FALSE;
+        char nbuf[96];
+        if (ilen - 1 >= sizeof(nbuf))
+            return FALSE;
+        memcpy(nbuf, inner, ilen - 1);
+        nbuf[ilen - 1] = '\0';
+        int eq = peep_lookup_ckt_eq(ckt, nbuf, is_br);
+        if (eq < 0) {
+            if (is_br && ckt->CKTmatrix == NULL && peep_has_vsrc_instance(ckt, nbuf)) {
+                memcpy(out_defer_br, nbuf, ilen);
+                *out_kind = PEEP_OP_VAL;
+                *out_eq = -2;
+                *out_sign = sgn;
+                return TRUE;
+            }
+            return FALSE;
+        }
+        *out_kind = PEEP_OP_VAL;
+        *out_eq = eq;
+        *out_sign = sgn;
+        return TRUE;
+    }
+
+    if (anal_kind == 2) {
+        /* AC: mag(v(X)[0]) or vecmax(mag(v(X))) */
+        char nbuf[96];
+        int pkind = 0;
+        if ((strncmp(rhs, "mag(v(", 6) == 0 || strncmp(rhs, "abs(v(", 6) == 0)) {
+            const char *p = rhs + 6;
+            const char *rp = strchr(p, ')');
+            if (!rp || strcmp(rp, ")[0])") != 0)
+                return FALSE;
+            size_t nl = (size_t)(rp - p);
+            if (nl == 0 || nl >= sizeof(nbuf))
+                return FALSE;
+            memcpy(nbuf, p, nl);
+            nbuf[nl] = '\0';
+            pkind = PEEP_RES_0;
+        } else if (strncmp(rhs, "vecmax(mag(v(", 13) == 0 || strncmp(rhs, "vecmax(abs(v(", 13) == 0) {
+            const char *p = rhs + 13;
+            const char *rp = strchr(p, ')');
+            if (!rp || strcmp(rp, ")))") != 0)
+                return FALSE;
+            size_t nl = (size_t)(rp - p);
+            if (nl == 0 || nl >= sizeof(nbuf))
+                return FALSE;
+            memcpy(nbuf, p, nl);
+            nbuf[nl] = '\0';
+            pkind = PEEP_RES_MAX;
+        } else {
+            return FALSE;
+        }
+        int eq = peep_lookup_ckt_eq(ckt, nbuf, FALSE);
+        if (eq < 1)
+            return FALSE;
+        if (*inout_shared_eq > 0 && *inout_shared_eq != eq)
+            return FALSE;
+        *inout_shared_eq = eq;
+        *out_kind = pkind;
+        *out_eq = eq;
+        *out_sign = 1.0;
+        return TRUE;
+    }
+
+    if (anal_kind == 3) {
+        /* TRAN: v(X)[0], v(X)[length(v(X))-1], vecmax(v(X)) */
+        char nbuf[96];
+        int pkind = 0;
+        if (strncmp(rhs, "vecmax(v(", 9) == 0) {
+            const char *p = rhs + 9;
+            const char *rp = strchr(p, ')');
+            if (!rp || strcmp(rp, "))") != 0)
+                return FALSE;
+            size_t nl = (size_t)(rp - p);
+            if (nl == 0 || nl >= sizeof(nbuf))
+                return FALSE;
+            memcpy(nbuf, p, nl);
+            nbuf[nl] = '\0';
+            pkind = PEEP_RES_MAX;
+        } else if (strncmp(rhs, "v(", 2) == 0) {
+            const char *p = rhs + 2;
+            const char *rp = strchr(p, ')');
+            if (!rp || rp[1] != '[')
+                return FALSE;
+            size_t nl = (size_t)(rp - p);
+            if (nl == 0 || nl >= sizeof(nbuf))
+                return FALSE;
+            memcpy(nbuf, p, nl);
+            nbuf[nl] = '\0';
+            const char * tail = rp + 1;
+            if (strcmp(tail, "[0]") == 0) {
+                pkind = PEEP_RES_0;
+            } else {
+                char expected[128];
+                snprintf(expected, sizeof(expected), "[length(v(%s))-1]", nbuf);
+                if (strcmp(tail, expected) != 0)
+                    return FALSE;
+                pkind = PEEP_RES_1;
+            }
+        } else {
+            return FALSE;
+        }
+        int eq = peep_lookup_ckt_eq(ckt, nbuf, FALSE);
+        if (eq < 1)
+            return FALSE;
+        if (*inout_shared_eq > 0 && *inout_shared_eq != eq)
+            return FALSE;
+        *inout_shared_eq = eq;
+        *out_kind = pkind;
+        *out_eq = eq;
+        *out_sign = 1.0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static bool
+control_try_peephole_probe(struct control *ch, struct control **out_next)
+{
+    if (!ch || ch->co_type != CO_STATEMENT || ch->co_peep_kind == 255)
+        return FALSE;
+
+    static int env_checked = 0, probe_disabled = 0;
+    if (!env_checked) {
+        probe_disabled = (getenv("NGSPICE_NO_PROBE_FAST") != NULL) ? 1 : 0;
+        env_checked = 1;
+    }
+    if (probe_disabled || cp_debug || cp_echo || ft_nutmeg || dbs != NULL ||
+        !cp_csep || cp_csep[0] != ';' || cp_csep[1] != '\0' ||
+        !ft_curckt || !ft_curckt->ci_ckt || ft_curckt->ci_meas != NULL)
+    {
+        return FALSE;
+    }
+
+    if (!ch->co_fast_checked)
+        control_prepare_fast_stmt(ch);
+    int anal_kind = (int)ch->co_peep_kind;
+    if (anal_kind < 1 || anal_kind > 3)
+        return FALSE;
+
+    struct save_info *saves = NULL;
+    if (ft_getSaves(&saves) != 0)
+        return FALSE;
+
+    CKTcircuit *ckt = ft_curckt->ci_ckt;
+    if (ckt->CKTsenInfo || ckt->CKTkeepOpInfo)
+        return FALSE;
+#ifdef XSPICE
+    if (ckt->evt && ckt->evt->counts.num_insts != 0)
+        return FALSE;
+#endif
+    if (cp_getvar("plainlet", CP_BOOL, NULL, 0) ||
+        (anal_kind == 3 && cp_getvar("autostop", CP_BOOL, NULL, 0)))
+    {
+        return FALSE;
+    }
+
+    PeepProbeTarget targets[6];
+    int n_lets = 0;
+    int shared_eq = 0;
+    struct control *cur = ch->co_next;
+    struct control *after_destroy = NULL;
+
+    bool have_cached_rhs = (ch->co_peep_ckt == (const void *)ckt &&
+                            !ckt->CKTtopologyDirty &&
+                            ch->co_peep_nlets >= 1 && ch->co_peep_nlets <= 6 &&
+                            ch->co_peep_after_destroy != NULL);
+
+    if (have_cached_rhs) {
+        n_lets = (int)ch->co_peep_nlets;
+        shared_eq = ch->co_peep_shared_eq;
+        after_destroy = ch->co_peep_after_destroy;
+        for (int li = 0; li < n_lets; li++) {
+            if (!cur || cur->co_type != CO_STATEMENT || !cur->co_text || !cur->co_text->wl_next)
+                return FALSE;
+            char lhs_buf[256];
+            size_t lpos = 0;
+            bool seen_eq = FALSE;
+            for (const wordlist *w = cur->co_text->wl_next; w; w = w->wl_next) {
+                const char *sw = w->wl_word;
+                if (!sw)
+                    return FALSE;
+                const char *eqp = strchr(sw, '=');
+                if (!eqp) {
+                    if (lpos > 0) {
+                        if (lpos + 2 >= sizeof(lhs_buf)) return FALSE;
+                        lhs_buf[lpos++] = ' ';
+                    }
+                    size_t wlen = 0;
+                    if (!control_expand_word_fast(sw, lhs_buf + lpos, sizeof(lhs_buf) - lpos, &wlen))
+                        return FALSE;
+                    lpos += wlen;
+                } else {
+                    if (eqp > sw) {
+                        char part[192];
+                        size_t plen = (size_t)(eqp - sw);
+                        if (plen >= sizeof(part))
+                            return FALSE;
+                        memcpy(part, sw, plen);
+                        part[plen] = '\0';
+                        if (lpos > 0) {
+                            if (lpos + 2 >= sizeof(lhs_buf)) return FALSE;
+                            lhs_buf[lpos++] = ' ';
+                        }
+                        size_t wlen = 0;
+                        if (!control_expand_word_fast(part, lhs_buf + lpos, sizeof(lhs_buf) - lpos, &wlen))
+                            return FALSE;
+                        lpos += wlen;
+                    }
+                    lhs_buf[lpos] = '\0';
+                    seen_eq = TRUE;
+                    break;
+                }
+            }
+            if (!seen_eq || lpos == 0)
+                return FALSE;
+            if (!com_let_resolve_fast_lhs(lhs_buf, &targets[li].vec,
+                                          &targets[li].has_idx, &targets[li].idx))
+            {
+                return FALSE;
+            }
+            targets[li].kind   = (int)ch->co_peep_tkind[li];
+            targets[li].eq_num = ch->co_peep_teq[li];
+            targets[li].sign   = ch->co_peep_tsign[li];
+            targets[li].defer_br[0] = '\0';
+            cur = cur->co_next;
+        }
+    } else {
+        while (cur && cur->co_type == CO_STATEMENT && cur->co_text && cur->co_text->wl_word) {
+            const char *w0 = cur->co_text->wl_word;
+            if (strcasecmp(w0, "let") != 0)
+                break;
+            if (n_lets >= 6 || !cur->co_text->wl_next)
+                return FALSE;
+
+            /* Split raw 'let' words into LHS words and RHS words around '=' */
+            char lhs_buf[256];
+            size_t lpos = 0;
+            char rhs_raw[256];
+            bool seen_eq = FALSE;
+            size_t rpos = 0;
+
+            for (const wordlist *w = cur->co_text->wl_next; w; w = w->wl_next) {
+                const char *sw = w->wl_word;
+                if (!sw)
+                    return FALSE;
+                if (!seen_eq) {
+                    const char *eqp = strchr(sw, '=');
+                    if (!eqp) {
+                        if (lpos > 0) {
+                            if (lpos + 2 >= sizeof(lhs_buf)) return FALSE;
+                            lhs_buf[lpos++] = ' ';
+                        }
+                        size_t wlen = 0;
+                        if (!control_expand_word_fast(sw, lhs_buf + lpos, sizeof(lhs_buf) - lpos, &wlen))
+                            return FALSE;
+                        lpos += wlen;
+                    } else {
+                        if (eqp > sw) {
+                            char part[192];
+                            size_t plen = (size_t)(eqp - sw);
+                            if (plen >= sizeof(part))
+                                return FALSE;
+                            memcpy(part, sw, plen);
+                            part[plen] = '\0';
+                            if (lpos > 0) {
+                                if (lpos + 2 >= sizeof(lhs_buf)) return FALSE;
+                                lhs_buf[lpos++] = ' ';
+                            }
+                            size_t wlen = 0;
+                            if (!control_expand_word_fast(part, lhs_buf + lpos, sizeof(lhs_buf) - lpos, &wlen))
+                                return FALSE;
+                            lpos += wlen;
+                        }
+                        lhs_buf[lpos] = '\0';
+                        seen_eq = TRUE;
+                        const char *after = eqp + 1;
+                        while (*after) {
+                            if (*after != ' ' && *after != '\t') {
+                                if (rpos + 1 >= sizeof(rhs_raw)) return FALSE;
+                                rhs_raw[rpos++] = (char)tolower_c((unsigned char)*after);
+                            }
+                            after++;
+                        }
+                    }
+                } else {
+                    while (*sw) {
+                        if (*sw != ' ' && *sw != '\t') {
+                            if (rpos + 1 >= sizeof(rhs_raw)) return FALSE;
+                            rhs_raw[rpos++] = (char)tolower_c((unsigned char)*sw);
+                        }
+                        sw++;
+                    }
+                }
+            }
+            if (!seen_eq || lpos == 0 || rpos == 0)
+                return FALSE;
+            rhs_raw[rpos] = '\0';
+
+            if (!peep_parse_rhs_probe(anal_kind, rhs_raw, ckt, &shared_eq,
+                                      &targets[n_lets].kind, &targets[n_lets].eq_num,
+                                      &targets[n_lets].sign, targets[n_lets].defer_br))
+            {
+                return FALSE;
+            }
+            if (!com_let_resolve_fast_lhs(lhs_buf, &targets[n_lets].vec,
+                                          &targets[n_lets].has_idx, &targets[n_lets].idx))
+            {
+                return FALSE;
+            }
+            n_lets++;
+            cur = cur->co_next;
+        }
+
+        if (n_lets < 1 || !cur || cur->co_type != CO_STATEMENT || !cur->co_text || !cur->co_text->wl_word)
+            return FALSE;
+        if (strcasecmp(cur->co_text->wl_word, "destroy") != 0 ||
+            !cur->co_text->wl_next || cur->co_text->wl_next->wl_next != NULL)
+        {
+            return FALSE;
+        }
+        char darg[64];
+        peep_compact_nospace(cur->co_text->wl_next, darg, sizeof(darg));
+        if (strcmp(darg, "$curplot") != 0 && strcmp(darg, "{$curplot}") != 0)
+            return FALSE;
+
+        after_destroy = cur->co_next;
+        bool any_deferred = FALSE;
+        for (int li = 0; li < n_lets; li++) {
+            if (targets[li].eq_num < 0)
+                any_deferred = TRUE;
+        }
+        if (!ckt->CKTtopologyDirty && !any_deferred) {
+            ch->co_peep_nlets = (unsigned char)n_lets;
+            ch->co_peep_shared_eq = shared_eq;
+            for (int li = 0; li < n_lets; li++) {
+                ch->co_peep_tkind[li] = (unsigned char)targets[li].kind;
+                ch->co_peep_teq[li]   = targets[li].eq_num;
+                ch->co_peep_tsign[li] = targets[li].sign;
+            }
+            ch->co_peep_after_destroy = after_destroy;
+            ch->co_peep_ckt = (const void *)ckt;
+        }
+    }
+
+    /* All LHS vectors and RHS node equations pre-validated! Execute direct-probe analysis. */
+    ckt->CKTprobeOnlyMode = anal_kind;
+    ckt->CKTprobeEq = shared_eq;
+    ckt->CKTprobeRes0 = 0.0;
+    ckt->CKTprobeRes1 = 0.0;
+    ckt->CKTprobeResMax = 0.0;
+
+    bool ran_ok = FALSE;
+    int sim_st = 0;
+
+    if (ch->co_direct_job_ready && ft_curckt->ci_defTask &&
+        ft_curckt->ci_curOpt == ft_curckt->ci_defOpt && ft_circuits == ft_curckt &&
+        ft_curckt->ci_next == NULL)
+    {
+        static int s_types_init = 0, s_op_type = -1, s_ac_type = -1, s_tr_type = -1;
+        if (!s_types_init) {
+            s_op_type = ft_find_analysis("DCOP");
+            if (s_op_type < 0) s_op_type = ft_find_analysis("OP");
+            s_ac_type = ft_find_analysis("AC");
+            s_tr_type = ft_find_analysis("TRAN");
+            s_types_init = 1;
+        }
+        int jtype = (anal_kind == 1) ? s_op_type : ((anal_kind == 2) ? s_ac_type : s_tr_type);
+        if (jtype >= 0) {
+            TSKtask stack_task = *(const TSKtask *)ft_curckt->ci_defTask;
+            JOB op_job;
+            ACAN ac_job;
+            TRANan tr_job;
+            if (anal_kind == 1) {
+                memset(&op_job, 0, sizeof(op_job));
+                op_job.JOBtype = jtype;
+                op_job.JOBname = "Operating Point";
+                stack_task.jobs = &op_job;
+            } else if (anal_kind == 2) {
+                memset(&ac_job, 0, sizeof(ac_job));
+                ac_job.JOBtype = jtype;
+                ac_job.JOBname = "AC Analysis";
+                ac_job.ACstepType = ch->co_ac_step_type;
+                ac_job.ACnumberSteps = ch->co_ac_nsteps;
+                ac_job.ACstartFreq = ch->co_ac_fstart;
+                ac_job.ACstopFreq = ch->co_ac_fstop;
+                stack_task.jobs = (JOB *)&ac_job;
+            } else {
+                memset(&tr_job, 0, sizeof(tr_job));
+                tr_job.JOBtype = jtype;
+                tr_job.JOBname = "Transient Analysis";
+                tr_job.TRANstep = ch->co_tr_tstep;
+                tr_job.TRANfinalTime = ch->co_tr_tstop;
+                stack_task.jobs = (JOB *)&tr_job;
+            }
+
+            NIresetwarnmsg();
+            ft_setflag = TRUE;
+            ft_intrpt = FALSE;
+            ft_curckt->ci_inprogress = TRUE;
+            int job_err = CKTdoJob(ckt, 1, &stack_task);
+            ft_curckt->ci_inprogress = FALSE;
+            ft_curckt->ci_runonce = TRUE;
+            ft_setflag = FALSE;
+
+            sim_st = (job_err == OK || job_err == E_PAUSE) ? 0 : 1;
+            bool found_ss = FALSE;
+            for (struct variable *v = variables; v; v = v->va_next) {
+                if (eq(v->va_name, "sim_status") && v->va_type == CP_NUM) {
+                    v->va_num = sim_st;
+                    found_ss = TRUE;
+                    break;
+                }
+            }
+            if (!found_ss)
+                cp_vset("sim_status", CP_NUM, &sim_st);
+            cp_periodic();
+            ran_ok = TRUE;
+        }
+    }
+
+    if (!ran_ok) {
+        ran_ok = docommand_try_fast(ch);
+        if (ran_ok) {
+            for (struct variable *v = variables; v; v = v->va_next) {
+                if (eq(v->va_name, "sim_status") && v->va_type == CP_NUM) {
+                    sim_st = v->va_num;
+                    break;
+                }
+            }
+        }
+    }
+
+    ckt->CKTprobeOnlyMode = 0;
+    ckt->CKTprobeEq = 0;
+
+    if (!ran_ok || sim_st != 0)
+        return FALSE;
+
+    bool had_defer_resolved = FALSE;
+    for (int m = 0; m < n_lets; m++) {
+        if (targets[m].eq_num == -2 && targets[m].defer_br[0] != '\0') {
+            targets[m].eq_num = peep_lookup_ckt_eq(ckt, targets[m].defer_br, TRUE);
+            if (targets[m].eq_num < 0)
+                targets[m].eq_num = 0;
+            had_defer_resolved = TRUE;
+        }
+        double val = 0.0;
+        switch (targets[m].kind) {
+        case PEEP_OP_VAL:
+            val = (targets[m].eq_num <= 0) ? 0.0
+                  : targets[m].sign * ckt->CKTrhsOld[targets[m].eq_num];
+            break;
+        case PEEP_RES_0:
+            val = ckt->CKTprobeRes0;
+            break;
+        case PEEP_RES_1:
+            val = ckt->CKTprobeRes1;
+            break;
+        case PEEP_RES_MAX:
+            val = ckt->CKTprobeResMax;
+            break;
+        default:
+            break;
+        }
+        struct dvec *vd = targets[m].vec;
+        if (targets[m].has_idx) {
+            vd->v_realdata[targets[m].idx] = val;
+        } else {
+            vd->v_length = 1;
+            vd->v_numdims = 1;
+            vd->v_dims[0] = 1;
+            vd->v_realdata[0] = val;
+        }
+        vd->v_minsignal = 0.0;
+        vd->v_maxsignal = 0.0;
+        vd->v_scale = NULL;
+    }
+    if (had_defer_resolved && !ckt->CKTtopologyDirty) {
+        ch->co_peep_nlets = (unsigned char)n_lets;
+        ch->co_peep_shared_eq = shared_eq;
+        for (int li = 0; li < n_lets; li++) {
+            ch->co_peep_tkind[li] = (unsigned char)targets[li].kind;
+            ch->co_peep_teq[li]   = targets[li].eq_num;
+            ch->co_peep_tsign[li] = targets[li].sign;
+        }
+        ch->co_peep_after_destroy = after_destroy;
+        ch->co_peep_ckt = (const void *)ckt;
+    }
+
+    ng_skip_vlink2_gc = 1;
+    *out_next = after_destroy;
     return TRUE;
 }
 #endif
@@ -463,6 +1369,10 @@ doblock(struct control *bl, int *num)
             if (!bl->co_children) cp_periodic();  /*CDHW*/
             for (ch = bl->co_children; ch; ch = cn) {
                 cn = ch->co_next;
+#if NGSPICE_OPT_GENERAL
+                if (control_try_peephole_probe(ch, &cn))
+                    continue;
+#endif
                 i = doblock(ch, &nn);
                 switch (*i) {
 
@@ -499,6 +1409,10 @@ doblock(struct control *bl, int *num)
         do {
             for (ch = bl->co_children; ch; ch = cn) {
                 cn = ch->co_next;
+#if NGSPICE_OPT_GENERAL
+                if (control_try_peephole_probe(ch, &cn))
+                    continue;
+#endif
                 i = doblock(ch, &nn);
                 switch (*i) {
 
@@ -547,6 +1461,10 @@ doblock(struct control *bl, int *num)
             /* loop through all stements inside rpeat ... end */
             for (ch = bl->co_children; ch; ch = cn) {
                 cn = ch->co_next;
+#if NGSPICE_OPT_GENERAL
+                if (control_try_peephole_probe(ch, &cn))
+                    continue;
+#endif
                 i = doblock(ch, &nn);
                 switch (*i) {
 
@@ -592,6 +1510,10 @@ doblock(struct control *bl, int *num)
         if (bl->co_cond && cp_istrue(bl->co_cond)) {
             for (ch = bl->co_children; ch; ch = cn) {
                 cn = ch->co_next;
+#if NGSPICE_OPT_GENERAL
+                if (control_try_peephole_probe(ch, &cn))
+                    continue;
+#endif
                 i = doblock(ch, &nn);
                 if (*i > 2) {
                     cn = findlabel(i,
@@ -608,6 +1530,10 @@ doblock(struct control *bl, int *num)
         } else {
             for (ch = bl->co_elseblock; ch; ch = cn) {
                 cn = ch->co_next;
+#if NGSPICE_OPT_GENERAL
+                if (control_try_peephole_probe(ch, &cn))
+                    continue;
+#endif
                 i = doblock(ch, &nn);
                 if (*i > 2) {
                     cn = findlabel(i, bl->co_elseblock);
@@ -627,6 +1553,10 @@ doblock(struct control *bl, int *num)
             cp_vset(bl->co_foreachvar, CP_STRING, wl->wl_word);
             for (ch = bl->co_children; ch; ch = cn) {
                 cn = ch->co_next;
+#if NGSPICE_OPT_GENERAL
+                if (control_try_peephole_probe(ch, &cn))
+                    continue;
+#endif
                 i = doblock(ch, &nn);
                 switch (*i) {
 
