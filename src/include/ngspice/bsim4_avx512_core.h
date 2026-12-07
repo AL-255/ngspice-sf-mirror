@@ -3108,5 +3108,7 @@ bsim4_avx512_eval_block(
     }
 }
 
+#include "ngspice/bsim4_avx512_fp32.h"
+
 #endif /* NGSPICE_OPT_ZEN4 */
 #endif /* NGSPICE_BSIM4_AVX512_CORE_H */
