@@ -78,6 +78,9 @@ struct TSKtask {
     unsigned int TSKkluMODE:1;
     double TSKkluMemGrowFactor ;
 #endif
+#if NGSPICE_OPT_GENERAL
+    int TSKexpFast;
+#endif
 
 };
 

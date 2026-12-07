@@ -16,6 +16,17 @@ Author: 1985 Thomas L. Quarles
 #include "ngspice/sperror.h"
 
 //#define STEPDEBUG
+#if NGSPICE_OPT_GENERAL
+static long s_trunc_calls = 0;
+static long s_trunc_mos_cut = 0;
+static long s_trunc_cap_cut = 0;
+static double s_trunc_mos_s = 0.0;
+static double s_trunc_cap_s = 0.0;
+void CKTtruncDiagDump(void) {
+    fprintf(stdout, "[DIAG_TRUNC] calls=%ld mos_cut=%ld cap_cut=%ld mos_s=%.4f cap_s=%.4f\n",
+            s_trunc_calls, s_trunc_mos_cut, s_trunc_cap_cut, s_trunc_mos_s, s_trunc_cap_s);
+}
+#endif
 int
 CKTtrunc(CKTcircuit *ckt, double *timeStep)
 {
@@ -74,7 +85,7 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
 
 #if NGSPICE_OPT_GENERAL
         {
-            static int mr_trunc_init = 0, mr_trunc_en = 1, cap_dev_idx = -2;
+            static int mr_trunc_init = 0, mr_trunc_en = 1, cap_dev_idx = -2, diag_rej_tr = 0;
             if (!mr_trunc_init) {
                 mr_trunc_en = 1;
                 if (getenv("NGSPICE_NO_MR_TRUNC") != NULL) {
@@ -84,38 +95,61 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
                     if (v != NULL && v[0] != '\0')
                         mr_trunc_en = (v[0] != '0');
                 }
+                const char *dr = getenv("NGSPICE_DIAG_REJ");
+                diag_rej_tr = (dr && dr[0] && dr[0] != '0');
                 mr_trunc_init = 1;
             }
             if (mr_trunc_en) {
                 if (cap_dev_idx == -2)
                     cap_dev_idx = CKTtypelook("Capacitor");
-                /* CKTtrunc returns MIN(2 * *timeStep, timetemp), so seeding timetemp
-                 * with 2 * *timeStep is bit-exact and gives CAPtrunc a tight upper bound.
+                double max_grow = (ckt->CKTzrMaxGrow >= 2.0) ? ckt->CKTzrMaxGrow : 2.0;
+                double saved_trtol = ckt->CKTtrtol;
+                if (ckt->CKTzrTrtolScale > 1.0)
+                    ckt->CKTtrtol = saved_trtol * ckt->CKTzrTrtolScale;
+                /* CKTtrunc returns MIN(max_grow * *timeStep, timetemp), so seeding timetemp
+                 * with max_grow * *timeStep is bit-exact and gives trunc kernels a tight upper bound.
                  * Run CAPtrunc last so nonlinear devices tighten timetemp first. */
-                timetemp = 2.0 * (*timeStep);
+                double seed_tt = max_grow * (*timeStep);
+                timetemp = seed_tt;
+                double t_m0 = diag_rej_tr ? SPfrontEnd->IFseconds() : 0.0;
                 for (i = 0; i < DEVmaxnum; i++) {
                     if (i == cap_dev_idx) continue;
                     if (DEVices[i] && DEVices[i]->DEVtrunc && ckt->CKThead[i]) {
                         error = DEVices[i]->DEVtrunc(ckt->CKThead[i], ckt, &timetemp);
                         if (error) {
+                            ckt->CKTtrtol = saved_trtol;
                             ckt->CKTterrCacheValid = 0;
                             ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
                             return(error);
                         }
                     }
                 }
+                double tt_after_mos = timetemp;
+                double t_c0 = 0.0;
+                if (diag_rej_tr) {
+                    t_c0 = SPfrontEnd->IFseconds();
+                    s_trunc_calls++;
+                    s_trunc_mos_s += (t_c0 - t_m0);
+                    if (tt_after_mos < seed_tt) s_trunc_mos_cut++;
+                }
                 if (cap_dev_idx >= 0 && DEVices[cap_dev_idx] &&
                     DEVices[cap_dev_idx]->DEVtrunc && ckt->CKThead[cap_dev_idx])
                 {
                     error = DEVices[cap_dev_idx]->DEVtrunc(ckt->CKThead[cap_dev_idx], ckt, &timetemp);
                     if (error) {
+                        ckt->CKTtrtol = saved_trtol;
                         ckt->CKTterrCacheValid = 0;
                         ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
                         return(error);
                     }
                 }
+                if (diag_rej_tr) {
+                    s_trunc_cap_s += (SPfrontEnd->IFseconds() - t_c0);
+                    if (timetemp < tt_after_mos) s_trunc_cap_cut++;
+                }
+                ckt->CKTtrtol = saved_trtol;
                 ckt->CKTterrCacheValid = 0;
-                *timeStep = MIN(2 * *timeStep, timetemp);
+                *timeStep = MIN(seed_tt, timetemp);
                 ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
                 return(OK);
             }

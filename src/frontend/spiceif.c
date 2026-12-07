@@ -185,6 +185,37 @@ if_inpdeck(struct card *deck, INPtables **tab)
     }
 
     ft_curckt->ci_curTask = ft_curckt->ci_defTask;
+#if NGSPICE_OPT_GENERAL
+    if (ckt && ft_curckt->ci_defTask) {
+        int ef_num = 0;
+        bool ef_bool = FALSE;
+        TSKtask *dtsk = (TSKtask *)ft_curckt->ci_defTask;
+        if (cp_getvar("exp_fast", CP_NUM, &ef_num, 0)) {
+            dtsk->TSKexpFast = ef_num;
+            ckt->CKTexpFast = dtsk->TSKexpFast;
+        } else if (cp_getvar("exp_fast", CP_BOOL, &ef_bool, 0)) {
+            dtsk->TSKexpFast = ef_bool ? 1 : 0;
+            ckt->CKTexpFast = dtsk->TSKexpFast;
+        }
+        for (ll = deck->nextcard; ll; ll = ll->nextcard) {
+            if (ll->line && ciprefix(".opt", ll->line)) {
+                const char *p = strstr(ll->line, "exp_fast");
+                if (p && (p == ll->line || p[-1] == ' ' || p[-1] == '\t')) {
+                    p += 8;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p == '=') {
+                        p++;
+                        while (*p == ' ' || *p == '\t') p++;
+                        dtsk->TSKexpFast = atoi(p);
+                    } else if (*p == '\0' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                        dtsk->TSKexpFast = 1;
+                    }
+                    ckt->CKTexpFast = dtsk->TSKexpFast;
+                }
+            }
+        }
+    }
+#endif
 
     modtab = NULL;
     modtabhash = NULL;
@@ -530,6 +561,8 @@ if_option(CKTcircuit *ckt, char *name, enum cp_types type, void *value)
             pval.iValue = *((int *) value);
         else if (type == CP_REAL)
             pval.iValue = (int)floor((*(double *)value) + 0.5);
+        else if (type == CP_BOOL)
+            pval.iValue = *((bool *) value) ? 1 : 0;
         else
             goto badtype;
         break;

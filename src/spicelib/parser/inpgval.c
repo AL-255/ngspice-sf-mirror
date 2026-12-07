@@ -28,7 +28,7 @@ INPgetValue(CKTcircuit *ckt, char **line, int type, INPtables *tab)
     type &= IF_VARTYPES;
     if (type == IF_INTEGER) {
         tmp = INPevaluate(line, &error, 1);
-        temp.iValue = (int) floor(0.5 + tmp);
+        temp.iValue = error ? 1 : (int) floor(0.5 + tmp);
         /* printf(" returning integer value %d\n",temp.iValue); */
     } else if (type == IF_REAL) {
         temp.rValue = INPevaluate(line, &error, 1);

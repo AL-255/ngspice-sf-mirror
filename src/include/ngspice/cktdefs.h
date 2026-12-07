@@ -374,6 +374,9 @@ struct CKTcircuit {
     int CKTtaSolCount;
     int CKTtaPredActive;
     int CKTtaLastIter;
+    int CKTexpFast;
+    double CKTzrMaxGrow;
+    double CKTzrTrtolScale;
 #endif
 };
 
