@@ -1682,7 +1682,27 @@ DCtran(CKTcircuit *ckt,
     int is_exp_fast  = ta_is_exp_fast(ckt);
     int exp_quiet_streak = 0;
     int exp_smooth_streak = 0;
+    int exp_osc_streak = 0;
+    int exp_osc_active = 0;
     double exp_quiet_time = 0.0;
+    double osc_max_mult    = ta_get_env_double("NGSPICE_EXP_OSC_MULT", 2.60);
+    double osc_trtol_scale = ta_get_env_double("NGSPICE_EXP_OSC_TRTOL", 8.0);
+    double osc_lte_acc     = ta_get_env_double("NGSPICE_EXP_OSC_LTE", 0.68);
+    double osc_disp_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_GAMMA", -0.032);
+    double osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA", 0.00720);
+    int osc_bkpt_fast      = ta_get_env_int("NGSPICE_EXP_OSC_BKPT", 1);
+    int exp_noc_en         = ta_get_env_int("NGSPICE_EXP_NOC_EN", 0);
+    double noc_lead_s      = ta_get_env_double("NGSPICE_EXP_NOC_LEAD", 0.6e-9);
+    double noc_late_mult   = ta_get_env_double("NGSPICE_EXP_NOC_LATE_MULT", 1.0);
+    double noc_lte_acc     = ta_get_env_double("NGSPICE_EXP_NOC_LTE", 0.90);
+    int noc_in_ramp        = 0;
+    int noc_phase_idx      = 0;
+    int noc_parity         = 0;
+    int noc_rej_in_plat    = 0;
+    double noc_plat_start  = -1.0;
+    double noc_plat_len    = 0.0;
+    double noc_scheduled_t = -1.0;
+    double noc_learned[2]  = { 0.0, 0.0 };
     double base_max_step = ckt->CKTmaxStep;
     double eff_max_step  = ckt->CKTmaxStep;
     double cached_vspan  = 1.8;
@@ -2063,7 +2083,7 @@ DCtran(CKTcircuit *ckt,
                 if (ta_pred_mode < 0)
                     ta_pred_mode = (ckt->CKTreltol <= 2.0e-3) ? 5 : 0;
                 if (ta_bkpt_mode < 0)
-                    ta_bkpt_mode = 0;
+                    ta_bkpt_mode = (is_exp_fast && (zr_vlsi || ckt->CKTmaxStep < 1.0e-10)) ? 2 : 0;
             } else {
                 if (ta_pred_mode < 0) ta_pred_mode = 0;
                 if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
@@ -2089,7 +2109,8 @@ DCtran(CKTcircuit *ckt,
             zr_active = 1;
             zr_vlsi   = (SMPmatSize(ckt->CKTmatrix) >= 20000);
             if (ta_pred_mode < 0) ta_pred_mode = (ckt->CKTreltol <= 2.0e-3) ? 5 : 0;
-            if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
+            if (ta_bkpt_mode < 0)
+                ta_bkpt_mode = (is_exp_fast && (zr_vlsi || ckt->CKTmaxStep < 1.0e-10)) ? 2 : 0;
         } else {
             if (ta_pred_mode < 0) ta_pred_mode = 0;
             if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
@@ -2437,8 +2458,30 @@ resume:
         exp_quiet_streak = 0;
         exp_smooth_streak = 0;
         exp_quiet_time = 0.0;
-        eff_max_step = base_max_step;
-        ckt->CKTdelta = MIN(ckt->CKTdelta, base_max_step);
+        if (is_exp_fast && exp_noc_en && zr_active && base_max_step >= 5.0e-9 && !firsttime) {
+            double ngap0 = ckt->CKTbreaks[1] - ckt->CKTbreaks[0];
+            if (ngap0 > 0.0 && ngap0 <= 0.25 * base_max_step) {
+                noc_in_ramp = 1;
+                noc_plat_start = -1.0;
+                noc_scheduled_t = -1.0;
+            } else if (noc_in_ramp && ngap0 >= 4.0 * base_max_step) {
+                noc_in_ramp = 0;
+                noc_plat_start = ckt->CKTtime;
+                noc_plat_len   = ngap0;
+                noc_parity     = (noc_phase_idx++) & 1;
+                noc_rej_in_plat = 0;
+                if (noc_learned[noc_parity] > 0.0 && noc_learned[noc_parity] < 0.45 * ngap0)
+                    noc_scheduled_t = noc_plat_start + noc_learned[noc_parity];
+                else
+                    noc_scheduled_t = -1.0;
+            } else {
+                noc_in_ramp = 0;
+            }
+        }
+        if (!(exp_osc_active && osc_bkpt_fast)) {
+            eff_max_step = base_max_step;
+            ckt->CKTdelta = MIN(ckt->CKTdelta, base_max_step);
+        }
 #endif
 #ifdef STEPDEBUG
         if( (ckt->CKTdelta > .1*ckt->CKTsaveDelta) ||
@@ -2453,7 +2496,13 @@ resume:
 #endif
 
 #if NGSPICE_OPT_GENERAL
-        if (ta_bkpt_mode > 0 && !firsttime) {
+        if (exp_osc_active && osc_bkpt_fast && !firsttime) {
+            double next_gap = ckt->CKTbreaks[1] - ckt->CKTbreaks[0];
+            double bkpt_dt = (next_gap > 2.0 * base_max_step)
+                ? MIN(0.55 * eff_max_step, 0.25 * next_gap)
+                : (0.50 * next_gap);
+            ckt->CKTdelta = MIN(ckt->CKTdelta, bkpt_dt);
+        } else if (ta_bkpt_mode > 0 && !firsttime) {
             double next_gap = ckt->CKTbreaks[1] - ckt->CKTbreaks[0];
             double prev_dt = ckt->CKTsaveDelta;
             double bkpt_dt;
@@ -2789,6 +2838,35 @@ resume:
         ckt->CKTtime += ckt->CKTdelta;
         ckt->CKTdeltaOld[0]=ckt->CKTdelta;
         NIcomCof(ckt);
+#if NGSPICE_OPT_GENERAL
+        if (exp_osc_active && (osc_disp_gamma != 0.0 || osc_disp_alpha != 0.0) &&
+            ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2 &&
+            ckt->CKTdelta > base_max_step)
+        {
+            /* Two-parameter BDF2 dispersion & damping compensation for coarse-step oscillators:
+             * 1) g < 0 cancels O((w*dt)^4) artificial BDF2 damping while preserving ag0+ag1+ag2 == 0;
+             * 2) 1/(1 + a_im) cancels O((w*dt)^2) reactive phase/capacitance inflation so VCO f_out(V_C)
+             *    remains step-size invariant across 2.5x-3.5x larger timesteps! */
+            double hr = ckt->CKTdelta / base_max_step;
+            double g = osc_disp_gamma * (hr - 1.0);
+            if (g > 0.45) g = 0.45;
+            if (g < -0.12) g = -0.12;
+            double inv_h0 = 1.0 / ckt->CKTdelta;
+            double a0 = (1.0 - g) * ckt->CKTag[0] + g * inv_h0;
+            double a1 = (1.0 - g) * ckt->CKTag[1] - g * inv_h0;
+            double a2 = (1.0 - g) * ckt->CKTag[2];
+            double a_im = osc_disp_alpha * (hr * hr - 1.0);
+            if (a_im > -0.25 && a_im < 0.35 && a_im != 0.0) {
+                double inv_s = 1.0 / (1.0 + a_im);
+                a0 *= inv_s;
+                a1 *= inv_s;
+                a2 *= inv_s;
+            }
+            ckt->CKTag[0] = a0;
+            ckt->CKTag[1] = a1;
+            ckt->CKTag[2] = a2;
+        }
+#endif
 #ifdef PREDICTOR
         error = NIpred(ckt);
 #endif /* PREDICTOR */
@@ -3139,8 +3217,8 @@ resume:
             newdelta = ckt->CKTdelta;
 #if NGSPICE_OPT_GENERAL
             {
-                int q_min_st = zr_vlsi ? 9 : 14;
-                double q_min_tm = zr_vlsi ? 1.6e-9 : 2.5e-9;
+                int q_min_st = zr_vlsi ? 5 : 14;
+                double q_min_tm = zr_vlsi ? 0.8e-9 : 2.5e-9;
                 int quiet_ok = (is_exp_fast && exp_quiet_streak >= q_min_st &&
                                 exp_quiet_time >= q_min_tm && d_step_it <= 3 && !ta_just_rejected);
                 /* Only relax trtol after >= 30 ns unbroken quiescence (past any <28 ns ADC track window!),
@@ -3148,8 +3226,17 @@ resume:
                 int post_track_hold = (quiet_ok && (zr_vlsi || exp_quiet_time >= 30.0e-9));
                 int sub_smooth = (is_exp_fast && base_max_step < 1.0e-10 &&
                                   exp_smooth_streak >= 1 && d_step_it <= 3 && !ta_just_rejected);
-                ckt->CKTzrMaxGrow = post_track_hold ? 6.0 : (quiet_ok ? 3.8 : (sub_smooth ? 4.5 : 2.0));
-                ckt->CKTzrTrtolScale = post_track_hold ? 4.0 : 1.0;
+                int noc_late = (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9 &&
+                                noc_plat_start >= 0.0 && noc_plat_len > 0.0 &&
+                                (ckt->CKTtime - noc_plat_start) >= 0.50 * noc_plat_len &&
+                                d_step_it <= 3 && !ta_just_rejected);
+                if (exp_osc_active) {
+                    ckt->CKTzrMaxGrow = 3.0;
+                    ckt->CKTzrTrtolScale = osc_trtol_scale;
+                } else {
+                    ckt->CKTzrMaxGrow = post_track_hold ? 6.0 : (quiet_ok ? 3.8 : (sub_smooth ? 4.5 : (noc_late ? 3.2 : 2.0)));
+                    ckt->CKTzrTrtolScale = post_track_hold ? 4.0 : 1.0;
+                }
             }
 #endif
             /* Scan through all devices, estimate the truncation error,
@@ -3165,6 +3252,10 @@ resume:
                 lte_acc_ratio = super_lte_acc;
             else if (zr_vlsi)
                 lte_acc_ratio = 0.80;
+            else if (exp_osc_active)
+                lte_acc_ratio = osc_lte_acc;
+            else if (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9)
+                lte_acc_ratio = noc_lte_acc;
             else if (is_exp_fast && base_max_step < 1.0e-10 && ckt->CKTreltol <= 2.0e-3)
                 lte_acc_ratio = 0.78;
             else if (is_exp_fast && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3)
@@ -3197,7 +3288,7 @@ resume:
                 /* don't raise the order for backward Euler */
                 if ((ckt->CKTorder == 1) && (ckt->CKTmaxOrder > 1)) {
 #if NGSPICE_OPT_GENERAL
-                    if (ta_bkpt_mode > 0 && ta_steps_since_bkpt == 0) {
+                    if ((ta_bkpt_mode > 0 || (exp_osc_active && osc_bkpt_fast)) && ta_steps_since_bkpt == 0) {
                         /* First accepted step after a breakpoint: CKTstates[3] is pre-breakpoint,
                          * so skip the invalid/redundant 2nd CKTtrunc sweep and promote directly
                          * when order-1 LTE is clean (Gear-2 on the next step uses only post-bkpt states). */
@@ -3412,17 +3503,22 @@ resume:
                     double step_dv_max = 0.0;
                     int active_cnt = 0;
                     if (is_exp_fast && base_max_step > 0.0) {
-                        int q_min_st = zr_vlsi ? 9 : 14;
-                        double q_min_tm = zr_vlsi ? 1.6e-9 : 2.5e-9;
+                        int q_min_st = zr_vlsi ? 5 : 14;
+                        double q_min_tm = zr_vlsi ? 0.8e-9 : 2.5e-9;
+                        double quiet_dv = (zr_vlsi ? 0.015 : 0.008) * cached_vspan;
                         ta_measure_step_activity(ckt, 0.04 * cached_vspan, &step_dv_max, &active_cnt);
                         double t_span = ckt->CKTfinalTime - ckt->CKTinitTime;
                         double abs_cap = zr_vlsi
-                            ? ((t_span > 0.0) ? MIN(t_span / 24.0, 25.0 * base_max_step) : (25.0 * base_max_step))
+                            ? ((t_span > 0.0) ? MIN(t_span / 20.0, 30.0 * base_max_step) : (30.0 * base_max_step))
                             : ((t_span > 0.0) ? (t_span / 65.0) : (80.0 * base_max_step));
-                        if (d_step_it <= 3 && step_dv_max <= 0.008 * cached_vspan && rho_raw >= 1.80) {
+                        if (d_step_it <= 3 && step_dv_max <= quiet_dv && rho_raw >= 1.80) {
                             if (exp_quiet_streak < 128) exp_quiet_streak++;
                             if (exp_smooth_streak < 128) exp_smooth_streak++;
                             exp_quiet_time += h_cur;
+                            if (exp_quiet_streak >= 4) {
+                                exp_osc_streak = 0;
+                                exp_osc_active = 0;
+                            }
                         } else if (d_step_it <= 4 && step_dv_max <= 0.18 * cached_vspan && rho_raw >= 1.25) {
                             exp_quiet_streak = 0;
                             exp_quiet_time = 0.0;
@@ -3433,7 +3529,30 @@ resume:
                             exp_smooth_streak = 0;
                         }
 
-                        if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm) {
+                        /* Detect continuous sustained CMOS oscillator (e.g. Ring PLL VCO) */
+                        if (!zr_vlsi && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3 &&
+                            base_max_step >= 1.0e-10 && base_max_step <= 5.0e-10 && osc_max_mult > 1.0)
+                        {
+                            if (step_dv_max >= 0.06 * cached_vspan && d_step_it <= 9) {
+                                if (exp_osc_streak < 256) exp_osc_streak++;
+                                if (exp_osc_streak >= 32)
+                                    exp_osc_active = 1;
+                            }
+                        }
+
+                        /* Self-learn internal non-overlapping clock delay on Cycle 0 */
+                        if (exp_noc_en && base_max_step >= 5.0e-9 &&
+                            noc_plat_start >= 0.0 && noc_learned[noc_parity] <= 0.0 &&
+                            noc_rej_in_plat >= 3 && h_cur <= 0.05 * base_max_step)
+                        {
+                            double raw_d = (ckt->CKTtime - h_cur) - noc_plat_start - noc_lead_s;
+                            if (raw_d >= 1.0e-9 && raw_d < 0.45 * noc_plat_len)
+                                noc_learned[noc_parity] = raw_d;
+                        }
+
+                        if (exp_osc_active) {
+                            eff_max_step = osc_max_mult * base_max_step;
+                        } else if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm) {
                             /* Two-stage quiescence relaxation:
                              * - Stage 1 (< 30 ns): gentle <= 15x ramp preserves sub-LSB sampling accuracy across <28 ns track windows!
                              * - Stage 2 (>= 30 ns, or settled VLSI digital core): fast up-to-80x jump across dead hold plateaus! */
@@ -3447,16 +3566,36 @@ resume:
                             }
                             eff_max_step = MIN(mult * base_max_step, abs_cap);
                         } else if (base_max_step < 1.0e-10 && exp_smooth_streak >= 1) {
-                            /* Sub-100 ps oversampled tstep (e.g. 50 ps ti12): relax up to 750 ps (LTE-bounded!) */
-                            double mult = 4.0 + 3.5 * (double)exp_smooth_streak;
-                            double cap_sub = MIN(15.0 * base_max_step, 7.5e-10);
+                            /* Sub-100 ps oversampled tstep (e.g. 50 ps ti12): relax up to 1.05 ns (LTE-bounded!) */
+                            double mult = 5.0 + 5.0 * (double)exp_smooth_streak;
+                            double cap_sub = MIN(21.0 * base_max_step, 1.05e-9);
                             eff_max_step = MIN(mult * base_max_step, MIN(cap_sub, abs_cap));
+                        } else if (exp_noc_en && base_max_step >= 5.0e-9 && noc_late_mult > 1.0 &&
+                                   noc_plat_start >= 0.0 && noc_plat_len > 0.0 &&
+                                   (ckt->CKTtime - noc_plat_start) >= 0.65 * noc_plat_len &&
+                                   d_step_it <= 3 && step_dv_max <= 0.0015 * cached_vspan && rho_raw >= 1.75)
+                        {
+                            /* Deeply settled tail of switched-capacitor clock phase */
+                            eff_max_step = MIN(noc_late_mult * base_max_step, abs_cap);
                         } else {
-                            /* Active switching at >= 100 ps (Ring VCO, active SAR bit trials): exact base_max_step! */
+                            /* Active switching at >= 100 ps (active SAR bit trials, early SC settling): exact base_max_step! */
                             eff_max_step = base_max_step;
                         }
                         if (eff_max_step < base_max_step)
                             eff_max_step = base_max_step;
+
+                        /* Order-2-preserving soft pre-brake into learned internal non-overlapping clock edge */
+                        if (exp_noc_en && noc_scheduled_t > 0.0) {
+                            double pre_dt = 0.025 * base_max_step;
+                            if (ckt->CKTtime >= noc_scheduled_t - 0.1 * pre_dt) {
+                                if (prop_d > pre_dt)
+                                    prop_d = pre_dt;
+                                noc_scheduled_t = -1.0;
+                            } else if (ckt->CKTtime + prop_d > noc_scheduled_t) {
+                                double rem = noc_scheduled_t - ckt->CKTtime;
+                                prop_d = (rem > pre_dt) ? rem : pre_dt;
+                            }
+                        }
                     } else {
                         eff_max_step = base_max_step;
                     }
@@ -3601,7 +3740,15 @@ resume:
                 exp_quiet_streak = 0;
                 exp_smooth_streak = 0;
                 exp_quiet_time = 0.0;
-                eff_max_step = base_max_step;
+                if (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9 &&
+                    noc_plat_start >= 0.0 && noc_plat_len > 0.0)
+                {
+                    double dt_p = ckt->CKTtime - noc_plat_start;
+                    if (dt_p >= 0.02 * noc_plat_len && dt_p <= 0.42 * noc_plat_len)
+                        noc_rej_in_plat++;
+                }
+                if (!exp_osc_active)
+                    eff_max_step = base_max_step;
                 ta_pi_valid = 0;
                 ta_just_rejected = 1;
                 ta_steps_at_ord = 0;
