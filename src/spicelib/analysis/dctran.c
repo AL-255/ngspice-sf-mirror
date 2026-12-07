@@ -2734,6 +2734,7 @@ DCtran(CKTcircuit *ckt,
     double noc_lead_s      = ta_get_env_double("NGSPICE_EXP_NOC_LEAD", 0.6e-9);
     double noc_late_mult   = ta_get_env_double("NGSPICE_EXP_NOC_LATE_MULT", 1.0);
     double noc_lte_acc     = ta_get_env_double("NGSPICE_EXP_NOC_LTE", 0.90);
+    int sc_max_iter        = ta_get_env_int("NGSPICE_SC_MAX_ITER", 32);
     int noc_in_ramp        = 0;
     int noc_phase_idx      = 0;
     int noc_parity         = 0;
@@ -4110,7 +4111,20 @@ resume:
 #if NGSPICE_OPT_GENERAL
         int d_it_before = ckt->CKTstat->STATnumIter;
 #endif
+#if NGSPICE_OPT_GENERAL
+        {
+            int eff_tr_maxit = ckt->CKTtranMaxIter;
+            if (is_exp_fast && sc_max_iter > 0 && !(ckt->CKTmode & MODEUIC) &&
+                base_max_step >= 5.0e-9 && base_max_step <= 50.0e-9 &&
+                !firsttime && ckt->CKTtime > 0.0 && sc_max_iter < eff_tr_maxit)
+            {
+                eff_tr_maxit = sc_max_iter;
+            }
+            converged = NIiter(ckt, eff_tr_maxit);
+        }
+#else
         converged = NIiter(ckt,ckt->CKTtranMaxIter);
+#endif
 #if NGSPICE_OPT_GENERAL
         int d_step_it = ckt->CKTstat->STATnumIter - d_it_before;
         ckt->CKTtaPredActive = 0;

@@ -2058,9 +2058,20 @@ mna_compile_expanded_deck(struct card *deck_head,
         }
         strset_free(&analog_scopes);
 
-        int sdm_rc_mask = 0x3C5;
+        int sdm_rc_mask = 0x7C5;
         double sdm_pass_rlim = 8.0;
-        if (is_chaotic_sdm) {
+        double sdm_dig_tau = 2.00e-12;
+        int ms_leaf_gate_en = 1;
+        uint8_t *has_sum_cc = NULL;
+        {
+            const char *env_ms_lg = getenv("NGSPICE_MS_LEAF_GATE");
+            if (env_ms_lg && *env_ms_lg)
+                ms_leaf_gate_en = atoi(env_ms_lg);
+            const char *env_dt = getenv("NGSPICE_SDM_DIG_TAU");
+            if (env_dt && *env_dt)
+                sdm_dig_tau = strtod(env_dt, NULL);
+        }
+        if (is_chaotic_sdm || (has_explicit_outputs && nt.count < 15000)) {
             const char *env_sdm_mask = getenv("NGSPICE_SDM_RC_MASK");
             if (env_sdm_mask && *env_sdm_mask)
                 sdm_rc_mask = (int)strtol(env_sdm_mask, NULL, 0);
@@ -2145,6 +2156,20 @@ mna_compile_expanded_deck(struct card *deck_head,
                             if (!nt.nodes[ns].rail_mesh && !nt.nodes[ns].is_vsrc_driven) nt.nodes[ns].is_pass_sd = 1;
                         }
                     }
+                }
+            }
+            if (is_chaotic_sdm && (sdm_rc_mask & 0x400)) {
+                has_sum_cc = (uint8_t *)calloc((size_t)nt.count, sizeof(uint8_t));
+                for (int i = 0; i < n_recs; i++) {
+                    const MnaCardRec *rec = &recs[i];
+                    if (rec->deleted || rec->kind != MC_C_PLAIN || rec->val <= 0.0) continue;
+                    int u = rec->nids[0], v = rec->nids[1];
+                    if (nt.nodes[u].is_sum_node || nt.nodes[u].is_mim_node ||
+                        nt.nodes[u].is_pass_sd || nt.nodes[u].is_analog_sd)
+                        has_sum_cc[v] = 1;
+                    if (nt.nodes[v].is_sum_node || nt.nodes[v].is_mim_node ||
+                        nt.nodes[v].is_pass_sd || nt.nodes[v].is_analog_sd)
+                        has_sum_cc[u] = 1;
                 }
             }
         }
@@ -2265,7 +2290,9 @@ mna_compile_expanded_deck(struct card *deck_head,
                             if (touch_dum_g) {
                                 if (sdm_rc_mask & 0x08) { r_lim = 600.0; tau_lim = 0.40e-12; }
                             } else {
-                                if (sdm_rc_mask & 0x04) { r_lim = 1200.0; tau_lim = 0.50e-12; }
+                                int cc_sum = has_sum_cc && (has_sum_cc[ru] || has_sum_cc[rv]);
+                                if ((sdm_rc_mask & 0x400) && !cc_sum) { r_lim = 1200.0; tau_lim = sdm_dig_tau; }
+                                else if (sdm_rc_mask & 0x04) { r_lim = 1200.0; tau_lim = 0.50e-12; }
                             }
                         } else if (touch_pass) {
                             if (touch_sum) {
@@ -2298,7 +2325,7 @@ mna_compile_expanded_deck(struct card *deck_head,
                     double tu = (ru == 0 || nt.nodes[ru].is_vsrc_driven) ? 0.0 : nt.nodes[ru].tau_acc;
                     double tv = (rv == 0 || nt.nodes[rv].is_vsrc_driven) ? 0.0 : nt.nodes[rv].tau_acc;
                     double t_new;
-                    if (is_chaotic_sdm) {
+                    if (!is_large_digital) {
                         /* Star-tree Elmore branch delay: merging leaf into hub takes max(t_hub, t_leaf + r*c_leaf) */
                         if (cu <= cv) {
                             double tb = tu + edges[ei].r * cu;
@@ -2315,6 +2342,8 @@ mna_compile_expanded_deck(struct card *deck_head,
                         continue;
 
                     int root = nodetab_union(&nt, ru, rv);
+                    if (has_sum_cc && (has_sum_cc[ru] || has_sum_cc[rv]))
+                        has_sum_cc[root] = 1;
                     if (root != 0 && !nt.nodes[root].is_vsrc_driven)
                         nt.nodes[root].tau_acc = t_new;
                     st.fast_rc_nodes_contracted++;
@@ -2324,6 +2353,7 @@ mna_compile_expanded_deck(struct card *deck_head,
                     break;
             }
             free(edges);
+            free(has_sum_cc);
 
             /* Refresh terminal roots after fastRC & prune contracted self-loops */
             for (int i = 0; i < n_recs; i++) {
@@ -2344,7 +2374,7 @@ mna_compile_expanded_deck(struct card *deck_head,
             }
 
             /* 0x80|0x100|0x200: Exact Symmetric Equipotential Sibling Leaf-Gate Union (R/k || k*C || m=k FET) */
-            if (is_chaotic_sdm && (sdm_rc_mask & 0x380)) {
+            if ((is_chaotic_sdm || (ms_leaf_gate_en && !is_large_digital)) && (sdm_rc_mask & 0x380)) {
                 int *lg_rpar = (int *)malloc((size_t)nt.count * sizeof(int));
                 double *lg_gsum = (double *)calloc((size_t)nt.count, sizeof(double));
                 double *lg_cpar = (double *)calloc((size_t)nt.count, sizeof(double));
