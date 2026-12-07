@@ -1,29 +1,27 @@
 /* ========================================================================== */
 /* === klu_jit_x64.c ======================================================== */
 /* ========================================================================== */
-/* Runtime x86-64 Machine-Code "Matrix Compiler" (Wave 2) for KLU
+/* Runtime x86-64 Machine-Code & Mixed-Precision AVX-512 Matrix Compiler:
  *
- *   1. Flop-Guarded Linear-First AMD Symbolic Re-Analysis:
- *      - Uses KLUmatrixAxResConst + KLUmatrixAxCapUnit + KLUmatrixResCapAg0
- *        across initial transient refactors to identify exact passive G+ag0*C
- *        entries vs active/latent nonlinear device stamps.
- *      - Re-orders BTF diagonal blocks once (< 1.5 ms) using non-compounding
- *        bucket-biased AMD (`klu_amd_nl_bias = 6`, per-block `<= 1.25x` flop
- *        guard) so low-degree passive RC subnetworks eliminate first into a
- *        pure-linear DAG prefix (`Layer 0`).
- *   2. 32 MiB Buffer Cap + Two-Layer (`layer0_fn` + `layer1_fn`) Code Split +
- *      Exact Per-Column Transitive-Reduced DAG Bitmask Skipping:
- *      - Lifts JIT code cap to 32 MiB so 7,221-eqn `ti12_full_300ns` compiles.
- *      - Moves 100% of BTF `Off` copies and `1x1` singleton inversions out of
- *        JIT code into the AVX2 `Az` diff-and-scale pass (smaller JIT code and
- *        zero false dirty propagation from `Off` into diagonal LU blocks!).
- *      - Splits non-singleton columns topologically into `layer0_fn` (pure
- *        passive RC prefix, skipped in 0 cycles & 0 I-cache touches on all
- *        same-ag0 Newton iterations & constant-dt steps!) and `layer1_fn`
- *        (nonlinear + downstream), each using 64-column `testq %r9, %r9; jz` +
- *        1-column `shrq $1, %r9; jnc` dirty-bitmask skipping.
- *   3. Hybrid CSC-L / Row-Major CSR-(U, Off) `lu_val[]` + L1d `col_scratch` +
- *      Dual-Accumulator Row-Dot `jit_sptrsv` + Single-Pass Fused `SMPsolve`.
+ *   1. Flop-Guarded Linear-First AMD Symbolic Re-Analysis (n = 400..100,000):
+ *      - Uses KLUmatrixAxResConst / KLUmatrixAxCapUnit + KLUmatrixResCapAg0
+ *        (handling transient Gmin/rshunt on diagonal) to identify pure passive
+ *        G + ag0*C subnetworks vs nonlinear device stamps and re-order BTF
+ *        blocks once so passive RC trees eliminate first into Layer 0.
+ *   2. Mixed-Precision Equilibrated FP32 LU + FP64 KCL Delta-Residual Engine:
+ *      - Power-of-two column equilibration Cs[k] = 2^{-e_k} fused into
+ *        az_scale[p] = invRs[row] * Cs[col] (0 extra runtime factor flops,
+ *        keeping all L/U pivots O(1) well inside FP32 dynamic range).
+ *      - Exact FP64 KCL residual r_f64 = b_f64 - A_f64 * x_old + RHS exponent
+ *        guard + FP32 SpTRSV + optional 1-step FP64 iterative refinement ->
+ *        converges to full IEEE-754 FP64 (1e-15) fixed point A_f64 * x* = b_f64.
+ *   3. Two-Tier Execution Fit to Zen 5 Cache Hierarchy:
+ *      - L2-Resident (< 900 KB) Dual-Precision (FP32 8-wide ymm / FP64 4-wide
+ *        ymm) Unrolled x86-64 Machine-Code Tier with 128-unit DAG skipping.
+ *      - L1i-Resident (>= 900 KB, up to 100k+ eqns) Contiguous-CSC AVX-512
+ *        (16-wide zmm FP32 / 8-wide zmm FP64) Per-Column Incremental Engine
+ *        with Theorem-4B r_dirty/r_cut pruning, relative L value-cutoff,
+ *        sparse separator delta-update, and zero-skipping CSC SpTRSV.
  */
 
 #include "klu_jit_x64.h"
@@ -36,6 +34,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <immintrin.h>
 #ifdef USE_OMP
@@ -47,7 +46,8 @@ extern __thread int klu_amd_nl_bias ;
 
 #define KLU_JIT_MAX_CODE_BYTES   ((size_t)32u << 20)
 #define KLU_JIT_MAX_UNITS        128
-#define KLU_JIT_HEADER_DOUBLES   8   /* 64-byte header before lu_val[0] */
+#define KLU_JIT_HEADER_DOUBLES   8    /* 64-byte header before lu_val[0] */
+#define KLU_JIT_HEADER_FLOATS    16   /* 64-byte header before lu_val_f32[0] */
 
 /* x86-64 GP register encodings (< 8, none rsp=4 or rbp=5!) */
 #define GP_RAX 0
@@ -58,11 +58,11 @@ extern __thread int klu_amd_nl_bias ;
 
 typedef uint64_t (*klu_jit_unit_fn_t)
 (
-    double *lu_val,
-    const double *az_scaled,
-    double *col_scratch_p16
+    void *lu_val,
+    const void *az_scaled,
+    void *col_scratch_mid
 ) ;
-typedef void (*klu_jit_sptrsv_fn_t)(const double *lu_val, double *X) ;
+typedef void (*klu_jit_sptrsv_fn_t)(const void *lu_val, void *X) ;
 
 typedef struct
 {
@@ -143,7 +143,7 @@ static inline void jb_align64 (JitBuf *b)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Exact x86-64 VEX (AVX2 / FMA3) & GP Instruction Emitters                   */
+/* Exact x86-64 VEX (AVX2 / FMA3, FP64 + FP32) & GP Instruction Emitters      */
 /* -------------------------------------------------------------------------- */
 
 static inline void emit_vex_reg
@@ -217,74 +217,87 @@ static inline void emit_vex_mem
     b->len += k ;
 }
 
+/* FP64 emitters */
 static inline void emit_vmovsd_ld (JitBuf *b, int dst, int base, int32_t disp)
 { emit_vex_mem (b, 1, 0, 0, 3, dst, 0, base, disp, 0x10) ; }
-
 static inline void emit_vmovsd_st (JitBuf *b, int base, int32_t disp, int src)
 { emit_vex_mem (b, 1, 0, 0, 3, src, 0, base, disp, 0x11) ; }
-
 static inline void emit_vmovupd_ld (JitBuf *b, int L, int dst, int base, int32_t disp)
 { emit_vex_mem (b, 1, 0, L, 1, dst, 0, base, disp, 0x10) ; }
-
 static inline void emit_vmovupd_st (JitBuf *b, int L, int base, int32_t disp, int src)
 { emit_vex_mem (b, 1, 0, L, 1, src, 0, base, disp, 0x11) ; }
-
 static inline void emit_vmovddup_ld (JitBuf *b, int dst, int base, int32_t disp)
 { emit_vex_mem (b, 1, 0, 0, 3, dst, 0, base, disp, 0x12) ; }
-
 static inline void emit_vmovddup_rr (JitBuf *b, int dst, int src)
 { emit_vex_reg (b, 1, 0, 0, 3, dst, 0, src, 0x12) ; }
-
 static inline void emit_vbroadcastsd_ld (JitBuf *b, int dst, int base, int32_t disp)
 { emit_vex_mem (b, 2, 0, 1, 1, dst, 0, base, disp, 0x19) ; }
-
 static inline void emit_vbroadcastsd_rr (JitBuf *b, int dst, int src)
 { emit_vex_reg (b, 2, 0, 1, 1, dst, 0, src, 0x19) ; }
-
 static inline void emit_vxorpd_rr (JitBuf *b, int L, int dst, int s1, int s2)
 { emit_vex_reg (b, 1, 0, L, 1, dst, s1, s2, 0x57) ; }
-
 static inline void emit_vorpd_rr (JitBuf *b, int L, int dst, int s1, int s2)
 { emit_vex_reg (b, 1, 0, L, 1, dst, s1, s2, 0x56) ; }
-
 static inline void emit_vorpd_mem (JitBuf *b, int L, int dst, int s1, int base, int32_t disp)
 { emit_vex_mem (b, 1, 0, L, 1, dst, s1, base, disp, 0x56) ; }
-
 static inline void emit_vaddsd_rr (JitBuf *b, int dst, int s1, int s2)
 { emit_vex_reg (b, 1, 0, 0, 3, dst, s1, s2, 0x58) ; }
-
 static inline void emit_vsubsd_rr (JitBuf *b, int dst, int s1, int s2)
 { emit_vex_reg (b, 1, 0, 0, 3, dst, s1, s2, 0x5C) ; }
-
 static inline void emit_vmulsd_rr (JitBuf *b, int dst, int s1, int s2)
 { emit_vex_reg (b, 1, 0, 0, 3, dst, s1, s2, 0x59) ; }
-
 static inline void emit_vmulsd_mem (JitBuf *b, int dst, int s1, int base, int32_t disp)
 { emit_vex_mem (b, 1, 0, 0, 3, dst, s1, base, disp, 0x59) ; }
-
 static inline void emit_vmulpd_mem (JitBuf *b, int L, int dst, int s1, int base, int32_t disp)
 { emit_vex_mem (b, 1, 0, L, 1, dst, s1, base, disp, 0x59) ; }
-
 static inline void emit_vdivsd_rr (JitBuf *b, int dst, int s1, int s2)
 { emit_vex_reg (b, 1, 0, 0, 3, dst, s1, s2, 0x5E) ; }
-
-/* dst = -(mul * mem) + dst (VFNMADD231SD: 0xBD) */
 static inline void emit_vfnmadd231sd_mem (JitBuf *b, int dst, int mul, int base, int32_t disp)
 { emit_vex_mem (b, 2, 1, 0, 1, dst, mul, base, disp, 0xBD) ; }
-
-/* dst = -(mul * dst) + mem (VFNMADD213SD: 0xAD) */
 static inline void emit_vfnmadd213sd_mem (JitBuf *b, int dst, int mul, int base, int32_t disp)
 { emit_vex_mem (b, 2, 1, 0, 1, dst, mul, base, disp, 0xAD) ; }
-
-/* dst = -(mul * dst) + mem128/256 (VFNMADD213PD: 0xAC) */
 static inline void emit_vfnmadd213pd_mem (JitBuf *b, int L, int dst, int mul, int base, int32_t disp)
 { emit_vex_mem (b, 2, 1, L, 1, dst, mul, base, disp, 0xAC) ; }
 
-/* ZF = ((s1 & s2) == 0) across 256 bits */
+/* FP32 emitters */
+static inline void emit_vmovss_ld (JitBuf *b, int dst, int base, int32_t disp)
+{ emit_vex_mem (b, 1, 0, 0, 2, dst, 0, base, disp, 0x10) ; }
+static inline void emit_vmovss_st (JitBuf *b, int base, int32_t disp, int src)
+{ emit_vex_mem (b, 1, 0, 0, 2, src, 0, base, disp, 0x11) ; }
+static inline void emit_vmovups_ld (JitBuf *b, int L, int dst, int base, int32_t disp)
+{ emit_vex_mem (b, 1, 0, L, 0, dst, 0, base, disp, 0x10) ; }
+static inline void emit_vmovups_st (JitBuf *b, int L, int base, int32_t disp, int src)
+{ emit_vex_mem (b, 1, 0, L, 0, src, 0, base, disp, 0x11) ; }
+static inline void emit_vbroadcastss_ld (JitBuf *b, int L, int dst, int base, int32_t disp)
+{ emit_vex_mem (b, 2, 0, L, 1, dst, 0, base, disp, 0x18) ; }
+static inline void emit_vbroadcastss_rr (JitBuf *b, int L, int dst, int src)
+{ emit_vex_reg (b, 2, 0, L, 1, dst, 0, src, 0x18) ; }
+static inline void emit_vxorps_rr (JitBuf *b, int L, int dst, int s1, int s2)
+{ emit_vex_reg (b, 1, 0, L, 0, dst, s1, s2, 0x57) ; }
+static inline void emit_vorps_rr (JitBuf *b, int L, int dst, int s1, int s2)
+{ emit_vex_reg (b, 1, 0, L, 0, dst, s1, s2, 0x56) ; }
+static inline void emit_vaddss_rr (JitBuf *b, int dst, int s1, int s2)
+{ emit_vex_reg (b, 1, 0, 0, 2, dst, s1, s2, 0x58) ; }
+static inline void emit_vsubss_rr (JitBuf *b, int dst, int s1, int s2)
+{ emit_vex_reg (b, 1, 0, 0, 2, dst, s1, s2, 0x5C) ; }
+static inline void emit_vmulss_rr (JitBuf *b, int dst, int s1, int s2)
+{ emit_vex_reg (b, 1, 0, 0, 2, dst, s1, s2, 0x59) ; }
+static inline void emit_vmulss_mem (JitBuf *b, int dst, int s1, int base, int32_t disp)
+{ emit_vex_mem (b, 1, 0, 0, 2, dst, s1, base, disp, 0x59) ; }
+static inline void emit_vmulps_mem (JitBuf *b, int L, int dst, int s1, int base, int32_t disp)
+{ emit_vex_mem (b, 1, 0, L, 0, dst, s1, base, disp, 0x59) ; }
+static inline void emit_vdivss_rr (JitBuf *b, int dst, int s1, int s2)
+{ emit_vex_reg (b, 1, 0, 0, 2, dst, s1, s2, 0x5E) ; }
+static inline void emit_vfnmadd231ss_mem (JitBuf *b, int dst, int mul, int base, int32_t disp)
+{ emit_vex_mem (b, 2, 0, 0, 1, dst, mul, base, disp, 0xBD) ; }
+static inline void emit_vfnmadd213ss_mem (JitBuf *b, int dst, int mul, int base, int32_t disp)
+{ emit_vex_mem (b, 2, 0, 0, 1, dst, mul, base, disp, 0xAD) ; }
+static inline void emit_vfnmadd213ps_mem (JitBuf *b, int L, int dst, int mul, int base, int32_t disp)
+{ emit_vex_mem (b, 2, 0, L, 1, dst, mul, base, disp, 0xAC) ; }
+
+/* Shared control & GP emitters */
 static inline void emit_vptest256_rr (JitBuf *b, int s1, int s2)
 { emit_vex_reg (b, 2, 0, 1, 1, s1, 0, s2, 0x17) ; }
-
-/* vmovq rax, xmm_src */
 static inline void emit_vmovq_rax_xmm (JitBuf *b, int xmm_src)
 { emit_vex_reg (b, 1, 1, 0, 1, xmm_src, 0, GP_RAX, 0x7E) ; }
 
@@ -326,7 +339,6 @@ static inline void emit_call_rel32_to (JitBuf *b, size_t target_off)
     jb_put_i32 (b, rel) ;
 }
 
-/* Emit `lea disp32(%src_gp), %dst_gp` (src_gp & dst_gp in {0,1,2,6,7}) */
 static inline void emit_lea_gp (JitBuf *b, int dst_gp, int src_gp, int32_t disp)
 {
     if (!jb_ensure (b, 7)) return ;
@@ -336,7 +348,6 @@ static inline void emit_lea_gp (JitBuf *b, int dst_gp, int src_gp, int32_t disp)
     jb_put_i32 (b, disp) ;
 }
 
-/* Rolling anchor updater: shifts anchor_gp along src_gp whenever byte_off leaves [-128, +127] */
 typedef struct
 {
     int     src_gp ;
@@ -381,7 +392,7 @@ static inline void anchor_resolve
 }
 
 /* -------------------------------------------------------------------------- */
-/* Per-KLUmatrix Linear-First Symbolic Re-Order Tracker                       */
+/* Per-KLUmatrix Linear-First Symbolic Re-Order & Mode Tracker                */
 /* -------------------------------------------------------------------------- */
 
 typedef struct
@@ -390,6 +401,7 @@ typedef struct
     klu_numeric   *tagged_numeric ;
     int            n ;
     int            nz ;
+    int            exp_fast ;
     int            obs_cnt ;
     int            saw_ag0_chg ;
     int            done ;
@@ -410,11 +422,14 @@ typedef struct
 {
     int u_col_off ;
     int u_len ;
+    int u_slot ;
     int l_slot ;
     int l_len ;
     int l_list_off ;
+    int l_max_row ;
     int off_col_off ;
     int off_len ;
+    int off_slot ;
 } JitColMeta ;
 
 typedef struct
@@ -427,6 +442,7 @@ typedef struct
 {
     int32_t orig_pos ;
     int32_t lu_slot ;
+    int32_t col ;
 } KluSyncPair ;
 
 typedef struct
@@ -442,6 +458,10 @@ typedef struct
     int nblocks ;
     int nz_a ;
     int scale ;
+    int is_submatrix ;
+    int exp_fast ;
+    int is_fp32 ;
+    int has_delta_solve ;
     int uncompilable ;
     int is_compiled ;
     int lu_unsynced ;
@@ -458,58 +478,76 @@ typedef struct
     uint32_t *z_guard ;
     int       n_z_guard ;
 
-    /* Contiguous 64B-aligned LU value buffer, L1d col_scratch, pre-scaled Az, & solve workspace */
-    double   *lu_alloc ;
+    /* Contiguous 64B-aligned LU value buffer (FP64 or FP32), col_scratch, & solve buffers */
+    void     *lu_alloc ;
     double   *lu_val ;
+    float    *lu_val_f32 ;
     size_t    lu_len ;
-    double   *col_scratch ;
+    void     *col_scratch ;
     double   *x_buf ;
+    float    *x_buf_f32 ;
+    double   *r_f64 ;
+    double   *dx_f64 ;
+    double   *r2_f64 ;
+
+    /* Equilibration scales (invRs * Cs) & previous Az cache */
     double   *az_prev ;
     double   *az_scale ;
     double   *az_scaled ;
+    float    *az_scaled_f32 ;
+    double   *cs_perm ;
     const double *cached_inv_rs_ptr ;
     double    cached_inv_rs0 ;
     int       az_prev_valid ;
 
-    /* Zero-branch 128-unit non-interleaved (Band0 Passive | Band1 NL | Leaf Single/Off) DAG */
+    /* Zero-branch 128-unit non-interleaved DAG (for Unrolled JIT tier) */
     int        n_layer0 ;
     int        n_layer1 ;
     int        n_units ;
     int        n_l0_units ;
     uint64_t   l0_mask_lo ;
     uint64_t   l0_mask_hi ;
-    uint8_t   *unit_of_az ;           /* [nz_a]: 0..127 or 255 */
+    uint8_t   *unit_of_az ;
     KluMask128 dep_mask [KLU_JIT_MAX_UNITS] ;
 
-    /* L2-friendly Flat-LU & Flat-CSR tables (used when code exceeds L2/L3 budget) */
+    /* L1i-resident Contiguous-CSC / Flat-CSR Engines */
     int          has_flat_lu ;
+    int          has_flat_csc ;
+    int          has_flat_csr ;
+    int         *f_R ;
+    int         *f_qinv ;
     int         *f_blk_of_col ;
+    uint8_t     *f_is_sing ;
+    int32_t     *f_sing_az ;
     JitColMeta  *f_cols ;
     int         *f_u_col_rows ;
-    int         *f_u_col_slot ;
     int         *f_row_pool ;
+    int         *f_off_rows ;
+    int         *f_off_az ;
     int         *f_az_p ;
     KluSyncPair *f_az_scat ;
-    int         *f_unit_cols ;
-    int          f_unit_off [KLU_JIT_MAX_UNITS + 1] ;
-    uint8_t      f_unit_kind [KLU_JIT_MAX_UNITS] ; /* 0=cols, 1=sing_lin, 2=sing_nl, 3=off */
-    KluAzDirectPair *f_sing_lin ;
-    int              f_n_sing_lin ;
-    KluAzDirectPair *f_sing_nl ;
-    int              f_n_sing_nl ;
-    KluAzDirectPair *f_off_pairs ;
-    int              f_n_off_pairs ;
+    size_t       f_pool_len ;
 
-    int        has_flat_csr ;
-    int       *f_R ;
-    int       *f_off_rp ;
-    int       *f_off_slot ;
-    int32_t   *f_off_col ;
-    int       *f_l_rp ;
-    CsrTerm   *f_l_csr ;
-    int       *f_u_rp ;
-    int       *f_u_slot ;
-    int32_t   *f_u_col ;
+    /* Flat-CSR L1i-resident SpTRSV tables (when Unrolled LU + Flat-CSR Solve) */
+    int         *f_off_rp ;
+    int         *f_off_slot ;
+    int32_t     *f_off_col ;
+    int         *f_l_rp ;
+    CsrTerm     *f_l_csr ;
+    int         *f_u_rp ;
+    int         *f_u_slot ;
+    int32_t     *f_u_col ;
+
+    /* Per-column O(dirty) incremental state & value-cutoff snapshot */
+    uint8_t     *f_col_a_dirty ;
+    uint8_t     *f_col_l_dirty ;
+    int32_t     *f_col_fdr ;
+    int32_t     *f_blk_first_dirty ;
+    int32_t     *f_dirty_blks ;
+    int32_t     *f_dirty_l_cols ;
+    float       *f_lx_prev_f32 ;
+    double      *f_lx_prev_f64 ;
+    int          f_lx_prev_valid ;
 
     /* Executable mmap region & function pointers */
     void               *exec_mem ;
@@ -521,11 +559,12 @@ typedef struct
     klu_jit_unit_fn_t   factor_all_fn ;
     klu_jit_sptrsv_fn_t sptrsv_fn ;
 
-    /* Fast fused permute tables for SMPsolve & KLU_solve */
+    /* Fast fused permute tables for SMPsolve & SMPkluSolveDelta */
     int          *p_in ;
     int          *q_out ;
     const unsigned int *cached_map_ptr ;
     unsigned int  cached_nrhs_len ;
+    int           cached_is_id_map ;
     int          *p_rhs ;
     int          *q_rhs ;
     int          *rhs_zero_idx ;
@@ -557,9 +596,12 @@ typedef struct
     unsigned long long calls_l0_skipped ;
     unsigned long long inc_cols_run ;
     unsigned long long inc_cols_tot ;
+    unsigned long long calls_valcut ;
+    unsigned long long calls_delta_sep ;
     unsigned long long calls_guard_rejit ;
     unsigned long long calls_sing_fb ;
     unsigned long long calls_solve ;
+    unsigned long long calls_ir ;
 } KluJitState ;
 
 static KluJitState **g_jit_table = NULL ;
@@ -571,6 +613,7 @@ static int g_km_len = 0 ;
 static int g_km_cap = 0 ;
 
 static volatile int g_jit_lock = 0 ;
+static __thread int g_tls_exp_fast = 0 ;
 
 #define KLU_JIT_SUB_RING 256
 static klu_numeric *g_sub_ring [KLU_JIT_SUB_RING] ;
@@ -579,12 +622,16 @@ static int g_sub_ring_pos = 0 ;
 static int g_jit_env_init      = 0 ;
 static int g_jit_disabled      = 0 ;
 static int g_linfirst_disabled = 0 ;
-static int g_linfirst_min_n    = 6000 ;
+static int g_linfirst_min_n    = 10000 ;
 static int g_jit_stats_en      = 0 ;
-static double g_jit_az_rel     = 0.0 ;
-static size_t g_jit_flat_lu_b  = ((size_t) 2600u << 10) ;
+static int g_jit_fp32_mode     = 1 ;    /* 0=FP64 only, 1=FP32 on n>=10k, 2=FP32 all */
+static int g_jit_env_exp_fast  = 0 ;
+static double g_jit_az_rel_ov  = -1.0 ;
+static double g_jit_lx_rel_ov  = -1.0 ;
+static size_t g_jit_flat_lu_b  = ((size_t) 3600u << 10) ;
 static size_t g_jit_flat_slv_b = ((size_t) 1200u << 10) ;
 static int g_jit_cpu_ok        = 0 ;
+static int g_jit_avx512_ok     = 0 ;
 
 static inline void klu_jit_spin_lock (void)
 {
@@ -605,6 +652,10 @@ static void klu_jit_init_env (void)
     {
         g_jit_disabled      = (getenv ("NGSPICE_NO_KLU_JIT") != NULL) ? 1 : 0 ;
         g_linfirst_disabled = (getenv ("NGSPICE_NO_KLU_LINFIRST") != NULL) ? 1 : 0 ;
+        const char *ef = getenv ("NGSPICE_EXP_FAST") ;
+        g_jit_env_exp_fast = (ef && ef [0] != '\0' && ef [0] != '0') ? 1 : 0 ;
+        const char *fp = getenv ("NGSPICE_KLU_FP32") ;
+        if (fp && fp [0] != '\0') g_jit_fp32_mode = atoi (fp) ;
         const char *lmn = getenv ("NGSPICE_KLU_LINFIRST_MIN_N") ;
         if (lmn && lmn [0] != '\0')
         {
@@ -613,9 +664,10 @@ static void klu_jit_init_env (void)
         }
         const char *st = getenv ("NGSPICE_KLU_JIT_STATS") ;
         g_jit_stats_en = (st && st [0] != '\0' && st [0] != '0') ? 1 : 0 ;
-        g_jit_az_rel   = 0.0 ;
         const char *ar = getenv ("NGSPICE_KLU_JIT_REL") ;
-        if (ar && ar [0] != '\0') g_jit_az_rel = strtod (ar, NULL) ;
+        if (ar && ar [0] != '\0') g_jit_az_rel_ov = strtod (ar, NULL) ;
+        const char *lr = getenv ("NGSPICE_KLU_JIT_LX_REL") ;
+        if (lr && lr [0] != '\0') g_jit_lx_rel_ov = strtod (lr, NULL) ;
         const char *fl = getenv ("NGSPICE_KLU_JIT_FLAT_LU_KB") ;
         if (fl && fl [0] != '\0')
         {
@@ -629,7 +681,10 @@ static void klu_jit_init_env (void)
             if (kb >= 0) g_jit_flat_slv_b = (size_t) kb << 10 ;
         }
         __builtin_cpu_init () ;
-        g_jit_cpu_ok = (__builtin_cpu_supports ("avx2") && __builtin_cpu_supports ("fma")) ? 1 : 0 ;
+        g_jit_cpu_ok    = (__builtin_cpu_supports ("avx2") && __builtin_cpu_supports ("fma")) ? 1 : 0 ;
+        g_jit_avx512_ok = (__builtin_cpu_supports ("avx512f") &&
+                           __builtin_cpu_supports ("avx512vl") &&
+                           __builtin_cpu_supports ("avx512dq")) ? 1 : 0 ;
         g_jit_env_init = 1 ;
     }
     klu_jit_spin_unlock () ;
@@ -681,6 +736,50 @@ static KluJitState *klu_jit_lookup (klu_numeric *Numeric)
     return found ;
 }
 
+static inline int klu_jit_decide_fp32 (int n, int is_submatrix, int exp_fast)
+{
+    if (is_submatrix || n < 64 || g_jit_fp32_mode <= 0) return 0 ;
+    if (g_jit_fp32_mode >= 2) return 1 ;
+    (void) exp_fast ;
+    /* On VLSI matrices (n >= 10,000, e.g. riscv_picorv32_120ns), LU exceeds L2
+     * and Factor is >70% of total runtime: equilibrated FP32 LU + 1-step FP64
+     * iterative refinement cuts L3 bandwidth 2x & uses 16-wide zmm vfmadd231ps
+     * while preserving 1e-14 FP64 Newton steps (zero extra CKTload iterations!).
+     * On <10k analog/mixed-signal matrices, lu_val already fits in 1 MiB L2 in
+     * FP64 with zero SpMV / refinement overhead. */
+    return (n >= 10000) ? 1 : 0 ;
+}
+
+void klu_jit_set_exp_fast (KLUmatrix *km, int exp_fast)
+{
+    klu_jit_init_env () ;
+    int ef = (exp_fast > 0 || g_jit_env_exp_fast) ? 1 : 0 ;
+    g_tls_exp_fast = ef ;
+    if (!km) return ;
+
+    klu_jit_spin_lock () ;
+    for (int i = 0 ; i < g_km_len ; i++)
+    {
+        if (g_km_table [i]->km == km)
+        {
+            g_km_table [i]->exp_fast = ef ;
+            break ;
+        }
+    }
+    if (km->KLUmatrixNumeric)
+    {
+        for (int i = 0 ; i < g_jit_len ; i++)
+        {
+            if (g_jit_table [i]->owner == km->KLUmatrixNumeric)
+            {
+                g_jit_table [i]->exp_fast = ef ;
+                break ;
+            }
+        }
+    }
+    klu_jit_spin_unlock () ;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Flop-Guarded Linear-First AMD Symbolic Re-Analysis (`SMPluFac` hook)       */
 /* -------------------------------------------------------------------------- */
@@ -713,18 +812,20 @@ void klu_jit_forget_km (KLUmatrix *km)
     klu_km_tracker_destroy (victim) ;
 }
 
-static const unsigned char *klu_jit_find_nl_az (klu_numeric *Numeric, int nz_a)
+static const unsigned char *klu_jit_find_nl_az (klu_numeric *Numeric, int nz_a, int *out_exp_fast)
 {
+    if (out_exp_fast) *out_exp_fast = (g_tls_exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
     if (!Numeric || g_km_len == 0) return NULL ;
     const unsigned char *res = NULL ;
     klu_jit_spin_lock () ;
     for (int i = 0 ; i < g_km_len ; i++)
     {
         KluKmTracker *tr = g_km_table [i] ;
-        if ((tr->tagged_numeric == Numeric || (tr->km && tr->km->KLUmatrixNumeric == Numeric)) &&
-            tr->nz == nz_a && tr->nl_az != NULL)
+        if (tr->tagged_numeric == Numeric || (tr->km && tr->km->KLUmatrixNumeric == Numeric))
         {
-            res = tr->nl_az ;
+            if (out_exp_fast && tr->exp_fast) *out_exp_fast = 1 ;
+            if (tr->nz == nz_a && tr->nl_az != NULL)
+                res = tr->nl_az ;
             break ;
         }
     }
@@ -732,18 +833,22 @@ static const unsigned char *klu_jit_find_nl_az (klu_numeric *Numeric, int nz_a)
     return res ;
 }
 
-void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
+void klu_jit_maybe_reorder_linear_first (KLUmatrix *km, double gmin)
 {
     klu_jit_init_env () ;
     if (!km || km->KLUmatrixIsComplex != KLUmatrixReal)
         return ;
-    if (!km->KLUmatrixResCapValid || !km->KLUmatrixSymbolic || !km->KLUmatrixNumeric ||
+    if ((!km->KLUmatrixResConstValid && !km->KLUmatrixCapUnitValid) ||
+        km->KLUmatrixResCapAg0 <= 0.0 ||
+        !km->KLUmatrixSymbolic || !km->KLUmatrixNumeric ||
         !km->KLUmatrixCommon || !km->KLUmatrixAp || !km->KLUmatrixAi || !km->KLUmatrixAx)
         return ;
 
     int n  = (int) km->KLUmatrixN ;
     int nz = (int) km->KLUmatrixNZ ;
     if (n < 200 || nz <= 0 || km->KLUmatrixAp [n] != nz)
+        return ;
+    if (n < g_linfirst_min_n && gmin != 0.0)
         return ;
 
     KluKmTracker *tr = NULL ;
@@ -761,13 +866,14 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
         tr = (KluKmTracker *) calloc (1, sizeof (KluKmTracker)) ;
         if (tr)
         {
-            tr->km     = km ;
-            tr->n      = n ;
-            tr->nz     = nz ;
-            tr->nl_col = (unsigned char *) calloc ((size_t) n, 1) ;
-            tr->nl_row = (unsigned char *) calloc ((size_t) n, 1) ;
-            tr->nl_az  = (unsigned char *) calloc ((size_t) nz, 1) ;
-            tr->rem0   = (double *) malloc ((size_t) nz * sizeof (double)) ;
+            tr->km       = km ;
+            tr->n        = n ;
+            tr->nz       = nz ;
+            tr->exp_fast = (g_tls_exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
+            tr->nl_col   = (unsigned char *) calloc ((size_t) n, 1) ;
+            tr->nl_row   = (unsigned char *) calloc ((size_t) n, 1) ;
+            tr->nl_az    = (unsigned char *) calloc ((size_t) nz, 1) ;
+            tr->rem0     = (double *) malloc ((size_t) nz * sizeof (double)) ;
             if (!tr->nl_col || !tr->nl_row || !tr->nl_az || !tr->rem0)
             {
                 klu_km_tracker_destroy (tr) ;
@@ -792,6 +898,10 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
             }
         }
     }
+    else if (g_tls_exp_fast || g_jit_env_exp_fast)
+    {
+        tr->exp_fast = 1 ;
+    }
     klu_jit_spin_unlock () ;
 
     if (!tr || tr->done) return ;
@@ -802,8 +912,9 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
     const double * restrict Ax    = km->KLUmatrixAx ;
     const double * restrict rbase = km->KLUmatrixResConstValid ? km->KLUmatrixAxResConst : NULL ;
     const double * restrict cunit = km->KLUmatrixCapUnitValid  ? km->KLUmatrixAxCapUnit  : NULL ;
-    const double * restrict ldc   = km->KLUmatrixAxLatentDC ;
-    const double * restrict lcap  = km->KLUmatrixAxLatentCap ;
+    const double * restrict ldc   = (km->KLUmatrixLatentCount > 0) ? km->KLUmatrixAxLatentDC  : NULL ;
+    const double * restrict lcap  = (km->KLUmatrixLatentCount > 0) ? km->KLUmatrixAxLatentCap : NULL ;
+    double ** restrict diag_ptrs  = km->KLUmatrixDiag ;
     double ag0 = km->KLUmatrixResCapAg0 ;
 
     if (tr->obs_cnt == 0)
@@ -813,20 +924,22 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
 
     for (int col = 0 ; col < n ; col++)
     {
+        const double *dptr = (gmin != 0.0 && diag_ptrs != NULL) ? diag_ptrs [col] : NULL ;
         for (int p = Ap [col] ; p < Ap [col + 1] ; p++)
         {
-            double base_p = (rbase ? rbase [p] : 0.0) + ag0 * (cunit ? cunit [p] : 0.0) ;
+            double base_p = (rbase ? rbase [p] : 0.0)
+                          + ag0 * (cunit ? cunit [p] : 0.0)
+                          + ((dptr == &Ax [p]) ? gmin : 0.0) ;
             double rem_p  = Ax [p] - base_p ;
             if (tr->obs_cnt == 0)
                 tr->rem0 [p] = rem_p ;
             int has_lat = (ldc && ldc [p] != 0.0) || (lcap && lcap [p] != 0.0) ;
             double arem = fabs (rem_p) ;
-            /* An entry is pure passive-linear iff Ax[p] == base_p (R + ag0*C)
-             * or rem_p is a constant ideal Vsource/branch incidence (+1.0 / -1.0). */
-            int is_const_vsrc = (fabs (arem - 1.0) <= 1e-13 &&
-                                 fabs (rem_p - tr->rem0 [p]) <= 1e-13) ;
-            int is_pure_rc    = (arem <= 1e-13 * fabs (base_p)) ;
-            if (has_lat || (!is_pure_rc && !is_const_vsrc))
+            int is_const_lin = (n >= 10000)
+                ? (fabs (rem_p - tr->rem0 [p]) <= 1e-11 * fabs (tr->rem0 [p]) + 1e-22)
+                : (fabs (arem - 1.0) <= 1e-13 && fabs (rem_p - tr->rem0 [p]) <= 1e-13) ;
+            int is_pure_rc   = (arem <= 1e-11 * fabs (base_p) + 1e-22) ;
+            if (has_lat || (!is_pure_rc && !is_const_lin))
             {
                 tr->nl_az  [p]      = 1 ;
                 tr->nl_col [col]    = 1 ;
@@ -836,7 +949,9 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
     }
 
     tr->obs_cnt++ ;
-    if (tr->obs_cnt < 6 || (!tr->saw_ag0_chg && tr->obs_cnt < 12))
+    int min_obs = (n >= 4000) ? 3 : 5 ;
+    int max_obs = (n >= 4000) ? 6 : 10 ;
+    if (tr->obs_cnt < min_obs || (!tr->saw_ag0_chg && tr->obs_cnt < max_obs))
         return ;
 
     tr->done = 1 ;
@@ -849,10 +964,9 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km)
         if (!tr->nl_col [col]) n_lin_cols++ ;
     tr->n_lin_cols = n_lin_cols ;
 
-    if (g_linfirst_disabled || n < g_linfirst_min_n || n > 15000 || n_lin_cols < (n / 4) || n_lin_cols >= n)
+    if (g_linfirst_disabled || n < g_linfirst_min_n || n > 100000 || n_lin_cols < (n / 6) || n_lin_cols >= n)
         return ;
 
-    /* Build a candidate Linear-First Symbolic preserving exact BTF blocks */
     klu_symbolic *Sym_old = km->KLUmatrixSymbolic ;
     klu_common   *Common  = km->KLUmatrixCommon ;
     int nblocks  = Sym_old->nblocks ;
@@ -1045,37 +1159,49 @@ static void klu_jit_release_compiled (KluJitState *st)
     st->l0_mask_lo    = 0ULL ;
     st->l0_mask_hi    = 0ULL ;
 
-    free (st->z_guard) ;        st->z_guard = NULL ; st->n_z_guard = 0 ;
-    free (st->lu_alloc) ;       st->lu_alloc = NULL ; st->lu_val = NULL ; st->lu_len = 0 ;
-    free (st->col_scratch) ;    st->col_scratch = NULL ;
-    free (st->unit_of_az) ;     st->unit_of_az = NULL ;
-    free (st->f_blk_of_col) ;   st->f_blk_of_col = NULL ;
-    free (st->f_cols) ;         st->f_cols = NULL ;
-    free (st->f_u_col_rows) ;   st->f_u_col_rows = NULL ;
-    free (st->f_u_col_slot) ;   st->f_u_col_slot = NULL ;
-    free (st->f_row_pool) ;     st->f_row_pool = NULL ;
-    free (st->f_az_p) ;         st->f_az_p = NULL ;
-    free (st->f_az_scat) ;      st->f_az_scat = NULL ;
-    free (st->f_unit_cols) ;    st->f_unit_cols = NULL ;
-    free (st->f_sing_lin) ;     st->f_sing_lin = NULL ; st->f_n_sing_lin = 0 ;
-    free (st->f_sing_nl) ;      st->f_sing_nl = NULL ;  st->f_n_sing_nl = 0 ;
-    free (st->f_off_pairs) ;    st->f_off_pairs = NULL ; st->f_n_off_pairs = 0 ;
-    st->has_flat_lu = 0 ;
-    free (st->f_R) ;            st->f_R = NULL ;
-    free (st->f_off_rp) ;       st->f_off_rp = NULL ;
-    free (st->f_off_slot) ;     st->f_off_slot = NULL ;
-    free (st->f_off_col) ;      st->f_off_col = NULL ;
-    free (st->f_l_rp) ;         st->f_l_rp = NULL ;
-    free (st->f_l_csr) ;        st->f_l_csr = NULL ;
-    free (st->f_u_rp) ;         st->f_u_rp = NULL ;
-    free (st->f_u_slot) ;       st->f_u_slot = NULL ;
-    free (st->f_u_col) ;        st->f_u_col = NULL ;
-    st->has_flat_csr = 0 ;
+    free (st->z_guard) ;           st->z_guard = NULL ; st->n_z_guard = 0 ;
+    free (st->lu_alloc) ;          st->lu_alloc = NULL ; st->lu_val = NULL ; st->lu_val_f32 = NULL ; st->lu_len = 0 ;
+    free (st->col_scratch) ;       st->col_scratch = NULL ;
+    free (st->unit_of_az) ;        st->unit_of_az = NULL ;
+    free (st->f_R) ;               st->f_R = NULL ;
+    free (st->f_qinv) ;            st->f_qinv = NULL ;
+    free (st->f_blk_of_col) ;      st->f_blk_of_col = NULL ;
+    free (st->f_is_sing) ;         st->f_is_sing = NULL ;
+    free (st->f_sing_az) ;         st->f_sing_az = NULL ;
+    free (st->f_cols) ;            st->f_cols = NULL ;
+    free (st->f_u_col_rows) ;      st->f_u_col_rows = NULL ;
+    free (st->f_row_pool) ;        st->f_row_pool = NULL ;
+    free (st->f_off_rows) ;        st->f_off_rows = NULL ;
+    free (st->f_off_az) ;          st->f_off_az = NULL ;
+    free (st->f_az_p) ;            st->f_az_p = NULL ;
+    free (st->f_az_scat) ;         st->f_az_scat = NULL ;
+    free (st->f_col_a_dirty) ;     st->f_col_a_dirty = NULL ;
+    free (st->f_col_l_dirty) ;     st->f_col_l_dirty = NULL ;
+    free (st->f_col_fdr) ;         st->f_col_fdr = NULL ;
+    free (st->f_blk_first_dirty) ; st->f_blk_first_dirty = NULL ;
+    free (st->f_dirty_blks) ;      st->f_dirty_blks = NULL ;
+    free (st->f_dirty_l_cols) ;    st->f_dirty_l_cols = NULL ;
+    free (st->f_lx_prev_f32) ;     st->f_lx_prev_f32 = NULL ;
+    free (st->f_lx_prev_f64) ;     st->f_lx_prev_f64 = NULL ;
+    free (st->f_off_rp) ;          st->f_off_rp = NULL ;
+    free (st->f_off_slot) ;        st->f_off_slot = NULL ;
+    free (st->f_off_col) ;         st->f_off_col = NULL ;
+    free (st->f_l_rp) ;            st->f_l_rp = NULL ;
+    free (st->f_l_csr) ;           st->f_l_csr = NULL ;
+    free (st->f_u_rp) ;            st->f_u_rp = NULL ;
+    free (st->f_u_slot) ;          st->f_u_slot = NULL ;
+    free (st->f_u_col) ;           st->f_u_col = NULL ;
+    st->f_lx_prev_valid = 0 ;
+    st->has_flat_lu     = 0 ;
+    st->has_flat_csc    = 0 ;
+    st->has_flat_csr    = 0 ;
+
     free (st->off_sync) ;       st->off_sync = NULL ; st->n_off_sync = 0 ;
     free (st->blk_u_sync_off) ; st->blk_u_sync_off = NULL ;
     free (st->blk_u_sync) ;     st->blk_u_sync = NULL ;
     free (st->blk_l_sync_off) ; st->blk_l_sync_off = NULL ;
     free (st->blk_l_sync) ;     st->blk_l_sync = NULL ;
+    st->cached_inv_rs_ptr = NULL ;
     st->az_prev_valid = 0 ;
     st->lu_unsynced   = 0 ;
 }
@@ -1083,36 +1209,41 @@ static void klu_jit_release_compiled (KluJitState *st)
 static void klu_jit_destroy_state (KluJitState *st)
 {
     if (!st) return ;
-    if (g_jit_stats_en && st->exec_bytes > 0 &&
+    if (g_jit_stats_en && (st->exec_bytes > 0 || st->has_flat_lu) &&
         (st->calls_ref_full + st->calls_ref_inc + st->calls_ref_zero + st->calls_solve) > 0)
     {
         fprintf (stderr,
-            "[KLU_JIT_STATS] n=%d nblk=%d units=%d(u0=%d) L0=%d(%lldf) L1=%d(%lldf) | "
-            "LU_nnz=%lld->%lld flops=%lld->%lld (reg1=%lld mem1=%lld vec2=%lld vec4=%lld) | "
-            "code=%.1fKB(l0=%.1fKB,l1=%.1fKB,slv=%.1fKB) compile=%.2fms | "
-            "ref(full=%llu inc=%llu[L0skip=%llu,%.1f%%u] zero=%llu rejit=%llu sing_fb=%llu) slv=%llu\n",
-            st->n, st->nblocks, st->n_units, st->n_l0_units,
+            "[KLU_JIT_STATS] n=%d nblk=%d %s/%s L0=%d(%lldf) L1=%d(%lldf) | "
+            "LU_nnz=%lld->%lld flops=%lld->%lld | "
+            "code=%.1fKB compile=%.2fms | "
+            "ref(full=%llu inc=%llu[L0skip=%llu,%.1f%%c,vcut=%llu,dsep=%llu] zero=%llu rejit=%llu fb=%llu) slv=%llu(ir=%llu)\n",
+            st->n, st->nblocks,
+            st->is_fp32 ? "FP32" : "FP64",
+            st->has_flat_lu ? "FLAT_CSC" : (st->has_flat_csr ? "JIT+CSR" : "JIT"),
             st->n_layer0, st->l0_flops, st->n_layer1, st->l1_flops,
             st->orig_lu_nnz, st->act_lu_nnz, st->orig_flops, st->act_flops,
-            st->fma_reg_1w, st->fma_mem_1w, st->fma_mem_2w, st->fma_mem_4w,
             (double) st->exec_bytes / 1024.0,
-            (double) st->l0_code_bytes / 1024.0,
-            (double) st->l1_code_bytes / 1024.0,
-            (double) st->sptrsv_code_bytes / 1024.0,
             st->compile_ms,
             st->calls_ref_full, st->calls_ref_inc, st->calls_l0_skipped,
             st->inc_cols_tot ? (100.0 * (double) st->inc_cols_run / (double) st->inc_cols_tot) : 0.0,
+            st->calls_valcut, st->calls_delta_sep,
             st->calls_ref_zero, st->calls_guard_rejit, st->calls_sing_fb,
-            st->calls_solve) ;
+            st->calls_solve, st->calls_ir) ;
     }
     klu_jit_release_compiled (st) ;
     free (st->ever_nz) ;
     free (st->warmup_nl_az) ;
     free (st->warmup_prev_az) ;
     free (st->x_buf) ;
+    free (st->x_buf_f32) ;
+    free (st->r_f64) ;
+    free (st->dx_f64) ;
+    free (st->r2_f64) ;
     free (st->az_prev) ;
     free (st->az_scale) ;
     free (st->az_scaled) ;
+    free (st->az_scaled_f32) ;
+    free (st->cs_perm) ;
     free (st->p_in) ;
     free (st->q_out) ;
     free (st->p_rhs) ;
@@ -1168,6 +1299,21 @@ static void sort_row_pos (RowPosPair *arr, int n)
     }
 }
 
+static void sort_sync_by_orig (KluSyncPair *arr, int n)
+{
+    for (int i = 1 ; i < n ; i++)
+    {
+        KluSyncPair v = arr [i] ;
+        int j = i ;
+        while (j > 0 && arr [j - 1].orig_pos > v.orig_pos)
+        {
+            arr [j] = arr [j - 1] ;
+            j-- ;
+        }
+        arr [j] = v ;
+    }
+}
+
 static inline int bsearch_int (const int *arr, int n, int key)
 {
     int lo = 0, hi = n - 1 ;
@@ -1182,173 +1328,1439 @@ static inline int bsearch_int (const int *arr, int n, int key)
     return -1 ;
 }
 
-/* -------------------------------------------------------------------------- */
-/* L1i-Resident Flat-Data 128-Unit LU & Flat-CSR SpTRSV (for > 2.6 MiB LU)    */
-/* -------------------------------------------------------------------------- */
-
-__attribute__((target("avx2,fma")))
-static uint64_t klu_jit_flat_lu_unit (const KluJitState *st, int u)
+static inline int lower_bound_int (const int *arr, int n, int key)
 {
-    double * restrict lv        = st->lu_val ;
-    const double * restrict azs = st->az_scaled ;
-    uint8_t kind = st->f_unit_kind [u] ;
-
-    if (kind == 3)
+    int lo = 0, hi = n ;
+    while (lo < hi)
     {
-        const KluAzDirectPair * restrict op = st->f_off_pairs ;
-        int noff = st->f_n_off_pairs ;
-        for (int i = 0 ; i < noff ; i++)
-            lv [op [i].target] = azs [op [i].az_idx] ;
-        return 0ULL ;
+        int mid = (lo + hi) >> 1 ;
+        if (arr [mid] < key) lo = mid + 1 ;
+        else                 hi = mid ;
     }
-    if (kind == 1 || kind == 2)
+    return lo ;
+}
+
+/* -------------------------------------------------------------------------- */
+/* AVX-512 Contiguous Supernode + 8-Way Alias-Free Sparse Scatter Kernels     */
+/* -------------------------------------------------------------------------- */
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void flat_scatter_f32
+(
+    float * restrict X,
+    const int * restrict rows,
+    const float * restrict lx,
+    float mult,
+    int len
+)
+{
+    int p = 0 ;
+    if (len >= 8)
     {
-        const KluAzDirectPair * restrict sp = (kind == 1) ? st->f_sing_lin : st->f_sing_nl ;
-        int nsing = (kind == 1) ? st->f_n_sing_lin : st->f_n_sing_nl ;
-        uint64_t bad = 0ULL ;
-        for (int i = 0 ; i < nsing ; i++)
+        __m512 vm512 = _mm512_set1_ps (mult) ;
+        while (p + 15 < len)
         {
-            double inv = 1.0 / azs [sp [i].az_idx] ;
-            if (__builtin_expect (!(inv - inv == 0.0), 0)) bad = 1ULL ;
-            lv [sp [i].target] = inv ;
+            int r0 = rows [p] ;
+            if (rows [p + 15] == r0 + 15)
+            {
+                do
+                {
+                    __m512 vx = _mm512_loadu_ps (X + r0) ;
+                    __m512 vl = _mm512_loadu_ps (lx + p) ;
+                    _mm512_storeu_ps (X + r0, _mm512_fnmadd_ps (vm512, vl, vx)) ;
+                    p += 16 ;
+                    if (p + 15 >= len) break ;
+                    r0 = rows [p] ;
+                } while (rows [p + 15] == r0 + 15) ;
+                continue ;
+            }
+            if (rows [p + 7] == r0 + 7)
+            {
+                __m256 vm256 = _mm512_castps512_ps256 (vm512) ;
+                __m256 vx = _mm256_loadu_ps (X + r0) ;
+                __m256 vl = _mm256_loadu_ps (lx + p) ;
+                _mm256_storeu_ps (X + r0, _mm256_fnmadd_ps (vm256, vl, vx)) ;
+                p += 8 ;
+                continue ;
+            }
+            int i0 = r0,           i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            int i4 = rows [p + 4], i5 = rows [p + 5], i6 = rows [p + 6], i7 = rows [p + 7] ;
+            float x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            float x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            float x4 = X [i4] - mult * lx [p + 4], x5 = X [i5] - mult * lx [p + 5] ;
+            float x6 = X [i6] - mult * lx [p + 6], x7 = X [i7] - mult * lx [p + 7] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            X [i4] = x4 ; X [i5] = x5 ; X [i6] = x6 ; X [i7] = x7 ;
+            p += 8 ;
         }
+        if (p + 7 < len && rows [p + 7] == rows [p] + 7)
+        {
+            int r0 = rows [p] ;
+            __m256 vm256 = _mm256_set1_ps (mult) ;
+            __m256 vx = _mm256_loadu_ps (X + r0) ;
+            __m256 vl = _mm256_loadu_ps (lx + p) ;
+            _mm256_storeu_ps (X + r0, _mm256_fnmadd_ps (vm256, vl, vx)) ;
+            p += 8 ;
+        }
+    }
+    for ( ; p + 3 < len ; p += 4)
+    {
+        int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+        if (i3 == i0 + 3)
+        {
+            __m128 vm128 = _mm_set1_ps (mult) ;
+            __m128 vx = _mm_loadu_ps (X + i0) ;
+            __m128 vl = _mm_loadu_ps (lx + p) ;
+            _mm_storeu_ps (X + i0, _mm_fnmadd_ps (vm128, vl, vx)) ;
+        }
+        else
+        {
+            float x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            float x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+        }
+    }
+    for ( ; p < len ; p++)
+        X [rows [p]] -= mult * lx [p] ;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void flat_scatter_delta_f32
+(
+    float * restrict X,
+    const int * restrict rows,
+    const float * restrict lx_new,
+    const float * restrict lx_old,
+    float u_new,
+    float u_old,
+    int len
+)
+{
+    int p = 0 ;
+    if (len >= 16)
+    {
+        __m512 vun = _mm512_set1_ps (u_new) ;
+        __m512 vuo = _mm512_set1_ps (u_old) ;
+        while (p + 15 < len && rows [p + 15] == rows [p] + 15)
+        {
+            int r0 = rows [p] ;
+            __m512 vx  = _mm512_loadu_ps (X + r0) ;
+            __m512 vln = _mm512_loadu_ps (lx_new + p) ;
+            __m512 vlo = _mm512_loadu_ps (lx_old + p) ;
+            __m512 vd  = _mm512_fmsub_ps (vun, vln, _mm512_mul_ps (vuo, vlo)) ;
+            _mm512_storeu_ps (X + r0, _mm512_sub_ps (vx, vd)) ;
+            p += 16 ;
+        }
+    }
+    for ( ; p + 3 < len ; p += 4)
+    {
+        int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+        float x0 = X [i0] - (u_new * lx_new [p]     - u_old * lx_old [p]) ;
+        float x1 = X [i1] - (u_new * lx_new [p + 1] - u_old * lx_old [p + 1]) ;
+        float x2 = X [i2] - (u_new * lx_new [p + 2] - u_old * lx_old [p + 2]) ;
+        float x3 = X [i3] - (u_new * lx_new [p + 3] - u_old * lx_old [p + 3]) ;
+        X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+    }
+    for ( ; p < len ; p++)
+        X [rows [p]] -= (u_new * lx_new [p] - u_old * lx_old [p]) ;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void flat_scatter_f64
+(
+    double * restrict X,
+    const int * restrict rows,
+    const double * restrict lx,
+    double mult,
+    int len
+)
+{
+    int p = 0 ;
+    if (len >= 8)
+    {
+        __m512d vm512 = _mm512_set1_pd (mult) ;
+        while (p + 7 < len)
+        {
+            int r0 = rows [p] ;
+            if (rows [p + 7] == r0 + 7)
+            {
+                do
+                {
+                    __m512d vx = _mm512_loadu_pd (X + r0) ;
+                    __m512d vl = _mm512_loadu_pd (lx + p) ;
+                    _mm512_storeu_pd (X + r0, _mm512_fnmadd_pd (vm512, vl, vx)) ;
+                    p += 8 ;
+                    if (p + 7 >= len) break ;
+                    r0 = rows [p] ;
+                } while (rows [p + 7] == r0 + 7) ;
+                continue ;
+            }
+            int i0 = r0,           i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+            int i4 = rows [p + 4], i5 = rows [p + 5], i6 = rows [p + 6], i7 = rows [p + 7] ;
+            double x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            double x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            double x4 = X [i4] - mult * lx [p + 4], x5 = X [i5] - mult * lx [p + 5] ;
+            double x6 = X [i6] - mult * lx [p + 6], x7 = X [i7] - mult * lx [p + 7] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+            X [i4] = x4 ; X [i5] = x5 ; X [i6] = x6 ; X [i7] = x7 ;
+            p += 8 ;
+        }
+    }
+    for ( ; p + 3 < len ; p += 4)
+    {
+        int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+        if (i3 == i0 + 3)
+        {
+            __m256d vm256 = _mm256_set1_pd (mult) ;
+            __m256d vx = _mm256_loadu_pd (X + i0) ;
+            __m256d vl = _mm256_loadu_pd (lx + p) ;
+            _mm256_storeu_pd (X + i0, _mm256_fnmadd_pd (vm256, vl, vx)) ;
+        }
+        else
+        {
+            double x0 = X [i0] - mult * lx [p],     x1 = X [i1] - mult * lx [p + 1] ;
+            double x2 = X [i2] - mult * lx [p + 2], x3 = X [i3] - mult * lx [p + 3] ;
+            X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+        }
+    }
+    for ( ; p < len ; p++)
+        X [rows [p]] -= mult * lx [p] ;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static inline void flat_scatter_delta_f64
+(
+    double * restrict X,
+    const int * restrict rows,
+    const double * restrict lx_new,
+    const double * restrict lx_old,
+    double u_new,
+    double u_old,
+    int len
+)
+{
+    int p = 0 ;
+    if (len >= 8)
+    {
+        __m512d vun = _mm512_set1_pd (u_new) ;
+        __m512d vuo = _mm512_set1_pd (u_old) ;
+        while (p + 7 < len && rows [p + 7] == rows [p] + 7)
+        {
+            int r0 = rows [p] ;
+            __m512d vx  = _mm512_loadu_pd (X + r0) ;
+            __m512d vln = _mm512_loadu_pd (lx_new + p) ;
+            __m512d vlo = _mm512_loadu_pd (lx_old + p) ;
+            __m512d vd  = _mm512_fmsub_pd (vun, vln, _mm512_mul_pd (vuo, vlo)) ;
+            _mm512_storeu_pd (X + r0, _mm512_sub_pd (vx, vd)) ;
+            p += 8 ;
+        }
+    }
+    for ( ; p + 3 < len ; p += 4)
+    {
+        int i0 = rows [p], i1 = rows [p + 1], i2 = rows [p + 2], i3 = rows [p + 3] ;
+        double x0 = X [i0] - (u_new * lx_new [p]     - u_old * lx_old [p]) ;
+        double x1 = X [i1] - (u_new * lx_new [p + 1] - u_old * lx_old [p + 1]) ;
+        double x2 = X [i2] - (u_new * lx_new [p + 2] - u_old * lx_old [p + 2]) ;
+        double x3 = X [i3] - (u_new * lx_new [p + 3] - u_old * lx_old [p + 3]) ;
+        X [i0] = x0 ; X [i1] = x1 ; X [i2] = x2 ; X [i3] = x3 ;
+    }
+    for ( ; p < len ; p++)
+        X [rows [p]] -= (u_new * lx_new [p] - u_old * lx_old [p]) ;
+}
+
+/* -------------------------------------------------------------------------- */
+/* L1i-Resident Contiguous-CSC AVX-512 Full & Per-Column Incremental Flat-LU  */
+/* -------------------------------------------------------------------------- */
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static uint64_t klu_jit_flat_lu_full_f32 (KluJitState *st)
+{
+    float * restrict lv               = st->lu_val_f32 ;
+    const float * restrict azs        = st->az_scaled_f32 ;
+    float * restrict X                = (float *) st->col_scratch + 32 ;
+    const int * restrict R            = st->f_R ;
+    const JitColMeta * restrict cm    = st->f_cols ;
+    const int * restrict u_rows_a     = st->f_u_col_rows ;
+    const int * restrict l_pool       = st->f_row_pool ;
+    const int * restrict off_az       = st->f_off_az ;
+    const int * restrict az_p         = st->f_az_p ;
+    const KluSyncPair * restrict az_s = st->f_az_scat ;
+    const int32_t * restrict sing_az  = st->f_sing_az ;
+    uint64_t bad = 0ULL ;
+
+    for (int k = 0 ; k < st->n ; k++)
+    {
+        int olen = cm [k].off_len ;
+        if (olen > 0)
+        {
+            const int * restrict oaz = off_az + cm [k].off_col_off ;
+            float * restrict ox      = lv     + cm [k].off_slot ;
+            for (int m = 0 ; m < olen ; m++)
+                ox [m] = azs [oaz [m]] ;
+        }
+    }
+
+    for (int b = 0 ; b < st->nblocks ; b++)
+    {
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        if (nk == 1)
+        {
+            int az_idx = sing_az [k1] ;
+            float inv = 1.0f / azs [az_idx] ;
+            if (__builtin_expect (!(inv - inv == 0.0f), 0)) bad = 1ULL ;
+            lv [k1] = inv ;
+            continue ;
+        }
+        for (int kl = 0 ; kl < nk ; kl++)
+        {
+            int kg = k1 + kl ;
+            for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
+
+            const int * restrict u_rows = u_rows_a + cm [kg].u_col_off ;
+            float * restrict ux         = lv       + cm [kg].u_slot ;
+            int ulen = cm [kg].u_len ;
+            for (int up = 0 ; up < ulen ; up++)
+            {
+                int jl = u_rows [up] ;
+                float ujk = X [jl] ;
+                X [jl] = 0.0f ;
+                ux [up] = ujk ;
+                if (ujk == 0.0f) continue ;
+                int jg = k1 + jl ;
+                flat_scatter_f32 (X, l_pool + cm [jg].l_list_off,
+                                  lv + cm [jg].l_slot, ujk, cm [jg].l_len) ;
+            }
+
+            float ukk = X [kl] ;
+            X [kl] = 0.0f ;
+            float inv_u = 1.0f / ukk ;
+            if (__builtin_expect (!(inv_u - inv_u == 0.0f), 0)) bad = 1ULL ;
+            lv [kg] = inv_u ;
+
+            int llen = cm [kg].l_len ;
+            const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
+            float * restrict lx         = lv     + cm [kg].l_slot ;
+            int lp = 0 ;
+            if (llen >= 16)
+            {
+                __m512 vinv = _mm512_set1_ps (inv_u) ;
+                __m512 vzero = _mm512_setzero_ps () ;
+                while (lp + 15 < llen && l_rows [lp + 15] == l_rows [lp] + 15)
+                {
+                    int r0 = l_rows [lp] ;
+                    __m512 vx = _mm512_loadu_ps (X + r0) ;
+                    _mm512_storeu_ps (X + r0, vzero) ;
+                    _mm512_storeu_ps (lx + lp, _mm512_mul_ps (vx, vinv)) ;
+                    lp += 16 ;
+                }
+            }
+            for ( ; lp < llen ; lp++)
+            {
+                int rl = l_rows [lp] ;
+                float v = X [rl] ;
+                X [rl] = 0.0f ;
+                lx [lp] = v * inv_u ;
+            }
+        }
+    }
+
+    if (bad == 0ULL && st->f_lx_prev_f32)
+    {
+        if (st->f_pool_len > 0)
+            memcpy (st->f_lx_prev_f32, lv + st->n, st->f_pool_len * sizeof (float)) ;
+        st->f_lx_prev_valid = 1 ;
+    }
+    return bad ;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static uint64_t klu_jit_flat_lu_full_f64 (KluJitState *st)
+{
+    double * restrict lv              = st->lu_val ;
+    const double * restrict azs       = st->az_scaled ;
+    double * restrict X               = (double *) st->col_scratch + 16 ;
+    const int * restrict R            = st->f_R ;
+    const JitColMeta * restrict cm    = st->f_cols ;
+    const int * restrict u_rows_a     = st->f_u_col_rows ;
+    const int * restrict l_pool       = st->f_row_pool ;
+    const int * restrict off_az       = st->f_off_az ;
+    const int * restrict az_p         = st->f_az_p ;
+    const KluSyncPair * restrict az_s = st->f_az_scat ;
+    const int32_t * restrict sing_az  = st->f_sing_az ;
+    uint64_t bad = 0ULL ;
+
+    for (int k = 0 ; k < st->n ; k++)
+    {
+        int olen = cm [k].off_len ;
+        if (olen > 0)
+        {
+            const int * restrict oaz = off_az + cm [k].off_col_off ;
+            double * restrict ox     = lv     + cm [k].off_slot ;
+            for (int m = 0 ; m < olen ; m++)
+                ox [m] = azs [oaz [m]] ;
+        }
+    }
+
+    for (int b = 0 ; b < st->nblocks ; b++)
+    {
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        if (nk == 1)
+        {
+            int az_idx = sing_az [k1] ;
+            double inv = 1.0 / azs [az_idx] ;
+            if (__builtin_expect (!(inv - inv == 0.0), 0)) bad = 1ULL ;
+            lv [k1] = inv ;
+            continue ;
+        }
+        for (int kl = 0 ; kl < nk ; kl++)
+        {
+            int kg = k1 + kl ;
+            for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
+
+            const int * restrict u_rows = u_rows_a + cm [kg].u_col_off ;
+            double * restrict ux        = lv       + cm [kg].u_slot ;
+            int ulen = cm [kg].u_len ;
+            for (int up = 0 ; up < ulen ; up++)
+            {
+                int jl = u_rows [up] ;
+                double ujk = X [jl] ;
+                X [jl] = 0.0 ;
+                ux [up] = ujk ;
+                if (ujk == 0.0) continue ;
+                int jg = k1 + jl ;
+                flat_scatter_f64 (X, l_pool + cm [jg].l_list_off,
+                                  lv + cm [jg].l_slot, ujk, cm [jg].l_len) ;
+            }
+
+            double ukk = X [kl] ;
+            X [kl] = 0.0 ;
+            double inv_u = 1.0 / ukk ;
+            if (__builtin_expect (!(inv_u - inv_u == 0.0), 0)) bad = 1ULL ;
+            lv [kg] = inv_u ;
+
+            int llen = cm [kg].l_len ;
+            const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
+            double * restrict lx        = lv     + cm [kg].l_slot ;
+            int lp = 0 ;
+            if (llen >= 8)
+            {
+                __m512d vinv = _mm512_set1_pd (inv_u) ;
+                __m512d vzero = _mm512_setzero_pd () ;
+                while (lp + 7 < llen && l_rows [lp + 7] == l_rows [lp] + 7)
+                {
+                    int r0 = l_rows [lp] ;
+                    __m512d vx = _mm512_loadu_pd (X + r0) ;
+                    _mm512_storeu_pd (X + r0, vzero) ;
+                    _mm512_storeu_pd (lx + lp, _mm512_mul_pd (vx, vinv)) ;
+                    lp += 8 ;
+                }
+            }
+            for ( ; lp < llen ; lp++)
+            {
+                int rl = l_rows [lp] ;
+                double v = X [rl] ;
+                X [rl] = 0.0 ;
+                lx [lp] = v * inv_u ;
+            }
+        }
+    }
+
+    if (bad == 0ULL && st->f_lx_prev_f64)
+    {
+        if (st->f_pool_len > 0)
+            memcpy (st->f_lx_prev_f64, lv + st->n, st->f_pool_len * sizeof (double)) ;
+        st->f_lx_prev_valid = 1 ;
+    }
+    return bad ;
+}
+
+/* Per-column incremental refactor for Contiguous-CSC Flat-LU (FP32) */
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static uint64_t klu_jit_flat_lu_inc_f32
+(
+    KluJitState *st,
+    const int *Ap,
+    const double *Az,
+    double az_rel,
+    float lx_rel,
+    float lx_abs
+)
+{
+    const int n                       = st->n ;
+    float * restrict lv               = st->lu_val_f32 ;
+    double * restrict az_prev         = st->az_prev ;
+    const double * restrict az_scale  = st->az_scale ;
+    float * restrict azs              = st->az_scaled_f32 ;
+    const int * restrict qinv         = st->f_qinv ;
+    const int * restrict blk_of       = st->f_blk_of_col ;
+    const uint8_t * restrict is_sing  = st->f_is_sing ;
+    const int32_t * restrict sing_az  = st->f_sing_az ;
+    const JitColMeta * restrict cm    = st->f_cols ;
+    const int * restrict off_az       = st->f_off_az ;
+    const int * restrict az_p         = st->f_az_p ;
+    const KluSyncPair * restrict az_s = st->f_az_scat ;
+    uint8_t * restrict col_a_dirty    = st->f_col_a_dirty ;
+    uint8_t * restrict col_l_dirty    = st->f_col_l_dirty ;
+    int32_t * restrict col_fdr        = st->f_col_fdr ;
+    int32_t * restrict blk_fdirty     = st->f_blk_first_dirty ;
+    int32_t * restrict dirty_blks     = st->f_dirty_blks ;
+    int32_t * restrict dirty_l_cols   = st->f_dirty_l_cols ;
+    float * restrict lx_prev          = st->f_lx_prev_f32 ;
+    int use_valcut                    = (lx_rel > 0.0f && lx_prev != NULL && st->f_lx_prev_valid) ? 1 : 0 ;
+
+    const uint64_t * restrict az_u64  = (const uint64_t *) Az ;
+    uint64_t * restrict prev_u64      = (uint64_t *) az_prev ;
+    int n_dirty_blks = 0 ;
+    int n_a_dirty    = 0 ;
+    int any_off_or_sing = 0 ;
+    uint64_t bad = 0ULL ;
+
+    /* 1. CSC Column Dirty Scan + Direct Off Copy + Direct Singleton Inversion */
+    for (int oldcol = 0 ; oldcol < n ; oldcol++)
+    {
+        int p0 = Ap [oldcol], p1 = Ap [oldcol + 1] ;
+        uint64_t diff = 0ULL ;
+        for (int p = p0 ; p < p1 ; p++)
+            diff |= (az_u64 [p] ^ prev_u64 [p]) ;
+        if (diff == 0ULL) continue ;
+
+        if (az_rel > 0.0)
+        {
+            int sig = 0 ;
+            for (int p = p0 ; p < p1 ; p++)
+            {
+                if (az_u64 [p] == prev_u64 [p]) continue ;
+                double c = Az [p], o = az_prev [p] ;
+                if (!(fabs (c - o) <= az_rel * fabs (o))) { sig = 1 ; break ; }
+            }
+            if (!sig) continue ;
+        }
+
+        for (int p = p0 ; p < p1 ; p++)
+        {
+            double c = Az [p] ;
+            az_prev [p] = c ;
+            azs [p]     = (float) (c * az_scale [p]) ;
+        }
+
+        int kg = qinv [oldcol] ;
+        int olen = cm [kg].off_len ;
+        if (olen > 0)
+        {
+            const int * restrict oaz = off_az + cm [kg].off_col_off ;
+            float * restrict ox      = lv     + cm [kg].off_slot ;
+            for (int m = 0 ; m < olen ; m++)
+                ox [m] = azs [oaz [m]] ;
+            any_off_or_sing = 1 ;
+        }
+
+        if (is_sing [kg])
+        {
+            float inv = 1.0f / azs [sing_az [kg]] ;
+            if (__builtin_expect (!(inv - inv == 0.0f), 0)) bad = 1ULL ;
+            lv [kg] = inv ;
+            any_off_or_sing = 1 ;
+        }
+        else
+        {
+            col_a_dirty [kg] = 1 ;
+            n_a_dirty++ ;
+            int b = blk_of [kg] ;
+            if (blk_fdirty [b] == INT_MAX)
+                dirty_blks [n_dirty_blks++] = b ;
+            if (kg < blk_fdirty [b])
+                blk_fdirty [b] = kg ;
+        }
+    }
+
+    if (n_dirty_blks == 0)
+    {
+        if (!any_off_or_sing) st->calls_ref_zero++ ;
+        else                  st->calls_ref_inc++ ;
         return bad ;
     }
 
-    double * restrict X               = st->col_scratch + 16 ;
-    const int * restrict R            = st->f_R ;
-    const int * restrict blk_of       = st->f_blk_of_col ;
-    const JitColMeta * restrict cm    = st->f_cols ;
-    const int * restrict u_rows_a     = st->f_u_col_rows ;
-    const int * restrict u_slots_a    = st->f_u_col_slot ;
-    const int * restrict l_pool       = st->f_row_pool ;
-    const int * restrict az_p         = st->f_az_p ;
-    const KluSyncPair * restrict az_s = st->f_az_scat ;
-    const int * restrict ucols        = st->f_unit_cols ;
-    int c0 = st->f_unit_off [u], c1 = st->f_unit_off [u + 1] ;
-    uint64_t bad = 0ULL ;
-
-    for (int idx = c0 ; idx < c1 ; idx++)
+    /* Keep incremental val_cut/delta_sep active even on mild dt changes when snapshot is valid */
+    int full_thresh_pct = use_valcut ? 85 : 45 ;
+    if (n_a_dirty * 100 > n * full_thresh_pct)
     {
-        int kg = ucols [idx] ;
-        int b  = blk_of [kg] ;
-        int k1 = R [b] ;
-        int kl = kg - k1 ;
-
-        for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
-            X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
-
-        const int * restrict u_rows  = u_rows_a  + cm [kg].u_col_off ;
-        const int * restrict u_slots = u_slots_a + cm [kg].u_col_off ;
-        int ulen = cm [kg].u_len ;
-        for (int up = 0 ; up < ulen ; up++)
+        for (int bi = 0 ; bi < n_dirty_blks ; bi++)
         {
-            int jl = u_rows [up] ;
-            double ujk = X [jl] ;
-            X [jl] = 0.0 ;
-            lv [u_slots [up]] = ujk ;
-            if (ujk == 0.0) continue ;
-
-            int jg = k1 + jl ;
-            int jllen = cm [jg].l_len ;
-            const int * restrict jl_rows = l_pool + cm [jg].l_list_off ;
-            const double * restrict jlx  = lv     + cm [jg].l_slot ;
-            for (int lp = 0 ; lp < jllen ; lp++)
-                X [jl_rows [lp]] -= ujk * jlx [lp] ;
+            int b = dirty_blks [bi] ;
+            int k0 = blk_fdirty [b], k2 = st->f_R [b + 1] ;
+            blk_fdirty [b] = INT_MAX ;
+            memset (col_a_dirty + k0, 0, (size_t) (k2 - k0)) ;
         }
+        st->calls_ref_full++ ;
+        return bad | klu_jit_flat_lu_full_f32 (st) ;
+    }
 
-        double ukk = X [kl] ;
-        X [kl] = 0.0 ;
-        double inv_u = 1.0 / ukk ;
-        if (__builtin_expect (!(inv_u - inv_u == 0.0), 0)) bad = 1ULL ;
-        lv [kg] = inv_u ;
+    /* 2. Incremental Per-Column Refactor over Dirty BTF Blocks */
+    float * restrict X            = (float *) st->col_scratch + 32 ;
+    const int * restrict R        = st->f_R ;
+    const int * restrict u_rows_a = st->f_u_col_rows ;
+    const int * restrict l_pool   = st->f_row_pool ;
+    int n_dirty_l = 0 ;
+    int cols_factored = 0 ;
+    int min_dirty_kg = n ;
 
-        int llen = cm [kg].l_len ;
-        const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
-        double * restrict lx        = lv     + cm [kg].l_slot ;
-        for (int lp = 0 ; lp < llen ; lp++)
+    for (int bi = 0 ; bi < n_dirty_blks ; bi++)
+    {
+        int b = dirty_blks [bi] ;
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        int kg_start = blk_fdirty [b] ;
+        blk_fdirty [b] = INT_MAX ;
+        if (kg_start < min_dirty_kg) min_dirty_kg = kg_start ;
+
+        for (int kg = kg_start ; kg < k2 ; kg++)
         {
-            int rl = l_rows [lp] ;
-            double v = X [rl] ;
-            X [rl] = 0.0 ;
-            lx [lp] = v * inv_u ;
+            int kl = kg - k1 ;
+            uint8_t a_dirty = col_a_dirty [kg] ;
+            col_a_dirty [kg] = 0 ;
+
+            const int * restrict u_rows = u_rows_a + cm [kg].u_col_off ;
+            float * restrict ux         = lv       + cm [kg].u_slot ;
+            int ulen = cm [kg].u_len ;
+            int start_up = 0 ;
+
+            if (!a_dirty)
+            {
+                int r_dirty = nk + 1 ;
+                int fup = ulen ;
+                int first_ld_up = ulen ;
+                int n_chg_u = 0 ;
+                for (int up = 0 ; up < ulen ; up++)
+                {
+                    int jl = u_rows [up] ;
+                    if (jl >= r_dirty) { fup = up ; break ; }
+                    int jg = k1 + jl ;
+                    if (col_l_dirty [jg] && ux [up] != 0.0f)
+                    {
+                        if (first_ld_up > up) first_ld_up = up ;
+                        n_chg_u++ ;
+                        int fdr = col_fdr [jg] ;
+                        if (fdr < r_dirty) r_dirty = fdr ;
+                    }
+                }
+                if (r_dirty > nk)
+                    continue ;
+
+                /* Sparse Separator Delta-Update whenever <=33% of prior U inputs changed */
+                if (use_valcut && ulen >= 16 && (ulen - fup + n_chg_u) * 3 <= ulen)
+                {
+                    int any_scat = 0 ;
+                    for (int up = first_ld_up ; up < ulen ; up++)
+                    {
+                        int jl = u_rows [up] ;
+                        int jg = k1 + jl ;
+                        float du = X [jl] ;
+                        X [jl] = 0.0f ;
+                        uint8_t ld = col_l_dirty [jg] ;
+                        if (!ld && du == 0.0f) continue ;
+
+                        float u_old = ux [up] ;
+                        float u_new = u_old + du ;
+                        ux [up] = u_new ;
+                        if (u_new == 0.0f && u_old == 0.0f) continue ;
+                        int jllen = cm [jg].l_len ;
+                        if (jllen <= 0) continue ;
+                        const int * restrict jlr = l_pool  + cm [jg].l_list_off ;
+                        const float * restrict l_old = lx_prev + (cm [jg].l_slot - n) ;
+                        if (!ld)
+                        {
+                            flat_scatter_f32 (X, jlr, l_old, du, jllen) ;
+                        }
+                        else
+                        {
+                            const float * restrict l_new = lv + cm [jg].l_slot ;
+                            flat_scatter_delta_f32 (X, jlr, l_new, l_old, u_new, u_old, jllen) ;
+                        }
+                        any_scat = 1 ;
+                    }
+
+                    float dukk = X [kl] ;
+                    X [kl] = 0.0f ;
+                    int llen = cm [kg].l_len ;
+                    const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
+                    float * restrict lx         = lv     + cm [kg].l_slot ;
+
+                    if (!any_scat && dukk == 0.0f)
+                        continue ;
+
+                    float inv_old = lv [kg] ;
+                    float ukk_old = (inv_old != 0.0f) ? (1.0f / inv_old) : 0.0f ;
+                    float ukk_new = ukk_old + dukk ;
+
+                    if (ukk_new != 0.0f && (ukk_new - ukk_new == 0.0f) &&
+                        fabsf (ukk_new) >= 0.05f * fabsf (ukk_old))
+                    {
+                        cols_factored++ ;
+                        st->calls_delta_sep++ ;
+                        float inv_new = (dukk == 0.0f) ? inv_old : (1.0f / ukk_new) ;
+                        lv [kg] = inv_new ;
+                        const float * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
+                        int fdr = nk + 1 ;
+                        uint8_t l_prop = 0 ;
+                        int lp = 0 ;
+                        if (llen >= 16)
+                        {
+                            __m512 vzero = _mm512_setzero_ps () ;
+                            __m512 vrel  = _mm512_set1_ps (lx_rel) ;
+                            __m512 vabs  = _mm512_set1_ps (lx_abs) ;
+                            __m512i vsgn = _mm512_set1_epi32 (0x7FFFFFFF) ;
+                            __m512 vinvo = _mm512_set1_ps (inv_old) ;
+                            __m512 vukko = _mm512_set1_ps (ukk_old) ;
+                            __m512 vinvn = _mm512_set1_ps (inv_new) ;
+                            while (lp + 15 < llen && l_rows [lp + 15] == l_rows [lp] + 15)
+                            {
+                                int r0 = l_rows [lp] ;
+                                __m512 vdx = _mm512_loadu_ps (X + r0) ;
+                                _mm512_storeu_ps (X + r0, vzero) ;
+                                __m512 vlo = _mm512_loadu_ps (lx + lp) ;
+                                __m512 vnl = (dukk == 0.0f)
+                                    ? _mm512_fmadd_ps (vdx, vinvo, vlo)
+                                    : _mm512_mul_ps (_mm512_fmadd_ps (vlo, vukko, vdx), vinvn) ;
+                                _mm512_storeu_ps (lx + lp, vnl) ;
+                                __m512 vpl = _mm512_loadu_ps (lp_prev + lp) ;
+                                __m512 vdf = _mm512_castsi512_ps (_mm512_and_epi32 (
+                                                 _mm512_castps_si512 (_mm512_sub_ps (vnl, vpl)), vsgn)) ;
+                                __m512 vap = _mm512_castsi512_ps (_mm512_and_epi32 (
+                                                 _mm512_castps_si512 (vpl), vsgn)) ;
+                                __mmask16 m = _mm512_cmp_ps_mask (vdf, _mm512_fmadd_ps (vrel, vap, vabs), _CMP_GT_OQ) ;
+                                if (m)
+                                {
+                                    l_prop = 1 ;
+                                    int rhit = r0 + __builtin_ctz ((unsigned int) m) ;
+                                    if (rhit < fdr) fdr = rhit ;
+                                }
+                                lp += 16 ;
+                            }
+                        }
+                        for ( ; lp < llen ; lp++)
+                        {
+                            int rl = l_rows [lp] ;
+                            float dx = X [rl] ;
+                            X [rl] = 0.0f ;
+                            float nl = (dukk == 0.0f)
+                                ? (lx [lp] + dx * inv_old)
+                                : ((lx [lp] * ukk_old + dx) * inv_new) ;
+                            lx [lp] = nl ;
+                            float pl = lp_prev [lp] ;
+                            if (fabsf (nl - pl) > lx_rel * fabsf (pl) + lx_abs)
+                            {
+                                l_prop = 1 ;
+                                if (rl < fdr) fdr = rl ;
+                            }
+                        }
+                        if (l_prop)
+                        {
+                            col_l_dirty [kg] = 1 ;
+                            col_fdr [kg]     = fdr ;
+                            dirty_l_cols [n_dirty_l++] = kg ;
+                        }
+                        else
+                        {
+                            st->calls_valcut++ ;
+                        }
+                        continue ;
+                    }
+                    /* Near-singular cancellation guard: clear scratch & recompute column directly */
+                    for (int lp = 0 ; lp < llen ; lp++) X [l_rows [lp]] = 0.0f ;
+                    start_up = 0 ;
+                    for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                        X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
+                }
+                else
+                {
+                    int r_cut = (r_dirty < kl) ? r_dirty : kl ;
+                    for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                    {
+                        int rl = az_s [p].orig_pos ;
+                        if (rl >= r_cut) X [rl] = azs [az_s [p].lu_slot] ;
+                    }
+                    for (int up = 0 ; up < fup ; up++)
+                    {
+                        float ujk = ux [up] ;
+                        if (ujk == 0.0f) continue ;
+                        int jg = k1 + u_rows [up] ;
+                        if (cm [jg].l_max_row < r_cut) continue ;
+                        int jllen = cm [jg].l_len ;
+                        const int * restrict jlr = l_pool + cm [jg].l_list_off ;
+                        const float * restrict jlx = (!use_valcut || col_l_dirty [jg])
+                            ? (lv + cm [jg].l_slot)
+                            : (lx_prev + (cm [jg].l_slot - n)) ;
+                        int lo = lower_bound_int (jlr, jllen, r_cut) ;
+                        flat_scatter_f32 (X, jlr + lo, jlx + lo, ujk, jllen - lo) ;
+                    }
+                    start_up = fup ;
+                }
+            }
+            else
+            {
+                for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                    X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
+            }
+
+            cols_factored++ ;
+            for (int up = start_up ; up < ulen ; up++)
+            {
+                int jl = u_rows [up] ;
+                float ujk = X [jl] ;
+                X [jl] = 0.0f ;
+                ux [up] = ujk ;
+                if (ujk == 0.0f) continue ;
+                int jg = k1 + jl ;
+                const float * restrict jlx = (!use_valcut || col_l_dirty [jg])
+                    ? (lv + cm [jg].l_slot)
+                    : (lx_prev + (cm [jg].l_slot - n)) ;
+                flat_scatter_f32 (X, l_pool + cm [jg].l_list_off, jlx, ujk, cm [jg].l_len) ;
+            }
+
+            float ukk = X [kl] ;
+            X [kl] = 0.0f ;
+            float inv_u = 1.0f / ukk ;
+            if (__builtin_expect (!(inv_u - inv_u == 0.0f), 0)) bad = 1ULL ;
+            lv [kg] = inv_u ;
+
+            int llen = cm [kg].l_len ;
+            const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
+            float * restrict lx         = lv     + cm [kg].l_slot ;
+            int fdr = nk + 1 ;
+            uint8_t l_prop = 0 ;
+
+            if (use_valcut)
+            {
+                const float * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
+                int lp = 0 ;
+                if (llen >= 16)
+                {
+                    __m512 vinv  = _mm512_set1_ps (inv_u) ;
+                    __m512 vzero = _mm512_setzero_ps () ;
+                    __m512 vrel  = _mm512_set1_ps (lx_rel) ;
+                    __m512 vabs  = _mm512_set1_ps (lx_abs) ;
+                    __m512i vsgn = _mm512_set1_epi32 (0x7FFFFFFF) ;
+                    while (lp + 15 < llen && l_rows [lp + 15] == l_rows [lp] + 15)
+                    {
+                        int r0 = l_rows [lp] ;
+                        __m512 vx = _mm512_loadu_ps (X + r0) ;
+                        _mm512_storeu_ps (X + r0, vzero) ;
+                        __m512 vnl = _mm512_mul_ps (vx, vinv) ;
+                        _mm512_storeu_ps (lx + lp, vnl) ;
+                        __m512 vpl = _mm512_loadu_ps (lp_prev + lp) ;
+                        __m512 vdf = _mm512_castsi512_ps (_mm512_and_epi32 (
+                                         _mm512_castps_si512 (_mm512_sub_ps (vnl, vpl)), vsgn)) ;
+                        __m512 vap = _mm512_castsi512_ps (_mm512_and_epi32 (
+                                         _mm512_castps_si512 (vpl), vsgn)) ;
+                        __mmask16 m = _mm512_cmp_ps_mask (vdf, _mm512_fmadd_ps (vrel, vap, vabs), _CMP_GT_OQ) ;
+                        if (m)
+                        {
+                            l_prop = 1 ;
+                            int rhit = r0 + __builtin_ctz ((unsigned int) m) ;
+                            if (rhit < fdr) fdr = rhit ;
+                        }
+                        lp += 16 ;
+                    }
+                }
+                for ( ; lp < llen ; lp++)
+                {
+                    int rl = l_rows [lp] ;
+                    float nl = X [rl] * inv_u ;
+                    X [rl] = 0.0f ;
+                    lx [lp] = nl ;
+                    float pl = lp_prev [lp] ;
+                    if (fabsf (nl - pl) > lx_rel * fabsf (pl) + lx_abs)
+                    {
+                        l_prop = 1 ;
+                        if (rl < fdr) fdr = rl ;
+                    }
+                }
+                if (!l_prop && llen > 0) st->calls_valcut++ ;
+            }
+            else
+            {
+                for (int lp = 0 ; lp < llen ; lp++)
+                {
+                    int rl = l_rows [lp] ;
+                    float nl = X [rl] * inv_u ;
+                    X [rl] = 0.0f ;
+                    if (nl != lx [lp])
+                    {
+                        lx [lp] = nl ;
+                        l_prop = 1 ;
+                        if (rl < fdr) fdr = rl ;
+                    }
+                }
+            }
+
+            if (l_prop)
+            {
+                col_l_dirty [kg] = 1 ;
+                col_fdr [kg]     = fdr ;
+                dirty_l_cols [n_dirty_l++] = kg ;
+            }
         }
     }
-    return bad ;
-}
 
-static uint64_t klu_jit_flat_lu_all (const KluJitState *st)
-{
-    uint64_t bad = 0ULL ;
-    for (int u = 0 ; u < st->n_units ; u++)
-        bad |= klu_jit_flat_lu_unit (st, u) ;
-    return bad ;
-}
-
-/* -------------------------------------------------------------------------- */
-/* Full Refresh of az_scale[], az_scaled[], & 128-Unit LU                     */
-/* -------------------------------------------------------------------------- */
-
-__attribute__((target("avx2")))
-static uint64_t klu_jit_run_full_factor
-(
-    KluJitState *st,
-    const int *Ai,
-    const double *Az,
-    const double *invRs
-)
-{
-    int nz = st->nz_a ;
-    if (!st->az_scale || !st->az_scaled || !st->lu_val || (!st->factor_all_fn && !st->has_flat_lu)) return 1ULL ;
-
-    if (invRs != NULL)
+    /* 3. O(dirty) snapshot sync & col_l_dirty reset */
+    if (use_valcut && bad == 0ULL)
     {
-        if (st->cached_inv_rs_ptr != invRs || st->cached_inv_rs0 != invRs [0])
+        for (int i = 0 ; i < n_dirty_l ; i++)
         {
-            double * restrict sc = st->az_scale ;
-            for (int p = 0 ; p < nz ; p++)
-                sc [p] = invRs [Ai [p]] ;
-            st->cached_inv_rs_ptr = invRs ;
-            st->cached_inv_rs0    = invRs [0] ;
+            int kg = dirty_l_cols [i] ;
+            col_l_dirty [kg] = 0 ;
+            int llen = cm [kg].l_len ;
+            if (llen > 0)
+            {
+                int sl = cm [kg].l_slot ;
+                memcpy (lx_prev + (sl - n), lv + sl, (size_t) llen * sizeof (float)) ;
+            }
         }
-        const double * restrict sc = st->az_scale ;
-        double * restrict dst      = st->az_scaled ;
-        int p = 0 ;
-        for ( ; p + 3 < nz ; p += 4)
-        {
-            __m256d va = _mm256_loadu_pd (Az + p) ;
-            __m256d vs = _mm256_loadu_pd (sc + p) ;
-            _mm256_storeu_pd (dst + p, _mm256_mul_pd (va, vs)) ;
-        }
-        for ( ; p < nz ; p++)
-            dst [p] = Az [p] * sc [p] ;
     }
     else
     {
-        memcpy (st->az_scaled, Az, (size_t) nz * sizeof (double)) ;
+        for (int i = 0 ; i < n_dirty_l ; i++)
+            col_l_dirty [dirty_l_cols [i]] = 0 ;
+        if (bad != 0ULL) st->f_lx_prev_valid = 0 ;
     }
 
-    if (st->az_prev)
+    st->calls_ref_inc++ ;
+    if (st->n_layer0 > 0 && min_dirty_kg >= st->n_layer0)
+        st->calls_l0_skipped++ ;
+    st->inc_cols_run += (unsigned long long) cols_factored ;
+    st->inc_cols_tot += (unsigned long long) (st->n_layer0 + st->n_layer1) ;
+    return bad ;
+}
+
+/* Per-column incremental refactor for Contiguous-CSC Flat-LU (FP64) */
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static uint64_t klu_jit_flat_lu_inc_f64
+(
+    KluJitState *st,
+    const int *Ap,
+    const double *Az,
+    double az_rel,
+    double lx_rel,
+    double lx_abs
+)
+{
+    const int n                       = st->n ;
+    double * restrict lv              = st->lu_val ;
+    double * restrict az_prev         = st->az_prev ;
+    const double * restrict az_scale  = st->az_scale ;
+    double * restrict azs             = st->az_scaled ;
+    const int * restrict qinv         = st->f_qinv ;
+    const int * restrict blk_of       = st->f_blk_of_col ;
+    const uint8_t * restrict is_sing  = st->f_is_sing ;
+    const int32_t * restrict sing_az  = st->f_sing_az ;
+    const JitColMeta * restrict cm    = st->f_cols ;
+    const int * restrict off_az       = st->f_off_az ;
+    const int * restrict az_p         = st->f_az_p ;
+    const KluSyncPair * restrict az_s = st->f_az_scat ;
+    uint8_t * restrict col_a_dirty    = st->f_col_a_dirty ;
+    uint8_t * restrict col_l_dirty    = st->f_col_l_dirty ;
+    int32_t * restrict col_fdr        = st->f_col_fdr ;
+    int32_t * restrict blk_fdirty     = st->f_blk_first_dirty ;
+    int32_t * restrict dirty_blks     = st->f_dirty_blks ;
+    int32_t * restrict dirty_l_cols   = st->f_dirty_l_cols ;
+    double * restrict lx_prev         = st->f_lx_prev_f64 ;
+    int use_valcut                    = (lx_rel > 0.0 && lx_prev != NULL && st->f_lx_prev_valid) ? 1 : 0 ;
+
+    const uint64_t * restrict az_u64  = (const uint64_t *) Az ;
+    uint64_t * restrict prev_u64      = (uint64_t *) az_prev ;
+    int n_dirty_blks = 0 ;
+    int n_a_dirty    = 0 ;
+    int any_off_or_sing = 0 ;
+    uint64_t bad = 0ULL ;
+
+    for (int oldcol = 0 ; oldcol < n ; oldcol++)
     {
-        memcpy (st->az_prev, Az, (size_t) nz * sizeof (double)) ;
-        st->az_prev_valid = 1 ;
+        int p0 = Ap [oldcol], p1 = Ap [oldcol + 1] ;
+        uint64_t diff = 0ULL ;
+        for (int p = p0 ; p < p1 ; p++)
+            diff |= (az_u64 [p] ^ prev_u64 [p]) ;
+        if (diff == 0ULL) continue ;
+
+        if (az_rel > 0.0)
+        {
+            int sig = 0 ;
+            for (int p = p0 ; p < p1 ; p++)
+            {
+                if (az_u64 [p] == prev_u64 [p]) continue ;
+                double c = Az [p], o = az_prev [p] ;
+                if (!(fabs (c - o) <= az_rel * fabs (o))) { sig = 1 ; break ; }
+            }
+            if (!sig) continue ;
+        }
+
+        for (int p = p0 ; p < p1 ; p++)
+        {
+            double c = Az [p] ;
+            az_prev [p] = c ;
+            azs [p]     = c * az_scale [p] ;
+        }
+
+        int kg = qinv [oldcol] ;
+        int olen = cm [kg].off_len ;
+        if (olen > 0)
+        {
+            const int * restrict oaz = off_az + cm [kg].off_col_off ;
+            double * restrict ox     = lv     + cm [kg].off_slot ;
+            for (int m = 0 ; m < olen ; m++)
+                ox [m] = azs [oaz [m]] ;
+            any_off_or_sing = 1 ;
+        }
+
+        if (is_sing [kg])
+        {
+            double inv = 1.0 / azs [sing_az [kg]] ;
+            if (__builtin_expect (!(inv - inv == 0.0), 0)) bad = 1ULL ;
+            lv [kg] = inv ;
+            any_off_or_sing = 1 ;
+        }
+        else
+        {
+            col_a_dirty [kg] = 1 ;
+            n_a_dirty++ ;
+            int b = blk_of [kg] ;
+            if (blk_fdirty [b] == INT_MAX)
+                dirty_blks [n_dirty_blks++] = b ;
+            if (kg < blk_fdirty [b])
+                blk_fdirty [b] = kg ;
+        }
     }
 
-    if (st->has_flat_lu)
-        return klu_jit_flat_lu_all (st) ;
-    return st->factor_all_fn (st->lu_val, st->az_scaled, st->col_scratch + 16) ;
+    if (n_dirty_blks == 0)
+    {
+        if (!any_off_or_sing) st->calls_ref_zero++ ;
+        else                  st->calls_ref_inc++ ;
+        return bad ;
+    }
+
+    int full_thresh_pct = use_valcut ? 85 : 45 ;
+    if (n_a_dirty * 100 > n * full_thresh_pct)
+    {
+        for (int bi = 0 ; bi < n_dirty_blks ; bi++)
+        {
+            int b = dirty_blks [bi] ;
+            int k0 = blk_fdirty [b], k2 = st->f_R [b + 1] ;
+            blk_fdirty [b] = INT_MAX ;
+            memset (col_a_dirty + k0, 0, (size_t) (k2 - k0)) ;
+        }
+        st->calls_ref_full++ ;
+        return bad | klu_jit_flat_lu_full_f64 (st) ;
+    }
+
+    double * restrict X           = (double *) st->col_scratch + 16 ;
+    const int * restrict R        = st->f_R ;
+    const int * restrict u_rows_a = st->f_u_col_rows ;
+    const int * restrict l_pool   = st->f_row_pool ;
+    int n_dirty_l = 0 ;
+    int cols_factored = 0 ;
+    int min_dirty_kg = n ;
+
+    for (int bi = 0 ; bi < n_dirty_blks ; bi++)
+    {
+        int b = dirty_blks [bi] ;
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        int kg_start = blk_fdirty [b] ;
+        blk_fdirty [b] = INT_MAX ;
+        if (kg_start < min_dirty_kg) min_dirty_kg = kg_start ;
+
+        for (int kg = kg_start ; kg < k2 ; kg++)
+        {
+            int kl = kg - k1 ;
+            uint8_t a_dirty = col_a_dirty [kg] ;
+            col_a_dirty [kg] = 0 ;
+
+            const int * restrict u_rows = u_rows_a + cm [kg].u_col_off ;
+            double * restrict ux        = lv       + cm [kg].u_slot ;
+            int ulen = cm [kg].u_len ;
+            int start_up = 0 ;
+
+            if (!a_dirty)
+            {
+                int r_dirty = nk + 1 ;
+                int fup = ulen ;
+                int first_ld_up = ulen ;
+                int n_chg_u = 0 ;
+                for (int up = 0 ; up < ulen ; up++)
+                {
+                    int jl = u_rows [up] ;
+                    if (jl >= r_dirty) { fup = up ; break ; }
+                    int jg = k1 + jl ;
+                    if (col_l_dirty [jg] && ux [up] != 0.0)
+                    {
+                        if (first_ld_up > up) first_ld_up = up ;
+                        n_chg_u++ ;
+                        int fdr = col_fdr [jg] ;
+                        if (fdr < r_dirty) r_dirty = fdr ;
+                    }
+                }
+                if (r_dirty > nk)
+                    continue ;
+
+                if (use_valcut && ulen >= 16 && (ulen - fup + n_chg_u) * 3 <= ulen)
+                {
+                    int any_scat = 0 ;
+                    for (int up = first_ld_up ; up < ulen ; up++)
+                    {
+                        int jl = u_rows [up] ;
+                        int jg = k1 + jl ;
+                        double du = X [jl] ;
+                        X [jl] = 0.0 ;
+                        uint8_t ld = col_l_dirty [jg] ;
+                        if (!ld && du == 0.0) continue ;
+
+                        double u_old = ux [up] ;
+                        double u_new = u_old + du ;
+                        ux [up] = u_new ;
+                        if (u_new == 0.0 && u_old == 0.0) continue ;
+                        int jllen = cm [jg].l_len ;
+                        if (jllen <= 0) continue ;
+                        const int * restrict jlr = l_pool + cm [jg].l_list_off ;
+                        const double * restrict l_old = lx_prev + (cm [jg].l_slot - n) ;
+                        if (!ld)
+                            flat_scatter_f64 (X, jlr, l_old, du, jllen) ;
+                        else
+                            flat_scatter_delta_f64 (X, jlr, lv + cm [jg].l_slot, l_old, u_new, u_old, jllen) ;
+                        any_scat = 1 ;
+                    }
+
+                    double dukk = X [kl] ;
+                    X [kl] = 0.0 ;
+                    int llen = cm [kg].l_len ;
+                    const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
+                    double * restrict lx        = lv     + cm [kg].l_slot ;
+
+                    if (!any_scat && dukk == 0.0)
+                        continue ;
+
+                    double inv_old = lv [kg] ;
+                    double ukk_old = (inv_old != 0.0) ? (1.0 / inv_old) : 0.0 ;
+                    double ukk_new = ukk_old + dukk ;
+
+                    if (ukk_new != 0.0 && (ukk_new - ukk_new == 0.0) &&
+                        fabs (ukk_new) >= 0.01 * fabs (ukk_old))
+                    {
+                        cols_factored++ ;
+                        st->calls_delta_sep++ ;
+                        double inv_new = (dukk == 0.0) ? inv_old : (1.0 / ukk_new) ;
+                        lv [kg] = inv_new ;
+                        const double * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
+                        int fdr = nk + 1 ;
+                        uint8_t l_prop = 0 ;
+                        for (int lp = 0 ; lp < llen ; lp++)
+                        {
+                            int rl = l_rows [lp] ;
+                            double dx = X [rl] ;
+                            X [rl] = 0.0 ;
+                            double nl = (dukk == 0.0)
+                                ? (lx [lp] + dx * inv_old)
+                                : ((lx [lp] * ukk_old + dx) * inv_new) ;
+                            lx [lp] = nl ;
+                            double pl = lp_prev [lp] ;
+                            if (fabs (nl - pl) > lx_rel * fabs (pl) + lx_abs)
+                            {
+                                l_prop = 1 ;
+                                if (rl < fdr) fdr = rl ;
+                            }
+                        }
+                        if (l_prop)
+                        {
+                            col_l_dirty [kg] = 1 ;
+                            col_fdr [kg]     = fdr ;
+                            dirty_l_cols [n_dirty_l++] = kg ;
+                        }
+                        else
+                        {
+                            st->calls_valcut++ ;
+                        }
+                        continue ;
+                    }
+                    for (int lp = 0 ; lp < llen ; lp++) X [l_rows [lp]] = 0.0 ;
+                    start_up = 0 ;
+                    for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                        X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
+                }
+                else
+                {
+                    int r_cut = (r_dirty < kl) ? r_dirty : kl ;
+                    for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                    {
+                        int rl = az_s [p].orig_pos ;
+                        if (rl >= r_cut) X [rl] = azs [az_s [p].lu_slot] ;
+                    }
+                    for (int up = 0 ; up < fup ; up++)
+                    {
+                        double ujk = ux [up] ;
+                        if (ujk == 0.0) continue ;
+                        int jg = k1 + u_rows [up] ;
+                        if (cm [jg].l_max_row < r_cut) continue ;
+                        int jllen = cm [jg].l_len ;
+                        const int * restrict jlr = l_pool + cm [jg].l_list_off ;
+                        const double * restrict jlx = (!use_valcut || col_l_dirty [jg])
+                            ? (lv + cm [jg].l_slot)
+                            : (lx_prev + (cm [jg].l_slot - n)) ;
+                        int lo = lower_bound_int (jlr, jllen, r_cut) ;
+                        flat_scatter_f64 (X, jlr + lo, jlx + lo, ujk, jllen - lo) ;
+                    }
+                    start_up = fup ;
+                }
+            }
+            else
+            {
+                for (int p = az_p [kg], p1 = az_p [kg + 1] ; p < p1 ; p++)
+                    X [az_s [p].orig_pos] = azs [az_s [p].lu_slot] ;
+            }
+
+            cols_factored++ ;
+            for (int up = start_up ; up < ulen ; up++)
+            {
+                int jl = u_rows [up] ;
+                double ujk = X [jl] ;
+                X [jl] = 0.0 ;
+                ux [up] = ujk ;
+                if (ujk == 0.0) continue ;
+                int jg = k1 + jl ;
+                const double * restrict jlx = (!use_valcut || col_l_dirty [jg])
+                    ? (lv + cm [jg].l_slot)
+                    : (lx_prev + (cm [jg].l_slot - n)) ;
+                flat_scatter_f64 (X, l_pool + cm [jg].l_list_off, jlx, ujk, cm [jg].l_len) ;
+            }
+
+            double ukk = X [kl] ;
+            X [kl] = 0.0 ;
+            double inv_u = 1.0 / ukk ;
+            if (__builtin_expect (!(inv_u - inv_u == 0.0), 0)) bad = 1ULL ;
+            lv [kg] = inv_u ;
+
+            int llen = cm [kg].l_len ;
+            const int * restrict l_rows = l_pool + cm [kg].l_list_off ;
+            double * restrict lx        = lv     + cm [kg].l_slot ;
+            int fdr = nk + 1 ;
+            uint8_t l_prop = 0 ;
+
+            if (use_valcut)
+            {
+                const double * restrict lp_prev = lx_prev + (cm [kg].l_slot - n) ;
+                for (int lp = 0 ; lp < llen ; lp++)
+                {
+                    int rl = l_rows [lp] ;
+                    double nl = X [rl] * inv_u ;
+                    X [rl] = 0.0 ;
+                    lx [lp] = nl ;
+                    double pl = lp_prev [lp] ;
+                    if (fabs (nl - pl) > lx_rel * fabs (pl) + lx_abs)
+                    {
+                        l_prop = 1 ;
+                        if (rl < fdr) fdr = rl ;
+                    }
+                }
+                if (!l_prop && llen > 0) st->calls_valcut++ ;
+            }
+            else
+            {
+                const uint64_t * restrict lx_u64 = (const uint64_t *) lx ;
+                for (int lp = 0 ; lp < llen ; lp++)
+                {
+                    int rl = l_rows [lp] ;
+                    double nl = X [rl] * inv_u ;
+                    X [rl] = 0.0 ;
+                    uint64_t nb ;
+                    memcpy (&nb, &nl, 8) ;
+                    if (nb != lx_u64 [lp])
+                    {
+                        lx [lp] = nl ;
+                        l_prop = 1 ;
+                        if (rl < fdr) fdr = rl ;
+                    }
+                }
+            }
+
+            if (l_prop)
+            {
+                col_l_dirty [kg] = 1 ;
+                col_fdr [kg]     = fdr ;
+                dirty_l_cols [n_dirty_l++] = kg ;
+            }
+        }
+    }
+
+    if (use_valcut && bad == 0ULL)
+    {
+        for (int i = 0 ; i < n_dirty_l ; i++)
+        {
+            int kg = dirty_l_cols [i] ;
+            col_l_dirty [kg] = 0 ;
+            int llen = cm [kg].l_len ;
+            if (llen > 0)
+            {
+                int sl = cm [kg].l_slot ;
+                memcpy (lx_prev + (sl - n), lv + sl, (size_t) llen * sizeof (double)) ;
+            }
+        }
+    }
+    else
+    {
+        for (int i = 0 ; i < n_dirty_l ; i++)
+            col_l_dirty [dirty_l_cols [i]] = 0 ;
+        if (bad != 0ULL) st->f_lx_prev_valid = 0 ;
+    }
+
+    st->calls_ref_inc++ ;
+    if (st->n_layer0 > 0 && min_dirty_kg >= st->n_layer0)
+        st->calls_l0_skipped++ ;
+    st->inc_cols_run += (unsigned long long) cols_factored ;
+    st->inc_cols_tot += (unsigned long long) (st->n_layer0 + st->n_layer1) ;
+    return bad ;
 }
 
 /* -------------------------------------------------------------------------- */
-/* L1i-Resident Flat-CSR SpTRSV over `st->lu_val[]` (when sptrsv > 1200 KB)   */
+/* Contiguous-CSC Sparse-RHS Zero-Skipping AVX-512 SpTRSV (FP32 & FP64)       */
+/* -------------------------------------------------------------------------- */
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static void klu_jit_flat_csc_sptrsv_f32 (const KluJitState *st, float * restrict X)
+{
+    const float * restrict lv      = st->lu_val_f32 ;
+    const int * restrict R         = st->f_R ;
+    const JitColMeta * restrict cm = st->f_cols ;
+    const int * restrict l_pool    = st->f_row_pool ;
+    const int * restrict u_rows_a  = st->f_u_col_rows ;
+    const int * restrict off_rows  = st->f_off_rows ;
+
+    for (int b = st->nblocks - 1 ; b >= 0 ; )
+    {
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        if (nk == 1)
+        {
+            int b_lo = b ;
+            while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
+                b_lo-- ;
+            int r_lo = R [b_lo] ;
+            for (int c = k2 - 1 ; c >= r_lo ; c--)
+            {
+                float xc = X [c] ;
+                if (xc == 0.0f) continue ;
+                xc *= lv [c] ;
+                X [c] = xc ;
+                int olen = cm [c].off_len ;
+                if (olen > 0)
+                    flat_scatter_f32 (X, off_rows + cm [c].off_col_off,
+                                      lv + cm [c].off_slot, xc, olen) ;
+            }
+            b = b_lo - 1 ;
+            continue ;
+        }
+
+        /* Forward L solve (CSC column-oriented with sparse-RHS zero skip!) */
+        float * restrict Xb = X + k1 ;
+        for (int c = k1 ; c < k2 ; c++)
+        {
+            float xc = X [c] ;
+            if (xc == 0.0f) continue ;
+            int llen = cm [c].l_len ;
+            if (llen > 0)
+                flat_scatter_f32 (Xb, l_pool + cm [c].l_list_off,
+                                  lv + cm [c].l_slot, xc, llen) ;
+        }
+
+        /* Backward U + Off solve (CSC column-oriented with sparse-RHS zero skip!) */
+        for (int c = k2 - 1 ; c >= k1 ; c--)
+        {
+            float xc = X [c] ;
+            if (xc == 0.0f) continue ;
+            xc *= lv [c] ;
+            X [c] = xc ;
+            int ulen = cm [c].u_len ;
+            if (ulen > 0)
+                flat_scatter_f32 (Xb, u_rows_a + cm [c].u_col_off,
+                                  lv + cm [c].u_slot, xc, ulen) ;
+            int olen = cm [c].off_len ;
+            if (olen > 0)
+                flat_scatter_f32 (X, off_rows + cm [c].off_col_off,
+                                  lv + cm [c].off_slot, xc, olen) ;
+        }
+        b-- ;
+    }
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq,fma")))
+static void klu_jit_flat_csc_sptrsv_f64 (const KluJitState *st, double * restrict X)
+{
+    const double * restrict lv     = st->lu_val ;
+    const int * restrict R         = st->f_R ;
+    const JitColMeta * restrict cm = st->f_cols ;
+    const int * restrict l_pool    = st->f_row_pool ;
+    const int * restrict u_rows_a  = st->f_u_col_rows ;
+    const int * restrict off_rows  = st->f_off_rows ;
+
+    for (int b = st->nblocks - 1 ; b >= 0 ; )
+    {
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        if (nk == 1)
+        {
+            int b_lo = b ;
+            while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
+                b_lo-- ;
+            int r_lo = R [b_lo] ;
+            for (int c = k2 - 1 ; c >= r_lo ; c--)
+            {
+                double xc = X [c] ;
+                if (xc == 0.0) continue ;
+                xc *= lv [c] ;
+                X [c] = xc ;
+                int olen = cm [c].off_len ;
+                if (olen > 0)
+                    flat_scatter_f64 (X, off_rows + cm [c].off_col_off,
+                                      lv + cm [c].off_slot, xc, olen) ;
+            }
+            b = b_lo - 1 ;
+            continue ;
+        }
+
+        double * restrict Xb = X + k1 ;
+        for (int c = k1 ; c < k2 ; c++)
+        {
+            double xc = X [c] ;
+            if (xc == 0.0) continue ;
+            int llen = cm [c].l_len ;
+            if (llen > 0)
+                flat_scatter_f64 (Xb, l_pool + cm [c].l_list_off,
+                                  lv + cm [c].l_slot, xc, llen) ;
+        }
+
+        for (int c = k2 - 1 ; c >= k1 ; c--)
+        {
+            double xc = X [c] ;
+            if (xc == 0.0) continue ;
+            xc *= lv [c] ;
+            X [c] = xc ;
+            int ulen = cm [c].u_len ;
+            if (ulen > 0)
+                flat_scatter_f64 (Xb, u_rows_a + cm [c].u_col_off,
+                                  lv + cm [c].u_slot, xc, ulen) ;
+            int olen = cm [c].off_len ;
+            if (olen > 0)
+                flat_scatter_f64 (X, off_rows + cm [c].off_col_off,
+                                  lv + cm [c].off_slot, xc, olen) ;
+        }
+        b-- ;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* L1i-Resident 4-Accumulator + Sparse-Prefix-Skipping Flat-CSR SpTRSV        */
 /* -------------------------------------------------------------------------- */
 
 __attribute__((target("avx2,fma")))
-static inline double flat_dot_seq
+static inline double flat_dot_seq_f64
 (
     const double * restrict X,
     const int32_t * restrict cols,
-    const double * restrict vals,
+    const double * restrict lv,
     int deg,
     double acc
 )
@@ -1359,20 +2771,20 @@ static inline double flat_dot_seq
         int m = 0 ;
         for ( ; m + 1 < deg ; m += 2)
         {
-            s0 -= X [cols [m]]     * vals [m] ;
-            s1 -= X [cols [m + 1]] * vals [m + 1] ;
+            s0 -= X [cols [m]]     * lv [m] ;
+            s1 -= X [cols [m + 1]] * lv [m + 1] ;
         }
         if (m < deg)
-            s0 -= X [cols [m]] * vals [m] ;
+            s0 -= X [cols [m]] * lv [m] ;
         return s0 + s1 ;
     }
     for (int m = 0 ; m < deg ; m++)
-        acc -= X [cols [m]] * vals [m] ;
+        acc -= X [cols [m]] * lv [m] ;
     return acc ;
 }
 
 __attribute__((target("avx2,fma")))
-static inline double flat_dot_terms
+static inline double flat_dot_terms_f64
 (
     const double * restrict X,
     const CsrTerm * restrict terms,
@@ -1400,7 +2812,7 @@ static inline double flat_dot_terms
 }
 
 __attribute__((target("avx2,fma")))
-static void klu_jit_flat_csr_sptrsv (const KluJitState *st, double * restrict X)
+static void klu_jit_flat_csr_sptrsv_f64 (const KluJitState *st, double * restrict X)
 {
     const double * restrict lv      = st->lu_val ;
     const int * restrict R          = st->f_R ;
@@ -1424,34 +2836,270 @@ static void klu_jit_flat_csr_sptrsv (const KluJitState *st, double * restrict X)
             for (int r = k2 - 1 ; r >= R [b_lo] ; r--)
             {
                 int o0 = off_rp [r], no = off_rp [r + 1] - o0 ;
-                double s = (no > 0) ? flat_dot_seq (X, off_c + o0, lv + off_slot [r], no, X [r]) : X [r] ;
+                double s = (no > 0) ? flat_dot_seq_f64 (X, off_c + o0, lv + off_slot [r], no, X [r]) : X [r] ;
                 X [r] = s * lv [r] ;
             }
             b = b_lo - 1 ;
             continue ;
         }
 
+        int blk_fnz = k2 ;
         for (int r = k1 ; r < k2 ; r++)
         {
             int o0 = off_rp [r], no = off_rp [r + 1] - o0 ;
             int l0 = l_rp [r],   nl = l_rp [r + 1] - l0 ;
-            if (no + nl > 0)
-            {
-                double s = X [r] ;
-                if (no > 0) s = flat_dot_seq   (X, off_c + o0, lv + off_slot [r], no, s) ;
-                if (nl > 0) s = flat_dot_terms (X, l_csr + l0, lv, nl, s) ;
-                X [r] = s ;
-            }
+            double s = X [r] ;
+            if (no > 0) s = flat_dot_seq_f64 (X, off_c + o0, lv + off_slot [r], no, s) ;
+            if (nl > 0 && r > blk_fnz)
+                s = flat_dot_terms_f64 (X, l_csr + l0, lv, nl, s) ;
+            X [r] = s ;
+            if (s != 0.0 && r < blk_fnz) blk_fnz = r ;
         }
 
         for (int r = k2 - 1 ; r >= k1 ; r--)
         {
             int u0 = u_rp [r], nu = u_rp [r + 1] - u0 ;
-            double s = (nu > 0) ? flat_dot_seq (X, u_c + u0, lv + u_slot [r], nu, X [r]) : X [r] ;
+            double s = (nu > 0) ? flat_dot_seq_f64 (X, u_c + u0, lv + u_slot [r], nu, X [r]) : X [r] ;
             X [r] = s * lv [r] ;
         }
         b-- ;
     }
+}
+
+__attribute__((target("avx2,fma")))
+static inline float flat_dot_seq_f32
+(
+    const float * restrict X,
+    const int32_t * restrict cols,
+    const float * restrict lv,
+    int deg,
+    float acc
+)
+{
+    int m = 0 ;
+    if (deg >= 4)
+    {
+        float s0 = acc, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f ;
+        for ( ; m + 3 < deg ; m += 4)
+        {
+            s0 -= X [cols [m]]     * lv [m] ;
+            s1 -= X [cols [m + 1]] * lv [m + 1] ;
+            s2 -= X [cols [m + 2]] * lv [m + 2] ;
+            s3 -= X [cols [m + 3]] * lv [m + 3] ;
+        }
+        acc = (s0 + s1) + (s2 + s3) ;
+    }
+    for ( ; m < deg ; m++)
+        acc -= X [cols [m]] * lv [m] ;
+    return acc ;
+}
+
+__attribute__((target("avx2,fma")))
+static inline float flat_dot_terms_f32
+(
+    const float * restrict X,
+    const CsrTerm * restrict terms,
+    const float * restrict lv,
+    int deg,
+    float acc
+)
+{
+    int m = 0 ;
+    if (deg >= 4)
+    {
+        float s0 = acc, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f ;
+        for ( ; m + 3 < deg ; m += 4)
+        {
+            s0 -= X [terms [m].col]     * lv [terms [m].lu_slot] ;
+            s1 -= X [terms [m + 1].col] * lv [terms [m + 1].lu_slot] ;
+            s2 -= X [terms [m + 2].col] * lv [terms [m + 2].lu_slot] ;
+            s3 -= X [terms [m + 3].col] * lv [terms [m + 3].lu_slot] ;
+        }
+        acc = (s0 + s1) + (s2 + s3) ;
+    }
+    for ( ; m < deg ; m++)
+        acc -= X [terms [m].col] * lv [terms [m].lu_slot] ;
+    return acc ;
+}
+
+__attribute__((target("avx2,fma")))
+static void klu_jit_flat_csr_sptrsv_f32 (const KluJitState *st, float * restrict X)
+{
+    const float * restrict lv       = st->lu_val_f32 ;
+    const int * restrict R          = st->f_R ;
+    const int * restrict off_rp     = st->f_off_rp ;
+    const int * restrict off_slot   = st->f_off_slot ;
+    const int32_t * restrict off_c  = st->f_off_col ;
+    const int * restrict l_rp       = st->f_l_rp ;
+    const CsrTerm * restrict l_csr  = st->f_l_csr ;
+    const int * restrict u_rp       = st->f_u_rp ;
+    const int * restrict u_slot     = st->f_u_slot ;
+    const int32_t * restrict u_c    = st->f_u_col ;
+
+    for (int b = st->nblocks - 1 ; b >= 0 ; )
+    {
+        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+        if (nk == 1)
+        {
+            int b_lo = b ;
+            while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
+                b_lo-- ;
+            for (int r = k2 - 1 ; r >= R [b_lo] ; r--)
+            {
+                int o0 = off_rp [r], no = off_rp [r + 1] - o0 ;
+                float s = (no > 0) ? flat_dot_seq_f32 (X, off_c + o0, lv + off_slot [r], no, X [r]) : X [r] ;
+                X [r] = s * lv [r] ;
+            }
+            b = b_lo - 1 ;
+            continue ;
+        }
+
+        int blk_fnz = k2 ;
+        for (int r = k1 ; r < k2 ; r++)
+        {
+            int o0 = off_rp [r], no = off_rp [r + 1] - o0 ;
+            int l0 = l_rp [r],   nl = l_rp [r + 1] - l0 ;
+            float s = X [r] ;
+            if (no > 0) s = flat_dot_seq_f32 (X, off_c + o0, lv + off_slot [r], no, s) ;
+            if (nl > 0 && r > blk_fnz)
+                s = flat_dot_terms_f32 (X, l_csr + l0, lv, nl, s) ;
+            X [r] = s ;
+            if (s != 0.0f && r < blk_fnz) blk_fnz = r ;
+        }
+
+        for (int r = k2 - 1 ; r >= k1 ; r--)
+        {
+            int u0 = u_rp [r], nu = u_rp [r + 1] - u0 ;
+            float s = (nu > 0) ? flat_dot_seq_f32 (X, u_c + u0, lv + u_slot [r], nu, X [r]) : X [r] ;
+            X [r] = s * lv [r] ;
+        }
+        b-- ;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Full Refresh of Equilibration az_scale[], az_scaled[], & Full Factor       */
+/* -------------------------------------------------------------------------- */
+
+static void klu_jit_build_equilibration
+(
+    KluJitState *st,
+    const int *Ap,
+    const int *Ai,
+    const double *Az,
+    const int *Q,
+    const double *invRs
+)
+{
+    const int n = st->n ;
+    double * restrict sc = st->az_scale ;
+    double * restrict cs = st->cs_perm ;
+
+    for (int kg = 0 ; kg < n ; kg++)
+    {
+        int oldcol = Q [kg] ;
+        int p0 = Ap [oldcol], p1 = Ap [oldcol + 1] ;
+        double col_cs = 1.0 ;
+        if (st->is_fp32)
+        {
+            double cmax = 0.0 ;
+            for (int p = p0 ; p < p1 ; p++)
+            {
+                double rs_mul = invRs ? invRs [Ai [p]] : 1.0 ;
+                double av = fabs (Az [p] * rs_mul) ;
+                if (av > cmax) cmax = av ;
+            }
+            if (cmax > 0.0 && isfinite (cmax))
+            {
+                int exp2 = 0 ;
+                (void) frexp (cmax, &exp2) ;
+                int sh = 1 - exp2 ;
+                if (sh < -500) sh = -500 ;
+                if (sh >  500) sh =  500 ;
+                col_cs = ldexp (1.0, sh) ;
+            }
+        }
+        cs [kg] = col_cs ;
+        if (invRs != NULL)
+        {
+            for (int p = p0 ; p < p1 ; p++)
+                sc [p] = invRs [Ai [p]] * col_cs ;
+        }
+        else
+        {
+            for (int p = p0 ; p < p1 ; p++)
+                sc [p] = col_cs ;
+        }
+    }
+    st->cached_inv_rs_ptr = invRs ;
+    st->cached_inv_rs0    = invRs ? invRs [0] : 1.0 ;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512dq")))
+static uint64_t klu_jit_run_full_factor
+(
+    KluJitState *st,
+    const int *Ap,
+    const int *Ai,
+    const double *Az,
+    const int *Q,
+    const double *invRs
+)
+{
+    int nz = st->nz_a ;
+    if (!st->az_scale || !st->lu_alloc || (!st->factor_all_fn && !st->has_flat_lu))
+        return 1ULL ;
+
+    double cur_rs0 = invRs ? invRs [0] : 1.0 ;
+    if (st->cached_inv_rs_ptr != invRs || st->cached_inv_rs0 != cur_rs0)
+        klu_jit_build_equilibration (st, Ap, Ai, Az, Q, invRs) ;
+
+    const double * restrict sc = st->az_scale ;
+    if (st->is_fp32)
+    {
+        float * restrict dst = st->az_scaled_f32 ;
+        int p = 0 ;
+        for ( ; p + 7 < nz ; p += 8)
+        {
+            __m512d va = _mm512_loadu_pd (Az + p) ;
+            __m512d vs = _mm512_loadu_pd (sc + p) ;
+            _mm256_storeu_ps (dst + p, _mm512_cvtpd_ps (_mm512_mul_pd (va, vs))) ;
+        }
+        for ( ; p < nz ; p++)
+            dst [p] = (float) (Az [p] * sc [p]) ;
+    }
+    else
+    {
+        double * restrict dst = st->az_scaled ;
+        if (invRs != NULL)
+        {
+            int p = 0 ;
+            for ( ; p + 7 < nz ; p += 8)
+            {
+                __m512d va = _mm512_loadu_pd (Az + p) ;
+                __m512d vs = _mm512_loadu_pd (sc + p) ;
+                _mm512_storeu_pd (dst + p, _mm512_mul_pd (va, vs)) ;
+            }
+            for ( ; p < nz ; p++)
+                dst [p] = Az [p] * sc [p] ;
+        }
+        else
+        {
+            memcpy (dst, Az, (size_t) nz * sizeof (double)) ;
+        }
+    }
+
+    if (st->az_prev)
+    {
+        memcpy (st->az_prev, Az, (size_t) nz * sizeof (double)) ;
+        st->az_prev_valid = 1 ;
+    }
+
+    if (st->has_flat_lu)
+        return st->is_fp32 ? klu_jit_flat_lu_full_f32 (st) : klu_jit_flat_lu_full_f64 (st) ;
+    if (st->is_fp32)
+        return st->factor_all_fn (st->lu_val_f32, st->az_scaled_f32, (float *) st->col_scratch + 32) ;
+    return st->factor_all_fn (st->lu_val, st->az_scaled, (double *) st->col_scratch + 16) ;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1461,25 +3109,35 @@ static void klu_jit_flat_csr_sptrsv (const KluJitState *st, double * restrict X)
 void klu_jit_sync_numeric (klu_numeric *Numeric)
 {
     KluJitState *st = klu_jit_lookup (Numeric) ;
-    if (!st || !st->lu_unsynced || !st->lu_val) return ;
+    if (!st || !st->lu_unsynced || !st->lu_alloc) return ;
 
-    const double * restrict lv = st->lu_val ;
-    int n = st->n ;
+    const int n = st->n ;
+    const int is_f32 = st->is_fp32 ;
+    const double * restrict lv     = st->lu_val ;
+    const float  * restrict lv_f32 = st->lu_val_f32 ;
+    const double * restrict cs     = st->cs_perm ;
     double * restrict Udiag  = (double *) Numeric->Udiag ;
     double * restrict inv_ud = Numeric->ref_inv_udiag ;
     double * restrict Offx   = (double *) Numeric->Offx ;
 
     for (int k = 0 ; k < n ; k++)
     {
-        double inv_u = lv [k] ;
-        if (inv_ud) inv_ud [k] = inv_u ;
-        Udiag [k] = (inv_u != 0.0) ? (1.0 / inv_u) : 0.0 ;
+        double inv_u_eq  = is_f32 ? (double) lv_f32 [k] : lv [k] ;
+        double inv_u_std = inv_u_eq * (cs ? cs [k] : 1.0) ;
+        if (inv_ud) inv_ud [k] = inv_u_std ;
+        Udiag [k] = (inv_u_std != 0.0) ? (1.0 / inv_u_std) : 0.0 ;
     }
     if (Numeric->nzoff > 0)
     {
         memset (Offx, 0, (size_t) Numeric->nzoff * sizeof (double)) ;
         for (int i = 0 ; i < st->n_off_sync ; i++)
-            Offx [st->off_sync [i].orig_pos] = lv [st->off_sync [i].lu_slot] ;
+        {
+            int ls  = st->off_sync [i].lu_slot ;
+            int col = st->off_sync [i].col ;
+            double v = is_f32 ? (double) lv_f32 [ls] : lv [ls] ;
+            if (cs) v /= cs [col] ;
+            Offx [st->off_sync [i].orig_pos] = v ;
+        }
     }
     for (int b = 0 ; b < st->nblocks ; b++)
     {
@@ -1489,14 +3147,23 @@ void klu_jit_sync_numeric (klu_numeric *Numeric)
         int u0 = st->blk_u_sync_off [b], u1 = st->blk_u_sync_off [b + 1] ;
         for (int s = u0 ; s < u1 ; s++)
         {
-            int ls = st->blk_u_sync [s].lu_slot ;
-            lu_dbl [st->blk_u_sync [s].orig_pos] = (ls >= 0) ? lv [ls] : 0.0 ;
+            int ls  = st->blk_u_sync [s].lu_slot ;
+            int col = st->blk_u_sync [s].col ;
+            double v = 0.0 ;
+            if (ls >= 0)
+            {
+                v = is_f32 ? (double) lv_f32 [ls] : lv [ls] ;
+                if (cs) v /= cs [col] ;
+            }
+            lu_dbl [st->blk_u_sync [s].orig_pos] = v ;
         }
         int l0 = st->blk_l_sync_off [b], l1 = st->blk_l_sync_off [b + 1] ;
         for (int s = l0 ; s < l1 ; s++)
         {
             int ls = st->blk_l_sync [s].lu_slot ;
-            lu_dbl [st->blk_l_sync [s].orig_pos] = (ls >= 0) ? lv [ls] : 0.0 ;
+            /* Unit-diagonal L is invariant under right column equilibration D_c! */
+            double v = (ls >= 0) ? (is_f32 ? (double) lv_f32 [ls] : lv [ls]) : 0.0 ;
+            lu_dbl [st->blk_l_sync [s].orig_pos] = v ;
         }
     }
     if (Numeric->ref_az_prev && st->az_prev && st->az_prev_valid)
@@ -1506,7 +3173,7 @@ void klu_jit_sync_numeric (klu_numeric *Numeric)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Dual-Accumulator Row Dot-Product Helper for `jit_sptrsv`                   */
+/* Dual-Accumulator Row Dot-Product Helper for Unrolled `jit_sptrsv`          */
 /* -------------------------------------------------------------------------- */
 
 static void emit_row_dot_into_xmm0
@@ -1518,17 +3185,21 @@ static void emit_row_dot_into_xmm0
     int row_walk_dir,
     const CsrTerm *terms,
     int deg,
-    int csr_base_slot
+    int csr_base_slot,
+    int is_fp32
 )
 {
+    int esz = is_fp32 ? 4 : 8 ;
     int xb ; int32_t xd ;
-    anchor_resolve (b, ax_anchor, row_r * 8, row_walk_dir, &xb, &xd) ;
-    emit_vmovsd_ld (b, 0, xb, xd) ;
+    anchor_resolve (b, ax_anchor, row_r * esz, row_walk_dir, &xb, &xd) ;
+    if (is_fp32) emit_vmovss_ld (b, 0, xb, xd) ;
+    else         emit_vmovsd_ld (b, 0, xb, xd) ;
     if (deg <= 0) return ;
 
     if (deg >= 4)
     {
-        emit_vxorpd_rr (b, 0, 1, 1, 1) ;
+        if (is_fp32) emit_vxorps_rr (b, 0, 1, 1, 1) ;
+        else         emit_vxorpd_rr (b, 0, 1, 1, 1) ;
         int m = 0 ;
         for ( ; m + 1 < deg ; m += 2)
         {
@@ -1536,26 +3207,33 @@ static void emit_row_dot_into_xmm0
             int32_t xd0, xd1, ld0, ld1 ;
             int s0 = (terms [m].lu_slot     >= csr_base_slot) ? 1 : 0 ;
             int s1 = (terms [m + 1].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            anchor_resolve (b, ax_anchor, terms [m].col * 8,         0,  &xb0, &xd0) ;
-            emit_vmovsd_ld (b, 2, xb0, xd0) ;
-            anchor_resolve (b, ax_anchor, terms [m + 1].col * 8,     0,  &xb1, &xd1) ;
-            emit_vmovsd_ld (b, 3, xb1, xd1) ;
+            anchor_resolve (b, ax_anchor, terms [m].col * esz,         0,  &xb0, &xd0) ;
+            if (is_fp32) emit_vmovss_ld (b, 2, xb0, xd0) ;
+            else         emit_vmovsd_ld (b, 2, xb0, xd0) ;
+            anchor_resolve (b, ax_anchor, terms [m + 1].col * esz,     0,  &xb1, &xd1) ;
+            if (is_fp32) emit_vmovss_ld (b, 3, xb1, xd1) ;
+            else         emit_vmovsd_ld (b, 3, xb1, xd1) ;
 
-            anchor_resolve (b, lu_anchor, terms [m].lu_slot * 8,     s0, &lb0, &ld0) ;
-            emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
-            anchor_resolve (b, lu_anchor, terms [m + 1].lu_slot * 8, s1, &lb1, &ld1) ;
-            emit_vfnmadd231sd_mem (b, 1, 3, lb1, ld1) ;
+            anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz,     s0, &lb0, &ld0) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, 2, lb0, ld0) ;
+            else         emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
+            anchor_resolve (b, lu_anchor, terms [m + 1].lu_slot * esz, s1, &lb1, &ld1) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 1, 3, lb1, ld1) ;
+            else         emit_vfnmadd231sd_mem (b, 1, 3, lb1, ld1) ;
         }
         if (m < deg)
         {
             int xb0, lb0 ; int32_t xd0, ld0 ;
             int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            anchor_resolve (b, ax_anchor, terms [m].col * 8,     0,  &xb0, &xd0) ;
-            emit_vmovsd_ld (b, 2, xb0, xd0) ;
-            anchor_resolve (b, lu_anchor, terms [m].lu_slot * 8, s0, &lb0, &ld0) ;
-            emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
+            anchor_resolve (b, ax_anchor, terms [m].col * esz,     0,  &xb0, &xd0) ;
+            if (is_fp32) emit_vmovss_ld (b, 2, xb0, xd0) ;
+            else         emit_vmovsd_ld (b, 2, xb0, xd0) ;
+            anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, 2, lb0, ld0) ;
+            else         emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
         }
-        emit_vaddsd_rr (b, 0, 0, 1) ;
+        if (is_fp32) emit_vaddss_rr (b, 0, 0, 1) ;
+        else         emit_vaddsd_rr (b, 0, 0, 1) ;
     }
     else
     {
@@ -1563,22 +3241,24 @@ static void emit_row_dot_into_xmm0
         {
             int xb0, lb0 ; int32_t xd0, ld0 ;
             int s0 = (terms [m].lu_slot >= csr_base_slot) ? 1 : 0 ;
-            anchor_resolve (b, ax_anchor, terms [m].col * 8,     0,  &xb0, &xd0) ;
-            emit_vmovsd_ld (b, 2, xb0, xd0) ;
-            anchor_resolve (b, lu_anchor, terms [m].lu_slot * 8, s0, &lb0, &ld0) ;
-            emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
+            anchor_resolve (b, ax_anchor, terms [m].col * esz,     0,  &xb0, &xd0) ;
+            if (is_fp32) emit_vmovss_ld (b, 2, xb0, xd0) ;
+            else         emit_vmovsd_ld (b, 2, xb0, xd0) ;
+            anchor_resolve (b, lu_anchor, terms [m].lu_slot * esz, s0, &lb0, &ld0) ;
+            if (is_fp32) emit_vfnmadd231ss_mem (b, 0, 2, lb0, ld0) ;
+            else         emit_vfnmadd231sd_mem (b, 0, 2, lb0, ld0) ;
         }
     }
 }
 
 /* -------------------------------------------------------------------------- */
-/* Emit Straight-Line Branchless LU Unit Function (`unit_fn[u]`)              */
-/*   %rdi = lu_val, %rsi = az_scaled, %rdx = col_scratch + 16                 */
+/* Emit Straight-Line Branchless LU Unit Function (`unit_fn[u]`, FP64 & FP32) */
 /* -------------------------------------------------------------------------- */
 
 static void emit_lu_unit_cols_fn
 (
     JitBuf *jb,
+    int is_fp32,
     const int *unit_cols,
     int n_unit_cols,
     const int *R,
@@ -1604,12 +3284,23 @@ static void emit_lu_unit_cols_fn
 )
 {
     int layer_used_ymm = 0 ;
+    int esz   = is_fp32 ? 4 : 8 ;
+    int cs_mid = is_fp32 ? 32 : 16 ;
     JitAnchor az_anc = { GP_RSI, GP_RAX, 0, 0 } ;
     JitAnchor lu_anc = { GP_RDI, GP_RCX, 0, 0 } ;
 
-    emit_vxorpd_rr (jb, 1, 15, 15, 15) ;
-    emit_vxorpd_rr (jb, 0, 14, 14, 14) ;
-    emit_vmovsd_ld (jb, 13, GP_RDI, -64) ;
+    if (is_fp32)
+    {
+        emit_vxorps_rr (jb, 1, 15, 15, 15) ;
+        emit_vxorps_rr (jb, 0, 14, 14, 14) ;
+        emit_vmovss_ld (jb, 13, GP_RDI, -64) ;
+    }
+    else
+    {
+        emit_vxorpd_rr (jb, 1, 15, 15, 15) ;
+        emit_vxorpd_rr (jb, 0, 14, 14, 14) ;
+        emit_vmovsd_ld (jb, 13, GP_RDI, -64) ;
+    }
 
     for (int idx = 0 ; idx < n_unit_cols && !jb->oom ; idx++)
     {
@@ -1622,232 +3313,309 @@ static void emit_lu_unit_cols_fn
         }
         int allow_az_shift = (col_az_cnt >= 3) ? 1 : 0 ;
 
-            int b  = block_of_col [kg] ;
-            int k1 = R [b] ;
-            int kl = kg - k1 ;
+        int b  = block_of_col [kg] ;
+        int k1 = R [b] ;
+        int kl = kg - k1 ;
 
-            int ulen = cols [kg].u_len ;
-            int llen = cols [kg].l_len ;
-            int total_slots = ulen + 1 + llen ;
-            const int *u_rows  = u_col_rows    + cols [kg].u_col_off ;
-            const int *u_slots = u_col_lu_slot + cols [kg].u_col_off ;
-            const int *l_rows  = row_pool      + cols [kg].l_list_off ;
+        int ulen = cols [kg].u_len ;
+        int llen = cols [kg].l_len ;
+        int total_slots = ulen + 1 + llen ;
+        const int *u_rows  = u_col_rows    + cols [kg].u_col_off ;
+        const int *u_slots = u_col_lu_slot + cols [kg].u_col_off ;
+        const int *l_rows  = row_pool      + cols [kg].l_list_off ;
 
-            for (int s = 0 ; s < ulen ; s++) col_rows_tmp [s] = u_rows [s] ;
-            col_rows_tmp [ulen] = kl ;
-            for (int s = 0 ; s < llen ; s++) col_rows_tmp [ulen + 1 + s] = l_rows [s] ;
+        for (int s = 0 ; s < ulen ; s++) col_rows_tmp [s] = u_rows [s] ;
+        col_rows_tmp [ulen] = kl ;
+        for (int s = 0 ; s < llen ; s++) col_rows_tmp [ulen + 1 + s] = l_rows [s] ;
 
-            for (int s = 0 ; s < total_slots ; s++) col_a_az_idx [s] = -1 ;
-            for (int p = ref_blk_col [kg] ; p < ref_blk_col [kg + 1] ; p++)
+        for (int s = 0 ; s < total_slots ; s++) col_a_az_idx [s] = -1 ;
+        for (int p = ref_blk_col [kg] ; p < ref_blk_col [kg + 1] ; p++)
+        {
+            int az_idx = ref_blk_p [p] ;
+            if (!use_pruning || ever_nz [az_idx])
             {
-                int az_idx = ref_blk_p [p] ;
-                if (!use_pruning || ever_nz [az_idx])
+                int sl = bsearch_int (col_rows_tmp, total_slots, ref_blk_row [p]) ;
+                if (sl >= 0) col_a_az_idx [sl] = az_idx ;
+            }
+        }
+
+        if (total_slots <= 11)
+        {
+            for (int s = 0 ; s < total_slots ; s++)
+            {
+                int reg = 2 + s ;
+                int az_idx = col_a_az_idx [s] ;
+                if (az_idx >= 0)
                 {
-                    int sl = bsearch_int (col_rows_tmp, total_slots, ref_blk_row [p]) ;
-                    if (sl >= 0) col_a_az_idx [sl] = az_idx ;
+                    int sb ; int32_t sd ;
+                    anchor_resolve (jb, &az_anc, az_idx * esz, allow_az_shift, &sb, &sd) ;
+                    if (is_fp32) emit_vmovss_ld (jb, reg, sb, sd) ;
+                    else         emit_vmovsd_ld (jb, reg, sb, sd) ;
+                }
+                else
+                {
+                    if (is_fp32) emit_vxorps_rr (jb, 0, reg, reg, reg) ;
+                    else         emit_vxorpd_rr (jb, 0, reg, reg, reg) ;
                 }
             }
 
-            if (total_slots <= 11)
+            for (int up = 0 ; up < ulen ; up++)
             {
-                for (int s = 0 ; s < total_slots ; s++)
+                int reg_u = 2 + up ;
+                int jg    = k1 + u_rows [up] ;
+                int ub ; int32_t ud ;
+                anchor_resolve (jb, &lu_anc, u_slots [up] * esz, 0, &ub, &ud) ;
+                if (is_fp32) emit_vmovss_st (jb, ub, ud, reg_u) ;
+                else         emit_vmovsd_st (jb, ub, ud, reg_u) ;
+
+                int jl_len  = cols [jg].l_len ;
+                int jl_slot = cols [jg].l_slot ;
+                const int *jl_rows = row_pool + cols [jg].l_list_off ;
+                int n_hits = 0, slo = up + 1 ;
+                for (int lp = 0 ; lp < jl_len ; lp++)
                 {
-                    int reg = 2 + s ;
-                    int az_idx = col_a_az_idx [s] ;
-                    if (az_idx >= 0)
+                    int pos = bsearch_int (col_rows_tmp + slo, total_slots - slo, jl_rows [lp]) ;
+                    dst_slots_tmp [lp] = (pos >= 0) ? (slo + pos) : -1 ;
+                    if (pos >= 0) { slo += pos + 1 ; n_hits++ ; }
+                }
+                int allow_l_shift = (n_hits >= 3) ? 1 : 0 ;
+                for (int lp = 0 ; lp < jl_len ; lp++)
+                {
+                    int dst_s = dst_slots_tmp [lp] ;
+                    if (dst_s >= 0)
                     {
-                        int sb ; int32_t sd ;
-                        anchor_resolve (jb, &az_anc, az_idx * 8, allow_az_shift, &sb, &sd) ;
-                        emit_vmovsd_ld (jb, reg, sb, sd) ;
-                    }
-                    else
-                    {
-                        emit_vxorpd_rr (jb, 0, reg, reg, reg) ;
+                        int lb ; int32_t ld ;
+                        anchor_resolve (jb, &lu_anc, (jl_slot + lp) * esz, allow_l_shift, &lb, &ld) ;
+                        if (is_fp32) emit_vfnmadd231ss_mem (jb, 2 + dst_s, reg_u, lb, ld) ;
+                        else         emit_vfnmadd231sd_mem (jb, 2 + dst_s, reg_u, lb, ld) ;
+                        (*fma_reg_1w)++ ;
                     }
                 }
+            }
 
-                for (int up = 0 ; up < ulen ; up++)
-                {
-                    int reg_u = 2 + up ;
-                    int jg    = k1 + u_rows [up] ;
-                    int ub ; int32_t ud ;
-                    anchor_resolve (jb, &lu_anc, u_slots [up] * 8, 0, &ub, &ud) ;
-                    emit_vmovsd_st (jb, ub, ud, reg_u) ;
-
-                    int jl_len  = cols [jg].l_len ;
-                    int jl_slot = cols [jg].l_slot ;
-                    const int *jl_rows = row_pool + cols [jg].l_list_off ;
-                    int n_hits = 0, slo = up + 1 ;
-                    for (int lp = 0 ; lp < jl_len ; lp++)
-                    {
-                        int pos = bsearch_int (col_rows_tmp + slo, total_slots - slo, jl_rows [lp]) ;
-                        dst_slots_tmp [lp] = (pos >= 0) ? (slo + pos) : -1 ;
-                        if (pos >= 0) { slo += pos + 1 ; n_hits++ ; }
-                    }
-                    int allow_l_shift = (n_hits >= 3) ? 1 : 0 ;
-                    for (int lp = 0 ; lp < jl_len ; lp++)
-                    {
-                        int dst_s = dst_slots_tmp [lp] ;
-                        if (dst_s >= 0)
-                        {
-                            int lb ; int32_t ld ;
-                            anchor_resolve (jb, &lu_anc, (jl_slot + lp) * 8, allow_l_shift, &lb, &ld) ;
-                            emit_vfnmadd231sd_mem (jb, 2 + dst_s, reg_u, lb, ld) ;
-                            (*fma_reg_1w)++ ;
-                        }
-                    }
-                }
-
-                int reg_diag = 2 + ulen ;
+            int reg_diag = 2 + ulen ;
+            if (is_fp32)
+            {
+                emit_vdivss_rr (jb, 0, 13, reg_diag) ;
+                emit_vsubss_rr (jb, 1, 0, 0) ;
+                emit_vorps_rr  (jb, 0, 14, 14, 1) ;
+                emit_vmovss_st (jb, GP_RDI, kg * 4, 0) ;
+            }
+            else
+            {
                 emit_vdivsd_rr (jb, 0, 13, reg_diag) ;
                 emit_vsubsd_rr (jb, 1, 0, 0) ;
                 emit_vorpd_rr  (jb, 0, 14, 14, 1) ;
                 emit_vmovsd_st (jb, GP_RDI, kg * 8, 0) ;
+            }
 
-                int l_base_slot = cols [kg].l_slot ;
-                int allow_l_out = (llen >= 3) ? 1 : 0 ;
-                for (int lp = 0 ; lp < llen ; lp++)
+            int l_base_slot = cols [kg].l_slot ;
+            int allow_l_out = (llen >= 3) ? 1 : 0 ;
+            for (int lp = 0 ; lp < llen ; lp++)
+            {
+                int lb ; int32_t ld ;
+                anchor_resolve (jb, &lu_anc, (l_base_slot + lp) * esz, allow_l_out, &lb, &ld) ;
+                if (is_fp32)
+                {
+                    emit_vmulss_rr (jb, 1, 0, 2 + ulen + 1 + lp) ;
+                    emit_vmovss_st (jb, lb, ld, 1) ;
+                }
+                else
                 {
                     emit_vmulsd_rr (jb, 1, 0, 2 + ulen + 1 + lp) ;
-                    int lb ; int32_t ld ;
-                    anchor_resolve (jb, &lu_anc, (l_base_slot + lp) * 8, allow_l_out, &lb, &ld) ;
                     emit_vmovsd_st (jb, lb, ld, 1) ;
                 }
             }
-            else
+        }
+        else
+        {
+            memset (slot_upd_cnt, 0, (size_t) total_slots * sizeof (int)) ;
+            memset (slot_pin, -1, (size_t) total_slots) ;
+
+            for (int up = 0 ; up < ulen ; up++)
             {
-                memset (slot_upd_cnt, 0, (size_t) total_slots * sizeof (int)) ;
-                memset (slot_pin, -1, (size_t) total_slots) ;
-
-                for (int up = 0 ; up < ulen ; up++)
+                int jg = k1 + u_rows [up] ;
+                int jl_len = cols [jg].l_len ;
+                const int *jl_rows = row_pool + cols [jg].l_list_off ;
+                int slo = up + 1 ;
+                for (int lp = 0 ; lp < jl_len ; lp++)
                 {
-                    int jg = k1 + u_rows [up] ;
-                    int jl_len = cols [jg].l_len ;
-                    const int *jl_rows = row_pool + cols [jg].l_list_off ;
-                    int slo = up + 1 ;
-                    for (int lp = 0 ; lp < jl_len ; lp++)
+                    int pos = bsearch_int (col_rows_tmp + slo, total_slots - slo, jl_rows [lp]) ;
+                    if (pos >= 0)
                     {
-                        int pos = bsearch_int (col_rows_tmp + slo, total_slots - slo, jl_rows [lp]) ;
-                        if (pos >= 0)
-                        {
-                            slot_upd_cnt [slo + pos]++ ;
-                            slo += pos + 1 ;
-                        }
+                        slot_upd_cnt [slo + pos]++ ;
+                        slo += pos + 1 ;
                     }
                 }
+            }
 
-                slot_pin [ulen] = 3 ;
-                int min_pin_thresh = (total_slots <= 24) ? 0 : ((total_slots <= 48) ? 1 : 5) ;
-                for (int pr = 4 ; pr <= 12 ; pr++)
-                {
-                    int best_s = -1, best_c = min_pin_thresh ;
-                    for (int s = 0 ; s < total_slots ; s++)
-                    {
-                        if (slot_pin [s] < 0 && slot_upd_cnt [s] > best_c)
-                        {
-                            best_c = slot_upd_cnt [s] ;
-                            best_s = s ;
-                        }
-                    }
-                    if (best_s < 0) break ;
-                    slot_pin [best_s] = (int8_t) pr ;
-                }
-
+            slot_pin [ulen] = 3 ;
+            int min_pin_thresh = (total_slots <= 24) ? 0 : ((total_slots <= 48) ? 1 : 5) ;
+            for (int pr = 4 ; pr <= 12 ; pr++)
+            {
+                int best_s = -1, best_c = min_pin_thresh ;
                 for (int s = 0 ; s < total_slots ; s++)
                 {
-                    int pr = slot_pin [s] ;
-                    if (pr >= 0)
+                    if (slot_pin [s] < 0 && slot_upd_cnt [s] > best_c)
+                    {
+                        best_c = slot_upd_cnt [s] ;
+                        best_s = s ;
+                    }
+                }
+                if (best_s < 0) break ;
+                slot_pin [best_s] = (int8_t) pr ;
+            }
+
+            for (int s = 0 ; s < total_slots ; s++)
+            {
+                int pr = slot_pin [s] ;
+                if (pr >= 0)
+                {
+                    int az_idx = col_a_az_idx [s] ;
+                    if (az_idx >= 0)
+                    {
+                        int sb ; int32_t sd ;
+                        anchor_resolve (jb, &az_anc, az_idx * esz, allow_az_shift, &sb, &sd) ;
+                        if (is_fp32) emit_vmovss_ld (jb, pr, sb, sd) ;
+                        else         emit_vmovsd_ld (jb, pr, sb, sd) ;
+                    }
+                    else
+                    {
+                        if (is_fp32) emit_vxorps_rr (jb, 0, pr, pr, pr) ;
+                        else         emit_vxorpd_rr (jb, 0, pr, pr, pr) ;
+                    }
+                }
+            }
+
+            for (int s = 0 ; s < total_slots ; )
+            {
+                if (is_fp32 && s + 7 < total_slots &&
+                    slot_pin [s] < 0 && slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0 &&
+                    slot_pin [s + 4] < 0 && slot_pin [s + 5] < 0 && slot_pin [s + 6] < 0 && slot_pin [s + 7] < 0 &&
+                    col_a_az_idx [s] < 0 && col_a_az_idx [s + 1] < 0 && col_a_az_idx [s + 2] < 0 && col_a_az_idx [s + 3] < 0 &&
+                    col_a_az_idx [s + 4] < 0 && col_a_az_idx [s + 5] < 0 && col_a_az_idx [s + 6] < 0 && col_a_az_idx [s + 7] < 0)
+                {
+                    emit_vmovups_st (jb, 1, GP_RDX, (s - cs_mid) * 4, 15) ;
+                    layer_used_ymm = 1 ;
+                    s += 8 ;
+                }
+                else if (s + 3 < total_slots &&
+                         slot_pin [s] < 0 && slot_pin [s + 1] < 0 &&
+                         slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0 &&
+                         col_a_az_idx [s] < 0 && col_a_az_idx [s + 1] < 0 &&
+                         col_a_az_idx [s + 2] < 0 && col_a_az_idx [s + 3] < 0)
+                {
+                    if (is_fp32) emit_vmovups_st (jb, 0, GP_RDX, (s - cs_mid) * 4, 15) ;
+                    else       { emit_vmovupd_st (jb, 1, GP_RDX, (s - cs_mid) * 8, 15) ; layer_used_ymm = 1 ; }
+                    s += 4 ;
+                }
+                else
+                {
+                    if (slot_pin [s] < 0)
                     {
                         int az_idx = col_a_az_idx [s] ;
                         if (az_idx >= 0)
                         {
                             int sb ; int32_t sd ;
-                            anchor_resolve (jb, &az_anc, az_idx * 8, allow_az_shift, &sb, &sd) ;
-                            emit_vmovsd_ld (jb, pr, sb, sd) ;
-                        }
-                        else
-                        {
-                            emit_vxorpd_rr (jb, 0, pr, pr, pr) ;
-                        }
-                    }
-                }
-                for (int s = 0 ; s < total_slots ; )
-                {
-                    if (s + 3 < total_slots &&
-                        slot_pin [s] < 0 && slot_pin [s + 1] < 0 &&
-                        slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0 &&
-                        col_a_az_idx [s] < 0 && col_a_az_idx [s + 1] < 0 &&
-                        col_a_az_idx [s + 2] < 0 && col_a_az_idx [s + 3] < 0)
-                    {
-                        emit_vmovupd_st (jb, 1, GP_RDX, (s - 16) * 8, 15) ;
-                        layer_used_ymm = 1 ;
-                        s += 4 ;
-                    }
-                    else
-                    {
-                        if (slot_pin [s] < 0)
-                        {
-                            int az_idx = col_a_az_idx [s] ;
-                            if (az_idx >= 0)
+                            anchor_resolve (jb, &az_anc, az_idx * esz, allow_az_shift, &sb, &sd) ;
+                            if (is_fp32)
                             {
-                                int sb ; int32_t sd ;
-                                anchor_resolve (jb, &az_anc, az_idx * 8, allow_az_shift, &sb, &sd) ;
-                                emit_vmovsd_ld (jb, 0, sb, sd) ;
-                                emit_vmovsd_st (jb, GP_RDX, (s - 16) * 8, 0) ;
+                                emit_vmovss_ld (jb, 0, sb, sd) ;
+                                emit_vmovss_st (jb, GP_RDX, (s - cs_mid) * 4, 0) ;
                             }
                             else
                             {
-                                emit_vmovsd_st (jb, GP_RDX, (s - 16) * 8, 15) ;
+                                emit_vmovsd_ld (jb, 0, sb, sd) ;
+                                emit_vmovsd_st (jb, GP_RDX, (s - cs_mid) * 8, 0) ;
                             }
                         }
-                        s++ ;
-                    }
-                }
-
-                for (int up = 0 ; up < ulen ; up++)
-                {
-                    int pr_u = slot_pin [up] ;
-                    int ub ; int32_t ud ;
-                    anchor_resolve (jb, &lu_anc, u_slots [up] * 8, 0, &ub, &ud) ;
-
-                    int jg = k1 + u_rows [up] ;
-                    int jl_len = cols [jg].l_len ;
-                    if (jl_len <= 0)
-                    {
-                        if (pr_u >= 0)
-                            emit_vmovsd_st (jb, ub, ud, pr_u) ;
                         else
                         {
-                            emit_vmovsd_ld (jb, 0, GP_RDX, (up - 16) * 8) ;
+                            if (is_fp32) emit_vmovss_st (jb, GP_RDX, (s - cs_mid) * 4, 15) ;
+                            else         emit_vmovsd_st (jb, GP_RDX, (s - cs_mid) * 8, 15) ;
+                        }
+                    }
+                    s++ ;
+                }
+            }
+
+            for (int up = 0 ; up < ulen ; up++)
+            {
+                int pr_u = slot_pin [up] ;
+                int ub ; int32_t ud ;
+                anchor_resolve (jb, &lu_anc, u_slots [up] * esz, 0, &ub, &ud) ;
+
+                int jg = k1 + u_rows [up] ;
+                int jl_len = cols [jg].l_len ;
+                if (jl_len <= 0)
+                {
+                    if (pr_u >= 0)
+                    {
+                        if (is_fp32) emit_vmovss_st (jb, ub, ud, pr_u) ;
+                        else         emit_vmovsd_st (jb, ub, ud, pr_u) ;
+                    }
+                    else
+                    {
+                        if (is_fp32)
+                        {
+                            emit_vmovss_ld (jb, 0, GP_RDX, (up - cs_mid) * 4) ;
+                            emit_vmovss_st (jb, ub, ud, 0) ;
+                        }
+                        else
+                        {
+                            emit_vmovsd_ld (jb, 0, GP_RDX, (up - cs_mid) * 8) ;
                             emit_vmovsd_st (jb, ub, ud, 0) ;
                         }
-                        continue ;
                     }
+                    continue ;
+                }
 
-                    int jl_slot = cols [jg].l_slot ;
-                    const int *jl_rows = row_pool + cols [jg].l_list_off ;
-                    int slo = up + 1, has_4w = 0, has_2w = 0, n_l_insns = 0 ;
-                    for (int lp = 0 ; lp < jl_len ; lp++)
-                    {
-                        int pos = bsearch_int (col_rows_tmp + slo, total_slots - slo, jl_rows [lp]) ;
-                        dst_slots_tmp [lp] = (pos >= 0) ? (slo + pos) : -1 ;
-                        if (pos >= 0) slo += pos + 1 ;
-                    }
-                    for (int lp = 0 ; lp < jl_len ; )
-                    {
-                        int d0 = dst_slots_tmp [lp] ;
-                        if (d0 < 0) { lp++ ; continue ; }
-                        if (slot_pin [d0] >= 0) { n_l_insns++ ; lp++ ; }
-                        else if (lp + 3 < jl_len && dst_slots_tmp [lp + 3] == d0 + 3 &&
-                                 slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0)
-                        { has_4w = 1 ; n_l_insns++ ; lp += 4 ; }
-                        else if (lp + 1 < jl_len && dst_slots_tmp [lp + 1] == d0 + 1 &&
-                                 slot_pin [d0 + 1] < 0)
-                        { has_2w = 1 ; n_l_insns++ ; lp += 2 ; }
-                        else
-                        { n_l_insns++ ; lp++ ; }
-                    }
+                int jl_slot = cols [jg].l_slot ;
+                const int *jl_rows = row_pool + cols [jg].l_list_off ;
+                int slo = up + 1, has_8w = 0, has_4w = 0, has_2w = 0, n_l_insns = 0 ;
+                for (int lp = 0 ; lp < jl_len ; lp++)
+                {
+                    int pos = bsearch_int (col_rows_tmp + slo, total_slots - slo, jl_rows [lp]) ;
+                    dst_slots_tmp [lp] = (pos >= 0) ? (slo + pos) : -1 ;
+                    if (pos >= 0) slo += pos + 1 ;
+                }
+                for (int lp = 0 ; lp < jl_len ; )
+                {
+                    int d0 = dst_slots_tmp [lp] ;
+                    if (d0 < 0) { lp++ ; continue ; }
+                    if (slot_pin [d0] >= 0) { n_l_insns++ ; lp++ ; }
+                    else if (is_fp32 && lp + 7 < jl_len && dst_slots_tmp [lp + 7] == d0 + 7 &&
+                             slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0 &&
+                             slot_pin [d0 + 4] < 0 && slot_pin [d0 + 5] < 0 && slot_pin [d0 + 6] < 0 && slot_pin [d0 + 7] < 0)
+                    { has_8w = 1 ; n_l_insns++ ; lp += 8 ; }
+                    else if (lp + 3 < jl_len && dst_slots_tmp [lp + 3] == d0 + 3 &&
+                             slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0)
+                    { has_4w = 1 ; n_l_insns++ ; lp += 4 ; }
+                    else if (!is_fp32 && lp + 1 < jl_len && dst_slots_tmp [lp + 1] == d0 + 1 &&
+                             slot_pin [d0 + 1] < 0)
+                    { has_2w = 1 ; n_l_insns++ ; lp += 2 ; }
+                    else
+                    { n_l_insns++ ; lp++ ; }
+                }
 
+                if (is_fp32)
+                {
+                    if (pr_u >= 0)
+                    {
+                        emit_vmovss_st (jb, ub, ud, pr_u) ;
+                        if (has_8w)      { emit_vbroadcastss_rr (jb, 1, 0, pr_u) ; layer_used_ymm = 1 ; }
+                        else if (has_4w) { emit_vbroadcastss_rr (jb, 0, 0, pr_u) ; }
+                    }
+                    else
+                    {
+                        if (has_8w)      { emit_vbroadcastss_ld (jb, 1, 0, GP_RDX, (up - cs_mid) * 4) ; layer_used_ymm = 1 ; }
+                        else if (has_4w) { emit_vbroadcastss_ld (jb, 0, 0, GP_RDX, (up - cs_mid) * 4) ; }
+                        else             { emit_vmovss_ld       (jb, 0, GP_RDX, (up - cs_mid) * 4) ; }
+                        emit_vmovss_st (jb, ub, ud, 0) ;
+                    }
+                }
+                else
+                {
                     if (pr_u >= 0)
                     {
                         emit_vmovsd_st (jb, ub, ud, pr_u) ;
@@ -1856,115 +3624,199 @@ static void emit_lu_unit_cols_fn
                     }
                     else
                     {
-                        if (has_4w)      { emit_vbroadcastsd_ld (jb, 0, GP_RDX, (up - 16) * 8) ; layer_used_ymm = 1 ; }
-                        else if (has_2w) { emit_vmovddup_ld     (jb, 0, GP_RDX, (up - 16) * 8) ; }
-                        else             { emit_vmovsd_ld       (jb, 0, GP_RDX, (up - 16) * 8) ; }
+                        if (has_4w)      { emit_vbroadcastsd_ld (jb, 0, GP_RDX, (up - cs_mid) * 8) ; layer_used_ymm = 1 ; }
+                        else if (has_2w) { emit_vmovddup_ld     (jb, 0, GP_RDX, (up - cs_mid) * 8) ; }
+                        else             { emit_vmovsd_ld       (jb, 0, GP_RDX, (up - cs_mid) * 8) ; }
                         emit_vmovsd_st (jb, ub, ud, 0) ;
                     }
-                    int u_scalar_reg = (pr_u >= 0 && !has_4w && !has_2w) ? pr_u : 0 ;
-                    int allow_l_shift = (n_l_insns >= 3) ? 1 : 0 ;
+                }
+                int u_scalar_reg = (pr_u >= 0 && !has_8w && !has_4w && !has_2w) ? pr_u : 0 ;
+                int allow_l_shift = (n_l_insns >= 3) ? 1 : 0 ;
 
-                    for (int lp = 0 ; lp < jl_len ; )
+                for (int lp = 0 ; lp < jl_len ; )
+                {
+                    int d0 = dst_slots_tmp [lp] ;
+                    if (d0 < 0) { lp++ ; continue ; }
+                    int lbreg ; int32_t ldisp ;
+                    anchor_resolve (jb, &lu_anc, (jl_slot + lp) * esz, allow_l_shift, &lbreg, &ldisp) ;
+
+                    int pr_dst = slot_pin [d0] ;
+                    if (pr_dst >= 0)
                     {
-                        int d0 = dst_slots_tmp [lp] ;
-                        if (d0 < 0) { lp++ ; continue ; }
-                        int lbreg ; int32_t ldisp ;
-                        anchor_resolve (jb, &lu_anc, (jl_slot + lp) * 8, allow_l_shift, &lbreg, &ldisp) ;
+                        if (is_fp32) emit_vfnmadd231ss_mem (jb, pr_dst, u_scalar_reg, lbreg, ldisp) ;
+                        else         emit_vfnmadd231sd_mem (jb, pr_dst, u_scalar_reg, lbreg, ldisp) ;
+                        (*fma_reg_1w)++ ;
+                        lp++ ;
+                        continue ;
+                    }
 
-                        int pr_dst = slot_pin [d0] ;
-                        if (pr_dst >= 0)
+                    int32_t ddisp = (d0 - cs_mid) * esz ;
+                    if (is_fp32 && lp + 7 < jl_len && dst_slots_tmp [lp + 7] == d0 + 7 &&
+                        slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0 &&
+                        slot_pin [d0 + 4] < 0 && slot_pin [d0 + 5] < 0 && slot_pin [d0 + 6] < 0 && slot_pin [d0 + 7] < 0)
+                    {
+                        emit_vmovups_ld       (jb, 1, 1, lbreg, ldisp) ;
+                        emit_vfnmadd213ps_mem (jb, 1, 1, 0, GP_RDX, ddisp) ;
+                        emit_vmovups_st       (jb, 1, GP_RDX, ddisp, 1) ;
+                        (*fma_mem_4w) += 2 ;
+                        lp += 8 ;
+                    }
+                    else if (lp + 3 < jl_len && dst_slots_tmp [lp + 3] == d0 + 3 &&
+                             slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0)
+                    {
+                        if (is_fp32)
                         {
-                            emit_vfnmadd231sd_mem (jb, pr_dst, u_scalar_reg, lbreg, ldisp) ;
-                            (*fma_reg_1w)++ ;
-                            lp++ ;
-                            continue ;
+                            emit_vmovups_ld       (jb, 0, 1, lbreg, ldisp) ;
+                            emit_vfnmadd213ps_mem (jb, 0, 1, 0, GP_RDX, ddisp) ;
+                            emit_vmovups_st       (jb, 0, GP_RDX, ddisp, 1) ;
                         }
-
-                        int32_t ddisp = (d0 - 16) * 8 ;
-                        if (lp + 3 < jl_len && dst_slots_tmp [lp + 3] == d0 + 3 &&
-                            slot_pin [d0 + 1] < 0 && slot_pin [d0 + 2] < 0 && slot_pin [d0 + 3] < 0)
+                        else
                         {
                             emit_vmovupd_ld       (jb, 1, 1, lbreg, ldisp) ;
                             emit_vfnmadd213pd_mem (jb, 1, 1, 0, GP_RDX, ddisp) ;
                             emit_vmovupd_st       (jb, 1, GP_RDX, ddisp, 1) ;
-                            (*fma_mem_4w)++ ;
-                            lp += 4 ;
                         }
-                        else if (lp + 1 < jl_len && dst_slots_tmp [lp + 1] == d0 + 1 &&
-                                 slot_pin [d0 + 1] < 0)
+                        (*fma_mem_4w)++ ;
+                        lp += 4 ;
+                    }
+                    else if (!is_fp32 && lp + 1 < jl_len && dst_slots_tmp [lp + 1] == d0 + 1 &&
+                             slot_pin [d0 + 1] < 0)
+                    {
+                        emit_vmovupd_ld       (jb, 0, 1, lbreg, ldisp) ;
+                        emit_vfnmadd213pd_mem (jb, 0, 1, 0, GP_RDX, ddisp) ;
+                        emit_vmovupd_st       (jb, 0, GP_RDX, ddisp, 1) ;
+                        (*fma_mem_2w)++ ;
+                        lp += 2 ;
+                    }
+                    else
+                    {
+                        if (is_fp32)
                         {
-                            emit_vmovupd_ld       (jb, 0, 1, lbreg, ldisp) ;
-                            emit_vfnmadd213pd_mem (jb, 0, 1, 0, GP_RDX, ddisp) ;
-                            emit_vmovupd_st       (jb, 0, GP_RDX, ddisp, 1) ;
-                            (*fma_mem_2w)++ ;
-                            lp += 2 ;
+                            emit_vmovss_ld        (jb, 1, lbreg, ldisp) ;
+                            emit_vfnmadd213ss_mem (jb, 1, u_scalar_reg, GP_RDX, ddisp) ;
+                            emit_vmovss_st        (jb, GP_RDX, ddisp, 1) ;
                         }
                         else
                         {
                             emit_vmovsd_ld        (jb, 1, lbreg, ldisp) ;
                             emit_vfnmadd213sd_mem (jb, 1, u_scalar_reg, GP_RDX, ddisp) ;
                             emit_vmovsd_st        (jb, GP_RDX, ddisp, 1) ;
-                            (*fma_mem_1w)++ ;
-                            lp++ ;
                         }
-                    }
-                }
-
-                emit_vdivsd_rr (jb, 0, 13, 3) ;
-                emit_vsubsd_rr (jb, 1, 0, 0) ;
-                emit_vorpd_rr  (jb, 0, 14, 14, 1) ;
-                emit_vmovsd_st (jb, GP_RDI, kg * 8, 0) ;
-
-                int l_base_slot = cols [kg].l_slot ;
-                int need_bcast4 = 0, need_bcast2 = 0, n_l_stores = 0 ;
-                for (int lp = 0 ; lp < llen ; )
-                {
-                    int s = ulen + 1 + lp ;
-                    n_l_stores++ ;
-                    if (slot_pin [s] >= 0) { lp++ ; continue ; }
-                    if (lp + 3 < llen && slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0)
-                    { need_bcast4 = 1 ; lp += 4 ; }
-                    else if (lp + 1 < llen && slot_pin [s + 1] < 0)
-                    { need_bcast2 = 1 ; lp += 2 ; }
-                    else
-                    { lp++ ; }
-                }
-                if (need_bcast4)      { emit_vbroadcastsd_rr (jb, 0, 0) ; layer_used_ymm = 1 ; }
-                else if (need_bcast2) { emit_vmovddup_rr (jb, 0, 0) ; }
-
-                int allow_l_out = (n_l_stores >= 3) ? 1 : 0 ;
-                for (int lp = 0 ; lp < llen ; )
-                {
-                    int s = ulen + 1 + lp ;
-                    int lbreg ; int32_t ldisp ;
-                    anchor_resolve (jb, &lu_anc, (l_base_slot + lp) * 8, allow_l_out, &lbreg, &ldisp) ;
-                    int pr = slot_pin [s] ;
-                    if (pr >= 0)
-                    {
-                        emit_vmulsd_rr (jb, 1, 0, pr) ;
-                        emit_vmovsd_st (jb, lbreg, ldisp, 1) ;
-                        lp++ ;
-                    }
-                    else if (lp + 3 < llen && slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0)
-                    {
-                        emit_vmulpd_mem (jb, 1, 1, 0, GP_RDX, (s - 16) * 8) ;
-                        emit_vmovupd_st (jb, 1, lbreg, ldisp, 1) ;
-                        lp += 4 ;
-                    }
-                    else if (lp + 1 < llen && slot_pin [s + 1] < 0)
-                    {
-                        emit_vmulpd_mem (jb, 0, 1, 0, GP_RDX, (s - 16) * 8) ;
-                        emit_vmovupd_st (jb, 0, lbreg, ldisp, 1) ;
-                        lp += 2 ;
-                    }
-                    else
-                    {
-                        emit_vmulsd_mem (jb, 1, 0, GP_RDX, (s - 16) * 8) ;
-                        emit_vmovsd_st  (jb, lbreg, ldisp, 1) ;
+                        (*fma_mem_1w)++ ;
                         lp++ ;
                     }
                 }
             }
+
+            if (is_fp32)
+            {
+                emit_vdivss_rr (jb, 0, 13, 3) ;
+                emit_vsubss_rr (jb, 1, 0, 0) ;
+                emit_vorps_rr  (jb, 0, 14, 14, 1) ;
+                emit_vmovss_st (jb, GP_RDI, kg * 4, 0) ;
+            }
+            else
+            {
+                emit_vdivsd_rr (jb, 0, 13, 3) ;
+                emit_vsubsd_rr (jb, 1, 0, 0) ;
+                emit_vorpd_rr  (jb, 0, 14, 14, 1) ;
+                emit_vmovsd_st (jb, GP_RDI, kg * 8, 0) ;
+            }
+
+            int l_base_slot = cols [kg].l_slot ;
+            int need_bcast8 = 0, need_bcast4 = 0, need_bcast2 = 0, n_l_stores = 0 ;
+            for (int lp = 0 ; lp < llen ; )
+            {
+                int s = ulen + 1 + lp ;
+                n_l_stores++ ;
+                if (slot_pin [s] >= 0) { lp++ ; continue ; }
+                if (is_fp32 && lp + 7 < llen &&
+                    slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0 &&
+                    slot_pin [s + 4] < 0 && slot_pin [s + 5] < 0 && slot_pin [s + 6] < 0 && slot_pin [s + 7] < 0)
+                { need_bcast8 = 1 ; lp += 8 ; }
+                else if (lp + 3 < llen && slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0)
+                { need_bcast4 = 1 ; lp += 4 ; }
+                else if (!is_fp32 && lp + 1 < llen && slot_pin [s + 1] < 0)
+                { need_bcast2 = 1 ; lp += 2 ; }
+                else
+                { lp++ ; }
+            }
+            if (is_fp32)
+            {
+                if (need_bcast8)      { emit_vbroadcastss_rr (jb, 1, 0, 0) ; layer_used_ymm = 1 ; }
+                else if (need_bcast4) { emit_vbroadcastss_rr (jb, 0, 0, 0) ; }
+            }
+            else
+            {
+                if (need_bcast4)      { emit_vbroadcastsd_rr (jb, 0, 0) ; layer_used_ymm = 1 ; }
+                else if (need_bcast2) { emit_vmovddup_rr (jb, 0, 0) ; }
+            }
+
+            int allow_l_out = (n_l_stores >= 3) ? 1 : 0 ;
+            for (int lp = 0 ; lp < llen ; )
+            {
+                int s = ulen + 1 + lp ;
+                int lbreg ; int32_t ldisp ;
+                anchor_resolve (jb, &lu_anc, (l_base_slot + lp) * esz, allow_l_out, &lbreg, &ldisp) ;
+                int pr = slot_pin [s] ;
+                if (pr >= 0)
+                {
+                    if (is_fp32)
+                    {
+                        emit_vmulss_rr (jb, 1, 0, pr) ;
+                        emit_vmovss_st (jb, lbreg, ldisp, 1) ;
+                    }
+                    else
+                    {
+                        emit_vmulsd_rr (jb, 1, 0, pr) ;
+                        emit_vmovsd_st (jb, lbreg, ldisp, 1) ;
+                    }
+                    lp++ ;
+                }
+                else if (is_fp32 && lp + 7 < llen &&
+                         slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0 &&
+                         slot_pin [s + 4] < 0 && slot_pin [s + 5] < 0 && slot_pin [s + 6] < 0 && slot_pin [s + 7] < 0)
+                {
+                    emit_vmulps_mem (jb, 1, 1, 0, GP_RDX, (s - cs_mid) * 4) ;
+                    emit_vmovups_st (jb, 1, lbreg, ldisp, 1) ;
+                    lp += 8 ;
+                }
+                else if (lp + 3 < llen && slot_pin [s + 1] < 0 && slot_pin [s + 2] < 0 && slot_pin [s + 3] < 0)
+                {
+                    if (is_fp32)
+                    {
+                        emit_vmulps_mem (jb, 0, 1, 0, GP_RDX, (s - cs_mid) * 4) ;
+                        emit_vmovups_st (jb, 0, lbreg, ldisp, 1) ;
+                    }
+                    else
+                    {
+                        emit_vmulpd_mem (jb, 1, 1, 0, GP_RDX, (s - cs_mid) * 8) ;
+                        emit_vmovupd_st (jb, 1, lbreg, ldisp, 1) ;
+                    }
+                    lp += 4 ;
+                }
+                else if (!is_fp32 && lp + 1 < llen && slot_pin [s + 1] < 0)
+                {
+                    emit_vmulpd_mem (jb, 0, 1, 0, GP_RDX, (s - cs_mid) * 8) ;
+                    emit_vmovupd_st (jb, 0, lbreg, ldisp, 1) ;
+                    lp += 2 ;
+                }
+                else
+                {
+                    if (is_fp32)
+                    {
+                        emit_vmulss_mem (jb, 1, 0, GP_RDX, (s - cs_mid) * 4) ;
+                        emit_vmovss_st  (jb, lbreg, ldisp, 1) ;
+                    }
+                    else
+                    {
+                        emit_vmulsd_mem (jb, 1, 0, GP_RDX, (s - cs_mid) * 8) ;
+                        emit_vmovsd_st  (jb, lbreg, ldisp, 1) ;
+                    }
+                    lp++ ;
+                }
+            }
+        }
     }
 
     emit_vmovq_rax_xmm (jb, 14) ;
@@ -1979,7 +3831,7 @@ static void slice_cols_by_weight
     const long long *col_flops,
     long long base_w,
     int n_slices,
-    int *slice_off /* [n_slices + 1] */
+    int *slice_off
 )
 {
     slice_off [0] = 0 ;
@@ -2021,7 +3873,7 @@ static void slice_cols_by_weight
 }
 
 /* -------------------------------------------------------------------------- */
-/* Core Matrix Compiler: Layer0/Layer1 Split + Transitive-Reduced DAG + SpTRSV*/
+/* Core Matrix Compiler: Equilibration + Contiguous-CSC Flat OR Unrolled JIT  */
 /* -------------------------------------------------------------------------- */
 
 static int klu_jit_compile
@@ -2039,7 +3891,6 @@ static int klu_jit_compile
 #else
     double t0 = 0.0 ;
 #endif
-    (void) Ap ;
 
     klu_jit_release_compiled (st) ;
 
@@ -2057,18 +3908,22 @@ static int klu_jit_compile
     const int *ref_blk_row = Numeric->ref_blk_row ;
     const double *invRs    = (st->scale > 0) ? Numeric->ref_inv_rs : NULL ;
 
+    int km_ef = 0 ;
+    const unsigned char *km_nl_az = klu_jit_find_nl_az (Numeric, nz_a, &km_ef) ;
+    if (km_ef) st->exp_fast = 1 ;
+    st->is_fp32 = klu_jit_decide_fp32 (n, st->is_submatrix, st->exp_fast) ;
+    const int is_fp32 = st->is_fp32 ;
+    const int esz     = is_fp32 ? 4 : 8 ;
+
     long long raw_lu_nnz = (long long) Numeric->lnz + (long long) Numeric->unz + (long long) Numeric->nzoff ;
-    if (n <= 0 || nz_a <= 0 || raw_lu_nnz > 2000000LL)
+    if (n <= 0 || nz_a <= 0 || raw_lu_nnz > 20000000LL)
     {
         st->uncompilable = 1 ;
         return 0 ;
     }
 
-    /* ---------------------------------------------------------------------- */
-    /* 1. Build Guarded Zero Set `z_guard` from `st->ever_nz`                 */
-    /* ---------------------------------------------------------------------- */
-    int use_pruning = (st->recompile_cnt < 6) ;
-    /* Never prune 1x1 singleton diagonal entries so direct singleton C-invert always has its az_idx */
+    /* 1. Build Guarded Zero Set `z_guard` (skip dead-fill pruning on >= 10k VLSI matrices) */
+    int use_pruning = (st->recompile_cnt < 6 && n < 10000) ;
     for (int b = 0 ; b < nblocks ; b++)
     {
         if (R [b + 1] - R [b] == 1)
@@ -2097,9 +3952,7 @@ static int klu_jit_compile
         }
     }
 
-    /* ---------------------------------------------------------------------- */
-    /* 2A. Analyze Active Pattern + Assign CSC `L` Slots (`[n .. n+l_act)`)   */
-    /* ---------------------------------------------------------------------- */
+    /* 2. Analyze Active Pattern & Assign CSC `L` Slots `[n .. n+l_act)` */
     size_t total_orig_u = 0, total_orig_l = 0 ;
     int n_singletons = 0 ;
     for (int b = 0 ; b < nblocks ; b++)
@@ -2164,16 +4017,18 @@ static int klu_jit_compile
     {
         int p0 = Offp [k], p1 = Offp [k + 1] ;
         cols [k].off_col_off = off_act_total ;
+        cols [k].l_max_row   = -1 ;
         int cnt = 0 ;
         for (int p = p0 ; p < p1 ; p++)
         {
             int az_idx = ref_off_p [p] ;
             if (!use_pruning || st->ever_nz [az_idx])
             {
-                off_col_rows [off_act_total + cnt]    = Offi [p] ;
-                off_col_az   [off_act_total + cnt]    = az_idx ;
-                off_col_opos [off_act_total + cnt]    = p ;
+                off_col_rows    [off_act_total + cnt] = Offi [p] ;
+                off_col_az      [off_act_total + cnt] = az_idx ;
+                off_col_opos    [off_act_total + cnt] = p ;
                 off_col_lu_slot [off_act_total + cnt] = -1 ;
+                off_sync        [off_act_total + cnt].col = k ;
                 cnt++ ;
             }
         }
@@ -2198,7 +4053,6 @@ static int klu_jit_compile
         {
             if (ref_blk_col [k1 + 1] - ref_blk_col [k1] != 1)
             {
-                /* Structurally empty singleton -> let standard KLU handle singularity */
                 free (z_guard) ; free (cols) ; free (row_pool) ;
                 free (off_col_rows) ; free (off_col_az) ; free (off_col_opos) ; free (off_col_lu_slot) ;
                 free (u_col_rows) ; free (u_col_lu_slot) ; free (u_sync_act_idx) ; free (col_flops) ;
@@ -2258,6 +4112,7 @@ static int klu_jit_compile
                 int jl   = tmp_pairs [up].row ;
                 int opos = tmp_pairs [up].orig_pos ;
                 blk_u_sync [u_sync_cur].orig_pos = opos ;
+                blk_u_sync [u_sync_cur].col      = kg ;
                 if (!use_pruning || row_act [jl])
                 {
                     int uidx = u_act_total + u_act ;
@@ -2305,23 +4160,24 @@ static int klu_jit_compile
             {
                 int rl   = tmp_pairs [lp].row ;
                 int opos = tmp_pairs [lp].orig_pos ;
+                blk_l_sync [l_sync_cur].orig_pos = opos ;
+                blk_l_sync [l_sync_cur].col      = kg ;
                 if (!use_pruning || row_act [rl])
                 {
                     int slot_here = (int) cur_lu_slot + l_act ;
                     row_pool [pool_len++] = rl ;
                     l_act++ ;
-                    blk_l_sync [l_sync_cur].orig_pos = opos ;
-                    blk_l_sync [l_sync_cur].lu_slot  = slot_here ;
+                    blk_l_sync [l_sync_cur].lu_slot = slot_here ;
                     l_sync_cur++ ;
                 }
                 else
                 {
-                    blk_l_sync [l_sync_cur].orig_pos = opos ;
-                    blk_l_sync [l_sync_cur].lu_slot  = -1 ;
+                    blk_l_sync [l_sync_cur].lu_slot = -1 ;
                     l_sync_cur++ ;
                 }
             }
             cols [kg].l_len = l_act ;
+            cols [kg].l_max_row = (l_act > 0) ? row_pool [cols [kg].l_list_off + l_act - 1] : -1 ;
             cur_lu_slot += (size_t) l_act ;
             act_lu_nnz  += u_act + l_act ;
 
@@ -2333,9 +4189,7 @@ static int klu_jit_compile
     blk_l_sync_off [nblocks] = l_sync_cur ;
     free (tmp_pairs) ; free (row_act) ; free (touch_list) ;
 
-    long long est_bytes = act_flops * 7LL + act_lu_nnz * 14LL + (long long) n * 48LL ;
-    if (est_bytes > (long long) KLU_JIT_MAX_CODE_BYTES ||
-        (cur_lu_slot + (size_t) off_act_total + (size_t) u_act_total) > (size_t) 200000000u)
+    if ((cur_lu_slot + (size_t) off_act_total + (size_t) u_act_total) > (size_t) 200000000u)
     {
         free (z_guard) ; free (cols) ; free (row_pool) ;
         free (off_col_rows) ; free (off_col_az) ; free (off_col_opos) ; free (off_col_lu_slot) ;
@@ -2346,147 +4200,208 @@ static int klu_jit_compile
         return 0 ;
     }
 
-    /* ---------------------------------------------------------------------- */
-    /* 2B. Build CSR Row Lists & Assign Sequential Row-Major Slots for Off/U  */
-    /* ---------------------------------------------------------------------- */
-    int *off_rp       = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
-    int *l_rp         = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
-    int *u_rp         = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
-    CsrTerm *off_csr  = (CsrTerm *) malloc ((size_t) (off_act_total + 1) * sizeof (CsrTerm)) ;
-    int *off_csr_back = (int *) malloc ((size_t) (off_act_total + 1) * sizeof (int)) ;
-    CsrTerm *l_csr    = (CsrTerm *) malloc ((pool_len + 1) * sizeof (CsrTerm)) ;
-    CsrTerm *u_csr    = (CsrTerm *) malloc ((size_t) (u_act_total + 1) * sizeof (CsrTerm)) ;
-    int *u_csr_back   = (int *) malloc ((size_t) (u_act_total + 1) * sizeof (int)) ;
-    int *csr_cur      = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
-
-    if (!off_rp || !l_rp || !u_rp || !off_csr || !off_csr_back ||
-        !l_csr || !u_csr || !u_csr_back || !csr_cur)
+    /* Decide execution tier BEFORE assigning U/Off slots:
+     *   - VLSI / >3.6 MB LU code (n >= 10,000, e.g. riscv): Contiguous-CSC AVX-512 Per-Column Flat Engine
+     *   - <10,000 matrices (pll, sar12, sdm16, ti12, opa1k): Register-Pinned Unrolled x86-64 JIT for LU,
+     *     paired with L1i-resident 4-Accumulator Flat-CSR SpTRSV whenever SpTRSV code > 450 KB (sdm16, ti12)
+     *     so Unrolled LU machine code stays resident in Zen 5's 1 MiB L2 cache without SpTRSV eviction! */
+    size_t est_lu_bytes = (size_t) act_flops * (is_fp32 ? 5u : 7u)
+                        + ((size_t) off_act_total + pool_len + (size_t) u_act_total) * 8u
+                        + (size_t) n * 24u ;
+    size_t est_sptrsv_bytes = ((size_t) off_act_total + pool_len + (size_t) u_act_total) * (is_fp32 ? 12u : 15u)
+                            + (size_t) n * 24u ;
+    int use_flat_lu  = (g_jit_avx512_ok && (est_lu_bytes > g_jit_flat_lu_b || n >= 10000)) ? 1 : 0 ;
+    int use_flat_csr = (!use_flat_lu && est_sptrsv_bytes > g_jit_flat_slv_b) ? 1 : 0 ;
+    if (!use_flat_lu)
     {
-        free (off_rp) ; free (l_rp) ; free (u_rp) ;
-        free (off_csr) ; free (off_csr_back) ; free (l_csr) ; free (u_csr) ; free (u_csr_back) ; free (csr_cur) ;
-        free (z_guard) ; free (cols) ; free (row_pool) ;
-        free (off_col_rows) ; free (off_col_az) ; free (off_col_opos) ; free (off_col_lu_slot) ;
-        free (u_col_rows) ; free (u_col_lu_slot) ; free (u_sync_act_idx) ; free (col_flops) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        return 0 ;
-    }
-
-    for (int i = 0 ; i < off_act_total ; i++)
-        off_rp [off_col_rows [i] + 1]++ ;
-    for (int r = 0 ; r < n ; r++)
-        off_rp [r + 1] += off_rp [r] ;
-    memcpy (csr_cur, off_rp, (size_t) n * sizeof (int)) ;
-    for (int c = 0 ; c < n ; c++)
-    {
-        int base = cols [c].off_col_off, olen = cols [c].off_len ;
-        for (int m = 0 ; m < olen ; m++)
+        size_t need_code = est_lu_bytes + (use_flat_csr ? 0u : est_sptrsv_bytes) ;
+        if (need_code > KLU_JIT_MAX_CODE_BYTES)
         {
-            int idx = base + m ;
-            int pos = csr_cur [off_col_rows [idx]]++ ;
-            off_csr [pos].col     = c ;
-            off_csr [pos].lu_slot = -1 ;
-            off_csr_back [pos]    = idx ;
-        }
-    }
-
-    for (int b = 0 ; b < nblocks ; b++)
-    {
-        int k1 = R [b], k2 = R [b + 1] ;
-        if (k2 - k1 <= 1) continue ;
-        for (int c = k1 ; c < k2 ; c++)
-        {
-            const int *lrows = row_pool + cols [c].l_list_off ;
-            for (int m = 0 ; m < cols [c].l_len ; m++)
-                l_rp [k1 + lrows [m] + 1]++ ;
-            const int *urows = u_col_rows + cols [c].u_col_off ;
-            for (int m = 0 ; m < cols [c].u_len ; m++)
-                u_rp [k1 + urows [m] + 1]++ ;
-        }
-    }
-    for (int r = 0 ; r < n ; r++)
-    {
-        l_rp [r + 1] += l_rp [r] ;
-        u_rp [r + 1] += u_rp [r] ;
-    }
-    memcpy (csr_cur, l_rp, (size_t) n * sizeof (int)) ;
-    for (int b = 0 ; b < nblocks ; b++)
-    {
-        int k1 = R [b], k2 = R [b + 1] ;
-        if (k2 - k1 <= 1) continue ;
-        for (int c = k1 ; c < k2 ; c++)
-        {
-            const int *lrows = row_pool + cols [c].l_list_off ;
-            int lslot = cols [c].l_slot ;
-            for (int m = 0 ; m < cols [c].l_len ; m++)
+            if (g_jit_avx512_ok)
             {
-                int pos = csr_cur [k1 + lrows [m]]++ ;
-                l_csr [pos].col     = c ;
-                l_csr [pos].lu_slot = lslot + m ;
+                use_flat_lu  = 1 ;
+                use_flat_csr = 0 ;
             }
-        }
-    }
-    memcpy (csr_cur, u_rp, (size_t) n * sizeof (int)) ;
-    for (int b = 0 ; b < nblocks ; b++)
-    {
-        int k1 = R [b], k2 = R [b + 1] ;
-        if (k2 - k1 <= 1) continue ;
-        for (int c = k1 ; c < k2 ; c++)
-        {
-            int ubase = cols [c].u_col_off, ulen = cols [c].u_len ;
-            for (int m = 0 ; m < ulen ; m++)
+            else
             {
-                int uidx = ubase + m ;
-                int pos  = csr_cur [k1 + u_col_rows [uidx]]++ ;
-                u_csr [pos].col     = c ;
-                u_csr [pos].lu_slot = -1 ;
-                u_csr_back [pos]    = uidx ;
+                free (z_guard) ; free (cols) ; free (row_pool) ;
+                free (off_col_rows) ; free (off_col_az) ; free (off_col_opos) ; free (off_col_lu_slot) ;
+                free (u_col_rows) ; free (u_col_lu_slot) ; free (u_sync_act_idx) ; free (col_flops) ;
+                free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+                free (blk_u_sync) ; free (blk_l_sync) ;
+                st->uncompilable = 1 ;
+                return 0 ;
             }
         }
     }
 
+    CsrTerm *off_csr = NULL, *l_csr = NULL, *u_csr = NULL ;
+    int *off_rp = NULL, *l_rp = NULL, *u_rp = NULL ;
     int csr_base_slot = (int) cur_lu_slot ;
-    for (int b = nblocks - 1 ; b >= 0 ; )
+
+    if (use_flat_lu)
     {
-        int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
-        if (nk == 1)
+        /* Contiguous-CSC slot assignment for U(:, k) and Off(:, k) */
+        for (int k = 0 ; k < n ; k++)
         {
-            int b_lo = b ;
-            while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
-                b_lo-- ;
-            for (int r = k2 - 1 ; r >= R [b_lo] ; r--)
-            {
-                for (int pos = off_rp [r] ; pos < off_rp [r + 1] ; pos++)
-                {
-                    int slot = (int) cur_lu_slot++ ;
-                    off_csr [pos].lu_slot               = slot ;
-                    off_col_lu_slot [off_csr_back [pos]] = slot ;
-                }
-            }
-            b = b_lo - 1 ;
+            cols [k].u_slot = (int) cur_lu_slot ;
+            int ubase = cols [k].u_col_off, ulen = cols [k].u_len ;
+            for (int m = 0 ; m < ulen ; m++)
+                u_col_lu_slot [ubase + m] = (int) cur_lu_slot++ ;
         }
-        else
+        for (int k = 0 ; k < n ; k++)
         {
-            for (int r = k1 ; r < k2 ; r++)
-            {
-                for (int pos = off_rp [r] ; pos < off_rp [r + 1] ; pos++)
-                {
-                    int slot = (int) cur_lu_slot++ ;
-                    off_csr [pos].lu_slot               = slot ;
-                    off_col_lu_slot [off_csr_back [pos]] = slot ;
-                }
-            }
-            for (int r = k2 - 1 ; r >= k1 ; r--)
-            {
-                for (int pos = u_rp [r] ; pos < u_rp [r + 1] ; pos++)
-                {
-                    int slot = (int) cur_lu_slot++ ;
-                    u_csr [pos].lu_slot             = slot ;
-                    u_col_lu_slot [u_csr_back [pos]] = slot ;
-                }
-            }
-            b-- ;
+            cols [k].off_slot = (int) cur_lu_slot ;
+            int obase = cols [k].off_col_off, olen = cols [k].off_len ;
+            for (int m = 0 ; m < olen ; m++)
+                off_col_lu_slot [obase + m] = (int) cur_lu_slot++ ;
         }
+    }
+    else
+    {
+        /* Row-Major CSR slot assignment for Unrolled `jit_sptrsv` */
+        off_rp            = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
+        l_rp              = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
+        u_rp              = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
+        off_csr           = (CsrTerm *) malloc ((size_t) (off_act_total + 1) * sizeof (CsrTerm)) ;
+        int *off_csr_back = (int *) malloc ((size_t) (off_act_total + 1) * sizeof (int)) ;
+        l_csr             = (CsrTerm *) malloc ((pool_len + 1) * sizeof (CsrTerm)) ;
+        u_csr             = (CsrTerm *) malloc ((size_t) (u_act_total + 1) * sizeof (CsrTerm)) ;
+        int *u_csr_back   = (int *) malloc ((size_t) (u_act_total + 1) * sizeof (int)) ;
+        int *csr_cur      = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
+
+        if (!off_rp || !l_rp || !u_rp || !off_csr || !off_csr_back ||
+            !l_csr || !u_csr || !u_csr_back || !csr_cur)
+        {
+            free (off_rp) ; free (l_rp) ; free (u_rp) ;
+            free (off_csr) ; free (off_csr_back) ; free (l_csr) ; free (u_csr) ; free (u_csr_back) ; free (csr_cur) ;
+            free (z_guard) ; free (cols) ; free (row_pool) ;
+            free (off_col_rows) ; free (off_col_az) ; free (off_col_opos) ; free (off_col_lu_slot) ;
+            free (u_col_rows) ; free (u_col_lu_slot) ; free (u_sync_act_idx) ; free (col_flops) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            return 0 ;
+        }
+
+        for (int i = 0 ; i < off_act_total ; i++)
+            off_rp [off_col_rows [i] + 1]++ ;
+        for (int r = 0 ; r < n ; r++)
+            off_rp [r + 1] += off_rp [r] ;
+        memcpy (csr_cur, off_rp, (size_t) n * sizeof (int)) ;
+        for (int c = 0 ; c < n ; c++)
+        {
+            int base = cols [c].off_col_off, olen = cols [c].off_len ;
+            for (int m = 0 ; m < olen ; m++)
+            {
+                int idx = base + m ;
+                int pos = csr_cur [off_col_rows [idx]]++ ;
+                off_csr [pos].col     = c ;
+                off_csr [pos].lu_slot = -1 ;
+                off_csr_back [pos]    = idx ;
+            }
+        }
+
+        for (int b = 0 ; b < nblocks ; b++)
+        {
+            int k1 = R [b], k2 = R [b + 1] ;
+            if (k2 - k1 <= 1) continue ;
+            for (int c = k1 ; c < k2 ; c++)
+            {
+                const int *lrows = row_pool + cols [c].l_list_off ;
+                for (int m = 0 ; m < cols [c].l_len ; m++)
+                    l_rp [k1 + lrows [m] + 1]++ ;
+                const int *urows = u_col_rows + cols [c].u_col_off ;
+                for (int m = 0 ; m < cols [c].u_len ; m++)
+                    u_rp [k1 + urows [m] + 1]++ ;
+            }
+        }
+        for (int r = 0 ; r < n ; r++)
+        {
+            l_rp [r + 1] += l_rp [r] ;
+            u_rp [r + 1] += u_rp [r] ;
+        }
+        memcpy (csr_cur, l_rp, (size_t) n * sizeof (int)) ;
+        for (int b = 0 ; b < nblocks ; b++)
+        {
+            int k1 = R [b], k2 = R [b + 1] ;
+            if (k2 - k1 <= 1) continue ;
+            for (int c = k1 ; c < k2 ; c++)
+            {
+                const int *lrows = row_pool + cols [c].l_list_off ;
+                int lslot = cols [c].l_slot ;
+                for (int m = 0 ; m < cols [c].l_len ; m++)
+                {
+                    int pos = csr_cur [k1 + lrows [m]]++ ;
+                    l_csr [pos].col     = c ;
+                    l_csr [pos].lu_slot = lslot + m ;
+                }
+            }
+        }
+        memcpy (csr_cur, u_rp, (size_t) n * sizeof (int)) ;
+        for (int b = 0 ; b < nblocks ; b++)
+        {
+            int k1 = R [b], k2 = R [b + 1] ;
+            if (k2 - k1 <= 1) continue ;
+            for (int c = k1 ; c < k2 ; c++)
+            {
+                int ubase = cols [c].u_col_off, ulen = cols [c].u_len ;
+                for (int m = 0 ; m < ulen ; m++)
+                {
+                    int uidx = ubase + m ;
+                    int pos  = csr_cur [k1 + u_col_rows [uidx]]++ ;
+                    u_csr [pos].col     = c ;
+                    u_csr [pos].lu_slot = -1 ;
+                    u_csr_back [pos]    = uidx ;
+                }
+            }
+        }
+
+        for (int b = nblocks - 1 ; b >= 0 ; )
+        {
+            int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+            if (nk == 1)
+            {
+                int b_lo = b ;
+                while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
+                    b_lo-- ;
+                for (int r = k2 - 1 ; r >= R [b_lo] ; r--)
+                {
+                    for (int pos = off_rp [r] ; pos < off_rp [r + 1] ; pos++)
+                    {
+                        int slot = (int) cur_lu_slot++ ;
+                        off_csr [pos].lu_slot               = slot ;
+                        off_col_lu_slot [off_csr_back [pos]] = slot ;
+                    }
+                }
+                b = b_lo - 1 ;
+            }
+            else
+            {
+                for (int r = k1 ; r < k2 ; r++)
+                {
+                    for (int pos = off_rp [r] ; pos < off_rp [r + 1] ; pos++)
+                    {
+                        int slot = (int) cur_lu_slot++ ;
+                        off_csr [pos].lu_slot               = slot ;
+                        off_col_lu_slot [off_csr_back [pos]] = slot ;
+                    }
+                }
+                for (int r = k2 - 1 ; r >= k1 ; r--)
+                {
+                    for (int pos = u_rp [r] ; pos < u_rp [r + 1] ; pos++)
+                    {
+                        int slot = (int) cur_lu_slot++ ;
+                        u_csr [pos].lu_slot             = slot ;
+                        u_col_lu_slot [u_csr_back [pos]] = slot ;
+                    }
+                }
+                b-- ;
+            }
+        }
+
+        free (off_csr_back) ;
+        free (u_csr_back) ;
+        free (csr_cur) ;
     }
 
     for (int i = 0 ; i < off_act_total ; i++)
@@ -2501,45 +4416,30 @@ static int klu_jit_compile
         blk_u_sync [s].lu_slot = (uidx >= 0) ? u_col_lu_slot [uidx] : -1 ;
     }
 
-    free (off_col_rows) ; free (off_col_opos) ;
-    free (off_csr_back) ; free (u_csr_back) ; free (u_sync_act_idx) ;
-    free (csr_cur) ;
+    free (off_col_opos) ;
+    free (u_sync_act_idx) ;
 
-    /* ---------------------------------------------------------------------- */
-    /* 3. Non-Interleaved 128-Unit Partitioning + Precomputed 128-Bit DAG     */
-    /*    Band 0: Passive-Linear DAG Prefix | Band 1: Flop-Balanced Nonlinear */
-    /*    Leaf Units: Passive Singletons, NL Singletons, Dedicated Off Copies */
-    /* ---------------------------------------------------------------------- */
-    const unsigned char *km_nl_az = klu_jit_find_nl_az (Numeric, nz_a) ;
-    const uint8_t *warm_nl_az     = st->warmup_nl_az ;
-
+    /* 3. Layer 0 (Passive RC Prefix) / Layer 1 Analysis */
+    const uint8_t *warm_nl_az = st->warmup_nl_az ;
     int *block_of_col   = (int *) malloc ((size_t) n * sizeof (int)) ;
     uint8_t *col_layer  = (uint8_t *) calloc ((size_t) n, 1) ;
-    int *col_to_unit    = (int *) malloc ((size_t) n * sizeof (int)) ;
     int *layer0_cols    = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
     int *layer1_cols    = (int *) malloc ((size_t) (n + 1) * sizeof (int)) ;
-    uint8_t *unit_of_az = (uint8_t *) malloc ((size_t) nz_a) ;
     KluAzDirectPair *sing_lin_list = (KluAzDirectPair *) malloc ((size_t) (n_singletons + 1) * sizeof (KluAzDirectPair)) ;
     KluAzDirectPair *sing_nl_list  = (KluAzDirectPair *) malloc ((size_t) (n_singletons + 1) * sizeof (KluAzDirectPair)) ;
 
-    if (!block_of_col || !col_layer || !col_to_unit || !layer0_cols || !layer1_cols ||
-        !unit_of_az || !sing_lin_list || !sing_nl_list)
+    if (!block_of_col || !col_layer || !layer0_cols || !layer1_cols || !sing_lin_list || !sing_nl_list)
     {
-        free (block_of_col) ; free (col_layer) ; free (col_to_unit) ;
-        free (layer0_cols) ; free (layer1_cols) ; free (unit_of_az) ;
+        free (block_of_col) ; free (col_layer) ; free (layer0_cols) ; free (layer1_cols) ;
         free (sing_lin_list) ; free (sing_nl_list) ;
-        free (off_rp) ; free (l_rp) ; free (u_rp) ;
-        free (off_csr) ; free (l_csr) ; free (u_csr) ;
-        free (off_col_az) ; free (off_col_lu_slot) ;
+        free (off_rp) ; free (l_rp) ; free (u_rp) ; free (off_csr) ; free (l_csr) ; free (u_csr) ;
+        free (off_col_rows) ; free (off_col_az) ; free (off_col_lu_slot) ;
         free (u_col_rows) ; free (u_col_lu_slot) ; free (col_flops) ;
         free (z_guard) ; free (cols) ; free (row_pool) ;
         free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
         free (blk_u_sync) ; free (blk_l_sync) ;
         return 0 ;
     }
-
-    memset (unit_of_az, 0xFF, (size_t) nz_a) ;
-    for (int k = 0 ; k < n ; k++) col_to_unit [k] = -1 ;
 
     int n_layer0 = 0, n_layer1 = 0, n_sing_lin = 0, n_sing_nl = 0 ;
     long long l0_flops = 0, l1_flops = 0 ;
@@ -2620,276 +4520,315 @@ static int klu_jit_compile
             }
         }
     }
+    free (col_layer) ;
 
-    int reserve_leaf = (n_sing_lin > 0 ? 1 : 0)
-                     + (n_sing_nl  > 0 ? 1 : 0)
-                     + (off_act_total > 0 ? 1 : 0) ;
-    int avail_lu = KLU_JIT_MAX_UNITS - reserve_leaf ;
-    int n_u0 = 0, n_u1 = 0 ;
-
-    if (n_layer0 > 0 && n_layer1 > 0)
-    {
-        long long w0 = l0_flops + 8LL * n_layer0 ;
-        long long w1 = l1_flops + 12LL * n_layer1 ;
-        int est0 = (int) ((w0 * avail_lu + (w0 + w1) / 2) / (w0 + w1)) ;
-        if (est0 < 1) est0 = 1 ;
-        if (est0 > 32) est0 = 32 ;
-        if (est0 > n_layer0) est0 = n_layer0 ;
-        if (avail_lu - est0 > n_layer1)
-            est0 = (n_layer0 < (avail_lu - n_layer1)) ? n_layer0 : (avail_lu - n_layer1) ;
-        if (est0 >= avail_lu) est0 = avail_lu - 1 ;
-        n_u0 = est0 ;
-        n_u1 = (n_layer1 < (avail_lu - n_u0)) ? n_layer1 : (avail_lu - n_u0) ;
-    }
-    else if (n_layer0 > 0)
-    {
-        n_u0 = (n_layer0 < avail_lu) ? n_layer0 : avail_lu ;
-    }
-    else if (n_layer1 > 0)
-    {
-        n_u1 = (n_layer1 < avail_lu) ? n_layer1 : avail_lu ;
-    }
-
-    int u0_slice [KLU_JIT_MAX_UNITS + 1] ;
-    int u1_slice [KLU_JIT_MAX_UNITS + 1] ;
-    slice_cols_by_weight (layer0_cols, n_layer0, col_flops, 8LL,  n_u0, u0_slice) ;
-    slice_cols_by_weight (layer1_cols, n_layer1, col_flops, 12LL, n_u1, u1_slice) ;
-
-    int n_units    = 0 ;
-    int u_sing_lin = -1, u_sing_nl = -1, u_off = -1 ;
+    /* ---------------------------------------------------------------------- */
+    /* 4A. Build Contiguous-CSC Per-Column Incremental Flat Engine            */
+    /* ---------------------------------------------------------------------- */
+    uint8_t *unit_of_az = NULL ;
+    int n_units = 0, n_l0_units = 0 ;
     uint64_t l0_mask_lo = 0ULL, l0_mask_hi = 0ULL ;
-
-    if (n_sing_lin > 0)
-    {
-        u_sing_lin = n_units++ ;
-        if (u_sing_lin < 64) l0_mask_lo |= (1ULL << u_sing_lin) ;
-        else                 l0_mask_hi |= (1ULL << (u_sing_lin - 64)) ;
-        for (int i = 0 ; i < n_sing_lin ; i++)
-            unit_of_az [sing_lin_list [i].az_idx] = (uint8_t) u_sing_lin ;
-    }
-
-    int u_l0_base = n_units ;
-    for (int s = 0 ; s < n_u0 ; s++)
-    {
-        int u = n_units++ ;
-        if (u < 64) l0_mask_lo |= (1ULL << u) ;
-        else        l0_mask_hi |= (1ULL << (u - 64)) ;
-        for (int idx = u0_slice [s] ; idx < u0_slice [s + 1] ; idx++)
-            col_to_unit [layer0_cols [idx]] = u ;
-    }
-    int n_l0_units = n_units ;
-
-    int u_l1_base = n_units ;
-    for (int s = 0 ; s < n_u1 ; s++)
-    {
-        int u = n_units++ ;
-        for (int idx = u1_slice [s] ; idx < u1_slice [s + 1] ; idx++)
-            col_to_unit [layer1_cols [idx]] = u ;
-    }
-
-    if (n_sing_nl > 0)
-    {
-        u_sing_nl = n_units++ ;
-        for (int i = 0 ; i < n_sing_nl ; i++)
-            unit_of_az [sing_nl_list [i].az_idx] = (uint8_t) u_sing_nl ;
-    }
-    if (off_act_total > 0)
-    {
-        u_off = n_units++ ;
-        for (int i = 0 ; i < off_act_total ; i++)
-            unit_of_az [off_col_az [i]] = (uint8_t) u_off ;
-    }
-
-    for (int b = 0 ; b < nblocks ; b++)
-    {
-        int k1 = R [b], k2 = R [b + 1] ;
-        if (k2 - k1 <= 1) continue ;
-        for (int kg = k1 ; kg < k2 ; kg++)
-        {
-            uint8_t u = (uint8_t) col_to_unit [kg] ;
-            for (int p = ref_blk_col [kg] ; p < ref_blk_col [kg + 1] ; p++)
-            {
-                int az_idx = ref_blk_p [p] ;
-                if (!use_pruning || st->ever_nz [az_idx])
-                    unit_of_az [az_idx] = u ;
-            }
-        }
-    }
-
-    /* Precompute exact 128-bit transitive closure across all n_units! */
-    memset (st->dep_mask, 0, sizeof (st->dep_mask)) ;
-    for (int u = 0 ; u < n_units ; u++)
-    {
-        st->dep_mask [u].lo = (u < 64)  ? (1ULL << u) : 0ULL ;
-        st->dep_mask [u].hi = (u >= 64) ? (1ULL << (u - 64)) : 0ULL ;
-    }
-    for (int b = 0 ; b < nblocks ; b++)
-    {
-        int k1 = R [b], k2 = R [b + 1] ;
-        if (k2 - k1 <= 1) continue ;
-        for (int kg = k1 ; kg < k2 ; kg++)
-        {
-            int u = col_to_unit [kg] ;
-            const int *u_rows = u_col_rows + cols [kg].u_col_off ;
-            int ulen = cols [kg].u_len ;
-            for (int up = 0 ; up < ulen ; up++)
-            {
-                int jg = k1 + u_rows [up] ;
-                if (cols [jg].l_len <= 0) continue ;
-                int uj = col_to_unit [jg] ;
-                if (uj >= 0 && uj < u)
-                {
-                    if (u < 64) st->dep_mask [uj].lo |= (1ULL << u) ;
-                    else        st->dep_mask [uj].hi |= (1ULL << (u - 64)) ;
-                }
-            }
-        }
-    }
-    for (int u = u_l1_base + n_u1 - 1 ; u >= 0 ; u--)
-    {
-        uint64_t mlo = st->dep_mask [u].lo, mhi = st->dep_mask [u].hi ;
-        for (int v = u + 1 ; v < u_l1_base + n_u1 ; v++)
-        {
-            int bit = (v < 64) ? ((int) ((mlo >> v) & 1ULL)) : ((int) ((mhi >> (v - 64)) & 1ULL)) ;
-            if (bit)
-            {
-                mlo |= st->dep_mask [v].lo ;
-                mhi |= st->dep_mask [v].hi ;
-            }
-        }
-        st->dep_mask [u].lo = mlo ;
-        st->dep_mask [u].hi = mhi ;
-    }
-
-    free (col_layer) ; free (col_to_unit) ; free (col_flops) ;
-
-    /* ---------------------------------------------------------------------- */
-    /* 4. Emit 128 Straight-Line Branchless `unit_fn[u]` (or L1i Flat-LU)     */
-    /* ---------------------------------------------------------------------- */
-    size_t est_lu_bytes = (size_t) act_flops * 7u
-                        + ((size_t) off_act_total + pool_len + (size_t) u_act_total) * 8u
-                        + (size_t) n * 24u ;
-    int use_flat_lu = (est_lu_bytes > g_jit_flat_lu_b) ? 1 : 0 ;
-
-    JitBuf jb ;
-    jb_init (&jb, use_flat_lu ? 4096 : (size_t) (est_bytes > 65536 ? est_bytes : 65536)) ;
-
-    size_t unit_code_off [KLU_JIT_MAX_UNITS] ;
-    memset (unit_code_off, 0, sizeof (unit_code_off)) ;
-    int *col_rows_tmp  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
-    int *col_a_az_idx  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
-    int *dst_slots_tmp = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
-    int *slot_upd_cnt  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
-    int8_t *slot_pin   = (int8_t *) malloc ((size_t) (max_nk + 16)) ;
-    CsrTerm *row_buf   = (CsrTerm *) malloc ((size_t) (n + 16) * sizeof (CsrTerm)) ;
-
-    if (jb.oom || n_units <= 0 || !col_rows_tmp || !col_a_az_idx || !dst_slots_tmp ||
-        !slot_upd_cnt || !slot_pin || !row_buf)
-    {
-        jb_free (&jb) ;
-        free (col_rows_tmp) ; free (col_a_az_idx) ; free (dst_slots_tmp) ;
-        free (slot_upd_cnt) ; free (slot_pin) ; free (row_buf) ;
-        free (block_of_col) ; free (layer0_cols) ; free (layer1_cols) ;
-        free (unit_of_az) ; free (sing_lin_list) ; free (sing_nl_list) ;
-        free (off_col_az) ; free (off_col_lu_slot) ;
-        free (off_rp) ; free (l_rp) ; free (u_rp) ;
-        free (off_csr) ; free (l_csr) ; free (u_csr) ;
-        free (u_col_rows) ; free (u_col_lu_slot) ;
-        free (z_guard) ; free (cols) ; free (row_pool) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        return 0 ;
-    }
-
-    int *f_az_p          = NULL ;
-    KluSyncPair *f_az_s  = NULL ;
-    int *f_unit_cols     = NULL ;
-    KluAzDirectPair *f_off_pairs = NULL ;
-    uint8_t f_unit_kind [KLU_JIT_MAX_UNITS] ;
-    int f_unit_off [KLU_JIT_MAX_UNITS + 1] ;
-    memset (f_unit_kind, 0, sizeof (f_unit_kind)) ;
-    memset (f_unit_off, 0, sizeof (f_unit_off)) ;
+    long long fma_reg_1w = 0, fma_mem_1w = 0, fma_mem_2w = 0, fma_mem_4w = 0 ;
+    size_t l0_bytes = 0, l1_bytes = 0, sptrsv_bytes = 0 ;
+    void *exec_mem = NULL ;
+    size_t mmap_sz = 0 ;
 
     if (use_flat_lu)
     {
-        f_az_p      = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
-        f_az_s      = (KluSyncPair *) malloc ((size_t) (nz_a + 1) * sizeof (KluSyncPair)) ;
-        f_unit_cols = (int *) malloc ((size_t) (n_layer0 + n_layer1 + 1) * sizeof (int)) ;
-        f_off_pairs = (KluAzDirectPair *) malloc ((size_t) (off_act_total + 1) * sizeof (KluAzDirectPair)) ;
-        if (!f_az_p || !f_az_s || !f_unit_cols || !f_off_pairs)
+        free (col_flops) ;
+        free (layer0_cols) ;
+        free (layer1_cols) ;
+        free (sing_lin_list) ;
+        free (sing_nl_list) ;
+        free (off_col_lu_slot) ;
+        free (u_col_lu_slot) ;
+
+        int *f_R                 = (int *) malloc ((size_t) (nblocks + 1) * sizeof (int)) ;
+        int *f_qinv              = (int *) malloc ((size_t) n * sizeof (int)) ;
+        uint8_t *f_is_sing       = (uint8_t *) calloc ((size_t) n, 1) ;
+        int32_t *f_sing_az       = (int32_t *) calloc ((size_t) n, sizeof (int32_t)) ;
+        int *f_az_p              = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
+        KluSyncPair *f_az_s      = (KluSyncPair *) malloc ((size_t) (nz_a + 1) * sizeof (KluSyncPair)) ;
+        uint8_t *f_col_a_dirty   = (uint8_t *) calloc ((size_t) n, 1) ;
+        uint8_t *f_col_l_dirty   = (uint8_t *) calloc ((size_t) n, 1) ;
+        int32_t *f_col_fdr       = (int32_t *) calloc ((size_t) n, sizeof (int32_t)) ;
+        int32_t *f_blk_fdirty    = (int32_t *) malloc ((size_t) (nblocks + 1) * sizeof (int32_t)) ;
+        int32_t *f_dirty_blks    = (int32_t *) malloc ((size_t) (nblocks + 1) * sizeof (int32_t)) ;
+        int32_t *f_dirty_l_cols  = (int32_t *) malloc ((size_t) (n + 1) * sizeof (int32_t)) ;
+        int *col_rows_tmp        = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
+        float *f_lx_prev_f32     = is_fp32  ? (float *)  calloc (pool_len + 1, sizeof (float))  : NULL ;
+        double *f_lx_prev_f64    = !is_fp32 ? (double *) calloc (pool_len + 1, sizeof (double)) : NULL ;
+
+        if (!f_R || !f_qinv || !f_is_sing || !f_sing_az || !f_az_p || !f_az_s ||
+            !f_col_a_dirty || !f_col_l_dirty || !f_col_fdr || !f_blk_fdirty ||
+            !f_dirty_blks || !f_dirty_l_cols || !col_rows_tmp ||
+            (is_fp32 && !f_lx_prev_f32) || (!is_fp32 && !f_lx_prev_f64))
         {
-            free (f_az_p) ; free (f_az_s) ; free (f_unit_cols) ; free (f_off_pairs) ;
-            f_az_p = f_unit_cols = NULL ;
-            f_az_s = NULL ; f_off_pairs = NULL ;
-            use_flat_lu = 0 ;
+            free (f_R) ; free (f_qinv) ; free (f_is_sing) ; free (f_sing_az) ;
+            free (f_az_p) ; free (f_az_s) ; free (f_col_a_dirty) ; free (f_col_l_dirty) ;
+            free (f_col_fdr) ; free (f_blk_fdirty) ; free (f_dirty_blks) ;
+            free (f_dirty_l_cols) ; free (col_rows_tmp) ;
+            free (f_lx_prev_f32) ; free (f_lx_prev_f64) ;
+            free (block_of_col) ; free (cols) ; free (row_pool) ;
+            free (u_col_rows) ; free (off_col_rows) ; free (off_col_az) ;
+            free (z_guard) ; free (off_sync) ; free (blk_u_sync_off) ;
+            free (blk_l_sync_off) ; free (blk_u_sync) ; free (blk_l_sync) ;
+            return 0 ;
         }
-        else
+
+        memcpy (f_R, R, (size_t) (nblocks + 1) * sizeof (int)) ;
+        for (int b = 0 ; b < nblocks ; b++)
         {
-            int cur_az = 0 ;
-            for (int k = 0 ; k < n ; k++)
+            f_blk_fdirty [b] = INT_MAX ;
+            if (R [b + 1] - R [b] == 1)
             {
-                f_az_p [k] = cur_az ;
-                int b = block_of_col [k], k1 = R [b], nk = R [b + 1] - k1 ;
-                if (nk <= 1) continue ;
-                int kl = k - k1, ulen = cols [k].u_len, llen = cols [k].l_len ;
-                int total_slots = ulen + 1 + llen ;
-                const int *ur = u_col_rows + cols [k].u_col_off ;
-                const int *lr = row_pool   + cols [k].l_list_off ;
-                for (int s = 0 ; s < ulen ; s++) col_rows_tmp [s] = ur [s] ;
-                col_rows_tmp [ulen] = kl ;
-                for (int s = 0 ; s < llen ; s++) col_rows_tmp [ulen + 1 + s] = lr [s] ;
-                for (int p = ref_blk_col [k] ; p < ref_blk_col [k + 1] ; p++)
+                int k1 = R [b] ;
+                f_is_sing [k1] = 1 ;
+                f_sing_az [k1] = ref_blk_p [ref_blk_col [k1]] ;
+            }
+        }
+        for (int k = 0 ; k < n ; k++)
+            f_qinv [Q [k]] = k ;
+
+        int cur_az = 0 ;
+        for (int k = 0 ; k < n ; k++)
+        {
+            f_az_p [k] = cur_az ;
+            int b = block_of_col [k], k1 = R [b], nk = R [b + 1] - k1 ;
+            if (nk <= 1) continue ;
+            int kl = k - k1, ulen = cols [k].u_len, llen = cols [k].l_len ;
+            int total_slots = ulen + 1 + llen ;
+            const int *ur = u_col_rows + cols [k].u_col_off ;
+            const int *lr = row_pool   + cols [k].l_list_off ;
+            for (int s = 0 ; s < ulen ; s++) col_rows_tmp [s] = ur [s] ;
+            col_rows_tmp [ulen] = kl ;
+            for (int s = 0 ; s < llen ; s++) col_rows_tmp [ulen + 1 + s] = lr [s] ;
+            int cstart = cur_az ;
+            for (int p = ref_blk_col [k] ; p < ref_blk_col [k + 1] ; p++)
+            {
+                int az_idx = ref_blk_p [p] ;
+                if (!use_pruning || st->ever_nz [az_idx])
                 {
-                    int az_idx = ref_blk_p [p] ;
-                    if (!use_pruning || st->ever_nz [az_idx])
+                    int rl = ref_blk_row [p] ;
+                    if (bsearch_int (col_rows_tmp, total_slots, rl) >= 0)
                     {
-                        int rl = ref_blk_row [p] ;
-                        if (bsearch_int (col_rows_tmp, total_slots, rl) >= 0)
-                        {
-                            f_az_s [cur_az].orig_pos = rl ;
-                            f_az_s [cur_az].lu_slot  = az_idx ;
-                            cur_az++ ;
-                        }
+                        f_az_s [cur_az].orig_pos = rl ;
+                        f_az_s [cur_az].lu_slot  = az_idx ;
+                        f_az_s [cur_az].col      = k ;
+                        cur_az++ ;
                     }
                 }
             }
-            f_az_p [n] = cur_az ;
-            for (int i = 0 ; i < off_act_total ; i++)
-            {
-                f_off_pairs [i].az_idx = off_col_az      [i] ;
-                f_off_pairs [i].target = off_col_lu_slot [i] ;
-            }
-            int ucur = 0 ;
-            for (int u = 0 ; u < n_units ; u++)
-            {
-                f_unit_off [u] = ucur ;
-                if (u == u_sing_lin)      f_unit_kind [u] = 1 ;
-                else if (u == u_sing_nl)  f_unit_kind [u] = 2 ;
-                else if (u == u_off)      f_unit_kind [u] = 3 ;
-                else if (u >= u_l0_base && u < u_l0_base + n_u0)
-                {
-                    f_unit_kind [u] = 0 ;
-                    int s = u - u_l0_base, len = u0_slice [s + 1] - u0_slice [s] ;
-                    memcpy (f_unit_cols + ucur, layer0_cols + u0_slice [s], (size_t) len * sizeof (int)) ;
-                    ucur += len ;
-                }
-                else
-                {
-                    f_unit_kind [u] = 0 ;
-                    int s = u - u_l1_base, len = u1_slice [s + 1] - u1_slice [s] ;
-                    memcpy (f_unit_cols + ucur, layer1_cols + u1_slice [s], (size_t) len * sizeof (int)) ;
-                    ucur += len ;
-                }
-            }
-            f_unit_off [n_units] = ucur ;
+            if (cur_az - cstart > 1)
+                sort_sync_by_orig (f_az_s + cstart, cur_az - cstart) ;
         }
+        f_az_p [n] = cur_az ;
+        free (col_rows_tmp) ;
+
+        st->has_flat_lu       = 1 ;
+        st->has_flat_csc      = 1 ;
+        st->f_R               = f_R ;
+        st->f_qinv            = f_qinv ;
+        st->f_blk_of_col      = block_of_col ;
+        st->f_is_sing         = f_is_sing ;
+        st->f_sing_az         = f_sing_az ;
+        st->f_cols            = cols ;
+        st->f_u_col_rows      = u_col_rows ;
+        st->f_row_pool        = row_pool ;
+        st->f_off_rows        = off_col_rows ;
+        st->f_off_az          = off_col_az ;
+        st->f_az_p            = f_az_p ;
+        st->f_az_scat         = f_az_s ;
+        st->f_pool_len        = pool_len ;
+        st->f_col_a_dirty     = f_col_a_dirty ;
+        st->f_col_l_dirty     = f_col_l_dirty ;
+        st->f_col_fdr         = f_col_fdr ;
+        st->f_blk_first_dirty = f_blk_fdirty ;
+        st->f_dirty_blks      = f_dirty_blks ;
+        st->f_dirty_l_cols    = f_dirty_l_cols ;
+        st->f_lx_prev_f32     = f_lx_prev_f32 ;
+        st->f_lx_prev_f64     = f_lx_prev_f64 ;
     }
-
-    long long fma_reg_1w = 0, fma_mem_1w = 0, fma_mem_2w = 0, fma_mem_4w = 0 ;
-    size_t l0_bytes = 0, l1_bytes = 0, factor_all_off = 0 ;
-
-    if (!use_flat_lu)
+    else
     {
+        /* ------------------------------------------------------------------ */
+        /* 4B. Build L2-Resident 128-Unit Unrolled x86-64 Machine-Code Tier   */
+        /* ------------------------------------------------------------------ */
+        free (off_col_rows) ;
+        int *col_to_unit = (int *) malloc ((size_t) n * sizeof (int)) ;
+        unit_of_az       = (uint8_t *) malloc ((size_t) nz_a) ;
+        int *col_rows_tmp  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
+        int *col_a_az_idx  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
+        int *dst_slots_tmp = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
+        int *slot_upd_cnt  = (int *) malloc ((size_t) (max_nk + 16) * sizeof (int)) ;
+        int8_t *slot_pin   = (int8_t *) malloc ((size_t) (max_nk + 16)) ;
+        CsrTerm *row_buf   = (CsrTerm *) malloc ((size_t) (n + 16) * sizeof (CsrTerm)) ;
+
+        if (!col_to_unit || !unit_of_az || !col_rows_tmp || !col_a_az_idx ||
+            !dst_slots_tmp || !slot_upd_cnt || !slot_pin || !row_buf)
+        {
+            free (col_to_unit) ; free (unit_of_az) ;
+            free (col_rows_tmp) ; free (col_a_az_idx) ; free (dst_slots_tmp) ;
+            free (slot_upd_cnt) ; free (slot_pin) ; free (row_buf) ;
+            free (block_of_col) ; free (layer0_cols) ; free (layer1_cols) ;
+            free (sing_lin_list) ; free (sing_nl_list) ; free (col_flops) ;
+            free (off_col_az) ; free (off_col_lu_slot) ;
+            free (off_rp) ; free (l_rp) ; free (u_rp) ;
+            free (off_csr) ; free (l_csr) ; free (u_csr) ;
+            free (u_col_rows) ; free (u_col_lu_slot) ;
+            free (z_guard) ; free (cols) ; free (row_pool) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            return 0 ;
+        }
+
+        memset (unit_of_az, 0xFF, (size_t) nz_a) ;
+        for (int k = 0 ; k < n ; k++) col_to_unit [k] = -1 ;
+
+        int reserve_leaf = (n_sing_lin > 0 ? 1 : 0)
+                         + (n_sing_nl  > 0 ? 1 : 0)
+                         + (off_act_total > 0 ? 1 : 0) ;
+        int avail_lu = KLU_JIT_MAX_UNITS - reserve_leaf ;
+        int n_u0 = 0, n_u1 = 0 ;
+
+        if (n_layer0 > 0 && n_layer1 > 0)
+        {
+            long long w0 = l0_flops + 8LL * n_layer0 ;
+            long long w1 = l1_flops + 12LL * n_layer1 ;
+            int est0 = (int) ((w0 * avail_lu + (w0 + w1) / 2) / (w0 + w1)) ;
+            if (est0 < 1) est0 = 1 ;
+            if (est0 > 32) est0 = 32 ;
+            if (est0 > n_layer0) est0 = n_layer0 ;
+            if (avail_lu - est0 > n_layer1)
+                est0 = (n_layer0 < (avail_lu - n_layer1)) ? n_layer0 : (avail_lu - n_layer1) ;
+            if (est0 >= avail_lu) est0 = avail_lu - 1 ;
+            n_u0 = est0 ;
+            n_u1 = (n_layer1 < (avail_lu - n_u0)) ? n_layer1 : (avail_lu - n_u0) ;
+        }
+        else if (n_layer0 > 0)
+        {
+            n_u0 = (n_layer0 < avail_lu) ? n_layer0 : avail_lu ;
+        }
+        else if (n_layer1 > 0)
+        {
+            n_u1 = (n_layer1 < avail_lu) ? n_layer1 : avail_lu ;
+        }
+
+        int u0_slice [KLU_JIT_MAX_UNITS + 1] ;
+        int u1_slice [KLU_JIT_MAX_UNITS + 1] ;
+        slice_cols_by_weight (layer0_cols, n_layer0, col_flops, 8LL,  n_u0, u0_slice) ;
+        slice_cols_by_weight (layer1_cols, n_layer1, col_flops, 12LL, n_u1, u1_slice) ;
+
+        int u_sing_lin = -1, u_sing_nl = -1, u_off = -1 ;
+        if (n_sing_lin > 0)
+        {
+            u_sing_lin = n_units++ ;
+            if (u_sing_lin < 64) l0_mask_lo |= (1ULL << u_sing_lin) ;
+            else                 l0_mask_hi |= (1ULL << (u_sing_lin - 64)) ;
+            for (int i = 0 ; i < n_sing_lin ; i++)
+                unit_of_az [sing_lin_list [i].az_idx] = (uint8_t) u_sing_lin ;
+        }
+
+        int u_l0_base = n_units ;
+        for (int s = 0 ; s < n_u0 ; s++)
+        {
+            int u = n_units++ ;
+            if (u < 64) l0_mask_lo |= (1ULL << u) ;
+            else        l0_mask_hi |= (1ULL << (u - 64)) ;
+            for (int idx = u0_slice [s] ; idx < u0_slice [s + 1] ; idx++)
+                col_to_unit [layer0_cols [idx]] = u ;
+        }
+        n_l0_units = n_units ;
+
+        int u_l1_base = n_units ;
+        for (int s = 0 ; s < n_u1 ; s++)
+        {
+            int u = n_units++ ;
+            for (int idx = u1_slice [s] ; idx < u1_slice [s + 1] ; idx++)
+                col_to_unit [layer1_cols [idx]] = u ;
+        }
+
+        if (n_sing_nl > 0)
+        {
+            u_sing_nl = n_units++ ;
+            for (int i = 0 ; i < n_sing_nl ; i++)
+                unit_of_az [sing_nl_list [i].az_idx] = (uint8_t) u_sing_nl ;
+        }
+        if (off_act_total > 0)
+        {
+            u_off = n_units++ ;
+            for (int i = 0 ; i < off_act_total ; i++)
+                unit_of_az [off_col_az [i]] = (uint8_t) u_off ;
+        }
+
+        for (int b = 0 ; b < nblocks ; b++)
+        {
+            int k1 = R [b], k2 = R [b + 1] ;
+            if (k2 - k1 <= 1) continue ;
+            for (int kg = k1 ; kg < k2 ; kg++)
+            {
+                uint8_t u = (uint8_t) col_to_unit [kg] ;
+                for (int p = ref_blk_col [kg] ; p < ref_blk_col [kg + 1] ; p++)
+                {
+                    int az_idx = ref_blk_p [p] ;
+                    if (!use_pruning || st->ever_nz [az_idx])
+                        unit_of_az [az_idx] = u ;
+                }
+            }
+        }
+
+        memset (st->dep_mask, 0, sizeof (st->dep_mask)) ;
+        for (int u = 0 ; u < n_units ; u++)
+        {
+            st->dep_mask [u].lo = (u < 64)  ? (1ULL << u) : 0ULL ;
+            st->dep_mask [u].hi = (u >= 64) ? (1ULL << (u - 64)) : 0ULL ;
+        }
+        for (int b = 0 ; b < nblocks ; b++)
+        {
+            int k1 = R [b], k2 = R [b + 1] ;
+            if (k2 - k1 <= 1) continue ;
+            for (int kg = k1 ; kg < k2 ; kg++)
+            {
+                int u = col_to_unit [kg] ;
+                const int *u_rows = u_col_rows + cols [kg].u_col_off ;
+                int ulen = cols [kg].u_len ;
+                for (int up = 0 ; up < ulen ; up++)
+                {
+                    int jg = k1 + u_rows [up] ;
+                    if (cols [jg].l_len <= 0) continue ;
+                    int uj = col_to_unit [jg] ;
+                    if (uj >= 0 && uj < u)
+                    {
+                        if (u < 64) st->dep_mask [uj].lo |= (1ULL << u) ;
+                        else        st->dep_mask [uj].hi |= (1ULL << (u - 64)) ;
+                    }
+                }
+            }
+        }
+        for (int u = u_l1_base + n_u1 - 1 ; u >= 0 ; u--)
+        {
+            uint64_t mlo = st->dep_mask [u].lo, mhi = st->dep_mask [u].hi ;
+            for (int v = u + 1 ; v < u_l1_base + n_u1 ; v++)
+            {
+                int bit = (v < 64) ? ((int) ((mlo >> v) & 1ULL)) : ((int) ((mhi >> (v - 64)) & 1ULL)) ;
+                if (bit)
+                {
+                    mlo |= st->dep_mask [v].lo ;
+                    mhi |= st->dep_mask [v].hi ;
+                }
+            }
+            st->dep_mask [u].lo = mlo ;
+            st->dep_mask [u].hi = mhi ;
+        }
+        free (col_to_unit) ;
+        free (col_flops) ;
+
+        JitBuf jb ;
+        size_t init_jb = est_lu_bytes + (use_flat_csr ? 0u : est_sptrsv_bytes) + 65536u ;
+        jb_init (&jb, init_jb) ;
+        size_t unit_code_off [KLU_JIT_MAX_UNITS] ;
+        memset (unit_code_off, 0, sizeof (unit_code_off)) ;
+
         for (int u = 0 ; u < n_units && !jb.oom ; u++)
         {
             jb_align64 (&jb) ;
@@ -2902,18 +4841,37 @@ static int klu_jit_compile
                 int nsing = (u == u_sing_lin) ? n_sing_lin : n_sing_nl ;
                 JitAnchor az_anc = { GP_RSI, GP_RAX, 0, 0 } ;
                 JitAnchor lu_anc = { GP_RDI, GP_RCX, 0, 0 } ;
-                emit_vxorpd_rr (&jb, 0, 14, 14, 14) ;
-                emit_vmovsd_ld (&jb, 13, GP_RDI, -64) ;
+                if (is_fp32)
+                {
+                    emit_vxorps_rr (&jb, 0, 14, 14, 14) ;
+                    emit_vmovss_ld (&jb, 13, GP_RDI, -64) ;
+                }
+                else
+                {
+                    emit_vxorpd_rr (&jb, 0, 14, 14, 14) ;
+                    emit_vmovsd_ld (&jb, 13, GP_RDI, -64) ;
+                }
                 for (int i = 0 ; i < nsing && !jb.oom ; i++)
                 {
                     int sb, db ; int32_t sd, dd ;
-                    anchor_resolve (&jb, &az_anc, slist [i].az_idx * 8, 1, &sb, &sd) ;
-                    emit_vmovsd_ld (&jb, 0, sb, sd) ;
-                    emit_vdivsd_rr (&jb, 0, 13, 0) ;
-                    emit_vsubsd_rr (&jb, 1, 0, 0) ;
-                    emit_vorpd_rr  (&jb, 0, 14, 14, 1) ;
-                    anchor_resolve (&jb, &lu_anc, slist [i].target * 8, 1, &db, &dd) ;
-                    emit_vmovsd_st (&jb, db, dd, 0) ;
+                    anchor_resolve (&jb, &az_anc, slist [i].az_idx * esz, 1, &sb, &sd) ;
+                    anchor_resolve (&jb, &lu_anc, slist [i].target * esz, 1, &db, &dd) ;
+                    if (is_fp32)
+                    {
+                        emit_vmovss_ld (&jb, 0, sb, sd) ;
+                        emit_vdivss_rr (&jb, 0, 13, 0) ;
+                        emit_vsubss_rr (&jb, 1, 0, 0) ;
+                        emit_vorps_rr  (&jb, 0, 14, 14, 1) ;
+                        emit_vmovss_st (&jb, db, dd, 0) ;
+                    }
+                    else
+                    {
+                        emit_vmovsd_ld (&jb, 0, sb, sd) ;
+                        emit_vdivsd_rr (&jb, 0, 13, 0) ;
+                        emit_vsubsd_rr (&jb, 1, 0, 0) ;
+                        emit_vorpd_rr  (&jb, 0, 14, 14, 1) ;
+                        emit_vmovsd_st (&jb, db, dd, 0) ;
+                    }
                 }
                 emit_vmovq_rax_xmm (&jb, 14) ;
                 emit_ret (&jb) ;
@@ -2925,18 +4883,26 @@ static int klu_jit_compile
                 for (int i = 0 ; i < off_act_total && !jb.oom ; i++)
                 {
                     int sb, db ; int32_t sd, dd ;
-                    anchor_resolve (&jb, &az_anc, off_col_az      [i] * 8, 1, &sb, &sd) ;
-                    emit_vmovsd_ld (&jb, 0, sb, sd) ;
-                    anchor_resolve (&jb, &lu_anc, off_col_lu_slot [i] * 8, 1, &db, &dd) ;
-                    emit_vmovsd_st (&jb, db, dd, 0) ;
+                    anchor_resolve (&jb, &az_anc, off_col_az      [i] * esz, 1, &sb, &sd) ;
+                    anchor_resolve (&jb, &lu_anc, off_col_lu_slot [i] * esz, 1, &db, &dd) ;
+                    if (is_fp32)
+                    {
+                        emit_vmovss_ld (&jb, 0, sb, sd) ;
+                        emit_vmovss_st (&jb, db, dd, 0) ;
+                    }
+                    else
+                    {
+                        emit_vmovsd_ld (&jb, 0, sb, sd) ;
+                        emit_vmovsd_st (&jb, db, dd, 0) ;
+                    }
                 }
-                jb_put (&jb, 0x31) ; jb_put (&jb, 0xC0) ; /* xor %eax, %eax */
+                jb_put (&jb, 0x31) ; jb_put (&jb, 0xC0) ;
                 emit_ret (&jb) ;
             }
             else if (u >= u_l0_base && u < u_l0_base + n_u0)
             {
                 int s = u - u_l0_base ;
-                emit_lu_unit_cols_fn (&jb, layer0_cols + u0_slice [s], u0_slice [s + 1] - u0_slice [s],
+                emit_lu_unit_cols_fn (&jb, is_fp32, layer0_cols + u0_slice [s], u0_slice [s + 1] - u0_slice [s],
                                       R, block_of_col, ref_blk_col, ref_blk_p, ref_blk_row,
                                       use_pruning, st->ever_nz, cols, u_col_rows, u_col_lu_slot, row_pool,
                                       col_rows_tmp, col_a_az_idx, dst_slots_tmp, slot_upd_cnt, slot_pin,
@@ -2945,7 +4911,7 @@ static int klu_jit_compile
             else
             {
                 int s = u - u_l1_base ;
-                emit_lu_unit_cols_fn (&jb, layer1_cols + u1_slice [s], u1_slice [s + 1] - u1_slice [s],
+                emit_lu_unit_cols_fn (&jb, is_fp32, layer1_cols + u1_slice [s], u1_slice [s + 1] - u1_slice [s],
                                       R, block_of_col, ref_blk_col, ref_blk_p, ref_blk_row,
                                       use_pruning, st->ever_nz, cols, u_col_rows, u_col_lu_slot, row_pool,
                                       col_rows_tmp, col_a_az_idx, dst_slots_tmp, slot_upd_cnt, slot_pin,
@@ -2956,417 +4922,469 @@ static int klu_jit_compile
             else                l1_bytes += (jb.len - u_start) ;
         }
 
-        free (sing_lin_list) ; sing_lin_list = NULL ;
-        free (sing_nl_list) ;  sing_nl_list  = NULL ;
+        free (sing_lin_list) ;
+        free (sing_nl_list) ;
+        free (off_col_az) ;
+        free (off_col_lu_slot) ;
+        free (layer0_cols) ;
+        free (layer1_cols) ;
 
-        /* Emit factor_all_fn(lu_val [rdi], az_scaled [rsi], col_scratch_p16 [rdx]) */
         jb_align64 (&jb) ;
-        factor_all_off = jb.len ;
-        jb_put (&jb, 0x53) ;                         /* push %rbx */
-        jb_put (&jb, 0x31) ; jb_put (&jb, 0xDB) ;    /* xor %ebx, %ebx */
+        size_t factor_all_off = jb.len ;
+        jb_put (&jb, 0x53) ;
+        jb_put (&jb, 0x31) ; jb_put (&jb, 0xDB) ;
         for (int u = 0 ; u < n_units && !jb.oom ; u++)
         {
             emit_call_rel32_to (&jb, unit_code_off [u]) ;
-            jb_put (&jb, 0x48) ; jb_put (&jb, 0x09) ; jb_put (&jb, 0xC3) ; /* or %rax, %rbx */
+            jb_put (&jb, 0x48) ; jb_put (&jb, 0x09) ; jb_put (&jb, 0xC3) ;
         }
-        jb_put (&jb, 0x48) ; jb_put (&jb, 0x89) ; jb_put (&jb, 0xD8) ;     /* mov %rbx, %rax */
-        jb_put (&jb, 0x5B) ;                         /* pop %rbx */
+        jb_put (&jb, 0x48) ; jb_put (&jb, 0x89) ; jb_put (&jb, 0xD8) ;
+        jb_put (&jb, 0x5B) ;
         emit_ret (&jb) ;
-    }
 
-    free (off_col_az) ; free (off_col_lu_slot) ;
+        /* Emit Unrolled Row-Major CSR `jit_sptrsv` ONLY when !use_flat_csr (compact L2-resident code) */
+        size_t sptrsv_off = 0 ;
+        int slv_used_ymm = 0 ;
 
-    /* ---------------------------------------------------------------------- */
-    /* 5. Emit Row-Major CSR `jit_sptrsv` (or L1i Flat-CSR if > 1,200 KB)     */
-    /* ---------------------------------------------------------------------- */
-    size_t est_sptrsv_bytes = ((size_t) off_act_total + pool_len + (size_t) u_act_total) * 15u
-                            + (size_t) n * 24u ;
-    int use_flat_sptrsv = (use_flat_lu || est_sptrsv_bytes > g_jit_flat_slv_b) ? 1 : 0 ;
-
-    int *f_R        = NULL ;
-    int *f_off_slot = NULL ;
-    int32_t *f_off_col = NULL ;
-    int *f_u_slot   = NULL ;
-    int32_t *f_u_col   = NULL ;
-
-    if (use_flat_sptrsv)
-    {
-        f_R        = (int *) malloc ((size_t) (nblocks + 1) * sizeof (int)) ;
-        f_off_slot = (int *) calloc ((size_t) n, sizeof (int)) ;
-        f_off_col  = (int32_t *) malloc ((size_t) (off_act_total + 1) * sizeof (int32_t)) ;
-        f_u_slot   = (int *) calloc ((size_t) n, sizeof (int)) ;
-        f_u_col    = (int32_t *) malloc ((size_t) (u_act_total + 1) * sizeof (int32_t)) ;
-        if (!f_R || !f_off_slot || !f_off_col || !f_u_slot || !f_u_col)
+        if (!use_flat_csr && !jb.oom)
         {
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-            f_R = f_off_slot = f_u_slot = NULL ;
-            f_off_col = f_u_col = NULL ;
-            use_flat_sptrsv = 0 ;
-        }
-        else
-        {
-            memcpy (f_R, R, (size_t) (nblocks + 1) * sizeof (int)) ;
-            for (int r = 0 ; r < n ; r++)
+            jb_align64 (&jb) ;
+            sptrsv_off = jb.len ;
+            JitAnchor ax_anc = { GP_RSI, GP_RAX, 0, 0 } ;
+            JitAnchor lu_anc = { GP_RDI, GP_RCX, 0, 0 } ;
+            JitAnchor ud_anc = { GP_RDI, GP_RDX, 0, 0 } ;
+            int loaded_absmask = 0 ;
+
+            for (int b = nblocks - 1 ; b >= 0 && !jb.oom ; )
             {
-                if (off_rp [r + 1] > off_rp [r])
-                    f_off_slot [r] = off_csr [off_rp [r]].lu_slot ;
-                if (u_rp [r + 1] > u_rp [r])
-                    f_u_slot [r] = u_csr [u_rp [r]].lu_slot ;
-            }
-            for (int i = 0 ; i < off_act_total ; i++)
-                f_off_col [i] = off_csr [i].col ;
-            for (int i = 0 ; i < u_act_total ; i++)
-                f_u_col [i] = u_csr [i].col ;
-        }
-    }
-
-    jb_align64 (&jb) ;
-    size_t sptrsv_off = jb.len ;
-    int slv_used_ymm = 0 ;
-
-    if (!use_flat_sptrsv && !jb.oom)
-    {
-        JitAnchor ax_anc = { GP_RSI, GP_RAX, 0, 0 } ;
-        JitAnchor lu_anc = { GP_RDI, GP_RCX, 0, 0 } ;
-        JitAnchor ud_anc = { GP_RDI, GP_RDX, 0, 0 } ;
-        int loaded_absmask = 0 ;
-
-        for (int b = nblocks - 1 ; b >= 0 && !jb.oom ; )
-        {
-            int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
-
-            if (nk == 1)
-            {
-                int b_lo = b ;
-                while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
-                    b_lo-- ;
-                int r_hi = k2 - 1, r_lo = R [b_lo] ;
-
-                for (int r = r_hi ; r >= r_lo && !jb.oom ; )
+                int k1 = R [b], k2 = R [b + 1], nk = k2 - k1 ;
+                if (nk == 1)
                 {
-                    if (r - 3 >= r_lo && off_rp [r + 1] == off_rp [r - 3])
+                    int b_lo = b ;
+                    while (b_lo > 0 && (R [b_lo] - R [b_lo - 1]) == 1)
+                        b_lo-- ;
+                    int r_hi = k2 - 1, r_lo = R [b_lo] ;
+
+                    for (int r = r_hi ; r >= r_lo && !jb.oom ; )
+                    {
+                        if (is_fp32 && r - 7 >= r_lo && off_rp [r + 1] == off_rp [r - 7])
+                        {
+                            int xb, db ; int32_t xd, dd ;
+                            anchor_resolve (&jb, &ax_anc, (r - 7) * 4, -1, &xb, &xd) ;
+                            anchor_resolve (&jb, &ud_anc, (r - 7) * 4, -1, &db, &dd) ;
+                            emit_vmovups_ld (&jb, 1, 0, xb, xd) ;
+                            emit_vmulps_mem (&jb, 1, 0, 0, db, dd) ;
+                            emit_vmovups_st (&jb, 1, xb, xd, 0) ;
+                            slv_used_ymm = 1 ;
+                            r -= 8 ;
+                            continue ;
+                        }
+                        if (r - 3 >= r_lo && off_rp [r + 1] == off_rp [r - 3])
+                        {
+                            int xb, db ; int32_t xd, dd ;
+                            anchor_resolve (&jb, &ax_anc, (r - 3) * esz, -1, &xb, &xd) ;
+                            anchor_resolve (&jb, &ud_anc, (r - 3) * esz, -1, &db, &dd) ;
+                            if (is_fp32)
+                            {
+                                emit_vmovups_ld (&jb, 0, 0, xb, xd) ;
+                                emit_vmulps_mem (&jb, 0, 0, 0, db, dd) ;
+                                emit_vmovups_st (&jb, 0, xb, xd, 0) ;
+                            }
+                            else
+                            {
+                                emit_vmovupd_ld (&jb, 1, 0, xb, xd) ;
+                                emit_vmulpd_mem (&jb, 1, 0, 0, db, dd) ;
+                                emit_vmovupd_st (&jb, 1, xb, xd, 0) ;
+                                slv_used_ymm = 1 ;
+                            }
+                            r -= 4 ;
+                            continue ;
+                        }
+
+                        int o0 = off_rp [r], o1 = off_rp [r + 1] ;
+                        emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, -1,
+                                                off_csr + o0, o1 - o0, csr_base_slot, is_fp32) ;
+                        int db, xb ; int32_t dd, xd ;
+                        anchor_resolve (&jb, &ud_anc, r * esz, -1, &db, &dd) ;
+                        if (is_fp32) emit_vmulss_mem (&jb, 0, 0, db, dd) ;
+                        else         emit_vmulsd_mem (&jb, 0, 0, db, dd) ;
+                        anchor_resolve (&jb, &ax_anc, r * esz, -1, &xb, &xd) ;
+                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, 0) ;
+                        else         emit_vmovsd_st (&jb, xb, xd, 0) ;
+                        r-- ;
+                    }
+                    b = b_lo - 1 ;
+                    continue ;
+                }
+
+                int blk_off_nnz = off_rp [k2] - off_rp [k1] ;
+                for (int r = k1 ; r < k2 && !jb.oom ; )
+                {
+                    if (blk_off_nnz == 0 && r + 8 <= k2)
+                    {
+                        int min_l_col = r + 8, sum_l_deg = 0 ;
+                        for (int w = 0 ; w < 8 ; w++)
+                        {
+                            int p0 = l_rp [r + w], p1 = l_rp [r + w + 1] ;
+                            sum_l_deg += (p1 - p0) ;
+                            if (p1 > p0 && l_csr [p0].col < min_l_col)
+                                min_l_col = l_csr [p0].col ;
+                        }
+                        if (sum_l_deg == 0) { r += 8 ; continue ; }
+                        if (min_l_col >= r && sum_l_deg >= 8)
+                        {
+                            if (!loaded_absmask)
+                            {
+                                if (is_fp32) emit_vmovups_ld (&jb, 1, 13, GP_RDI, -32) ;
+                                else         emit_vmovupd_ld (&jb, 1, 13, GP_RDI, -32) ;
+                                loaded_absmask = 1 ;
+                                slv_used_ymm   = 1 ;
+                            }
+                            int xb ; int32_t xd ;
+                            anchor_resolve (&jb, &ax_anc, r * esz, 1, &xb, &xd) ;
+                            if (is_fp32)
+                            {
+                                emit_vmovups_ld (&jb, 1, 0, xb, xd) ;
+                            }
+                            else
+                            {
+                                emit_vmovupd_ld (&jb, 1, 0, xb, xd) ;
+                                int xb2 ; int32_t xd2 ;
+                                anchor_resolve (&jb, &ax_anc, (r + 4) * 8, 0, &xb2, &xd2) ;
+                                emit_vorpd_mem (&jb, 1, 0, 0, xb2, xd2) ;
+                            }
+                            emit_vptest256_rr (&jb, 13, 0) ;
+                            size_t p_skip = emit_jz_rel32 (&jb) ;
+                            for (int w = 0 ; w < 8 ; w++)
+                            {
+                                int rw = r + w ;
+                                int l0 = l_rp [rw], l1 = l_rp [rw + 1] ;
+                                if (l1 > l0)
+                                {
+                                    emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, rw, 1,
+                                                            l_csr + l0, l1 - l0, csr_base_slot, is_fp32) ;
+                                    int xbw ; int32_t xdw ;
+                                    anchor_resolve (&jb, &ax_anc, rw * esz, 1, &xbw, &xdw) ;
+                                    if (is_fp32) emit_vmovss_st (&jb, xbw, xdw, 0) ;
+                                    else         emit_vmovsd_st (&jb, xbw, xdw, 0) ;
+                                }
+                            }
+                            patch_rel32 (&jb, p_skip) ;
+                            ax_anc.valid = 0 ;
+                            r += 8 ;
+                            continue ;
+                        }
+                    }
+
+                    int o0 = off_rp [r], o1 = off_rp [r + 1] ;
+                    int l0 = l_rp [r],   l1 = l_rp [r + 1] ;
+                    int deg = (o1 - o0) + (l1 - l0) ;
+                    if (deg > 0)
+                    {
+                        if (o1 > o0 && l1 > l0)
+                        {
+                            int n_o = o1 - o0, n_l = l1 - l0 ;
+                            memcpy (row_buf,       off_csr + o0, (size_t) n_o * sizeof (CsrTerm)) ;
+                            memcpy (row_buf + n_o, l_csr   + l0, (size_t) n_l * sizeof (CsrTerm)) ;
+                            emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
+                                                    row_buf, deg, csr_base_slot, is_fp32) ;
+                        }
+                        else if (o1 > o0)
+                        {
+                            emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
+                                                    off_csr + o0, o1 - o0, csr_base_slot, is_fp32) ;
+                        }
+                        else
+                        {
+                            emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
+                                                    l_csr + l0, l1 - l0, csr_base_slot, is_fp32) ;
+                        }
+                        int xb ; int32_t xd ;
+                        anchor_resolve (&jb, &ax_anc, r * esz, 1, &xb, &xd) ;
+                        if (is_fp32) emit_vmovss_st (&jb, xb, xd, 0) ;
+                        else         emit_vmovsd_st (&jb, xb, xd, 0) ;
+                    }
+                    r++ ;
+                }
+
+                for (int r = k2 - 1 ; r >= k1 && !jb.oom ; )
+                {
+                    if (is_fp32 && r - 7 >= k1 && u_rp [r + 1] == u_rp [r - 7])
                     {
                         int xb, db ; int32_t xd, dd ;
-                        anchor_resolve (&jb, &ax_anc, (r - 3) * 8, -1, &xb, &xd) ;
-                        anchor_resolve (&jb, &ud_anc, (r - 3) * 8, -1, &db, &dd) ;
-                        emit_vmovupd_ld (&jb, 1, 0, xb, xd) ;
-                        emit_vmulpd_mem (&jb, 1, 0, 0, db, dd) ;
-                        emit_vmovupd_st (&jb, 1, xb, xd, 0) ;
+                        anchor_resolve (&jb, &ax_anc, (r - 7) * 4, -1, &xb, &xd) ;
+                        anchor_resolve (&jb, &ud_anc, (r - 7) * 4, -1, &db, &dd) ;
+                        emit_vmovups_ld (&jb, 1, 0, xb, xd) ;
+                        emit_vmulps_mem (&jb, 1, 0, 0, db, dd) ;
+                        emit_vmovups_st (&jb, 1, xb, xd, 0) ;
                         slv_used_ymm = 1 ;
+                        r -= 8 ;
+                        continue ;
+                    }
+                    if (r - 3 >= k1 && u_rp [r + 1] == u_rp [r - 3])
+                    {
+                        int xb, db ; int32_t xd, dd ;
+                        anchor_resolve (&jb, &ax_anc, (r - 3) * esz, -1, &xb, &xd) ;
+                        anchor_resolve (&jb, &ud_anc, (r - 3) * esz, -1, &db, &dd) ;
+                        if (is_fp32)
+                        {
+                            emit_vmovups_ld (&jb, 0, 0, xb, xd) ;
+                            emit_vmulps_mem (&jb, 0, 0, 0, db, dd) ;
+                            emit_vmovups_st (&jb, 0, xb, xd, 0) ;
+                        }
+                        else
+                        {
+                            emit_vmovupd_ld (&jb, 1, 0, xb, xd) ;
+                            emit_vmulpd_mem (&jb, 1, 0, 0, db, dd) ;
+                            emit_vmovupd_st (&jb, 1, xb, xd, 0) ;
+                            slv_used_ymm = 1 ;
+                        }
                         r -= 4 ;
                         continue ;
                     }
 
-                    int o0 = off_rp [r], o1 = off_rp [r + 1] ;
+                    int u0 = u_rp [r], u1 = u_rp [r + 1] ;
                     emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, -1,
-                                            off_csr + o0, o1 - o0, csr_base_slot) ;
+                                            u_csr + u0, u1 - u0, csr_base_slot, is_fp32) ;
                     int db, xb ; int32_t dd, xd ;
-                    anchor_resolve (&jb, &ud_anc, r * 8, -1, &db, &dd) ;
-                    emit_vmulsd_mem (&jb, 0, 0, db, dd) ;
-                    anchor_resolve (&jb, &ax_anc, r * 8, -1, &xb, &xd) ;
-                    emit_vmovsd_st (&jb, xb, xd, 0) ;
+                    anchor_resolve (&jb, &ud_anc, r * esz, -1, &db, &dd) ;
+                    if (is_fp32) emit_vmulss_mem (&jb, 0, 0, db, dd) ;
+                    else         emit_vmulsd_mem (&jb, 0, 0, db, dd) ;
+                    anchor_resolve (&jb, &ax_anc, r * esz, -1, &xb, &xd) ;
+                    if (is_fp32) emit_vmovss_st (&jb, xb, xd, 0) ;
+                    else         emit_vmovsd_st (&jb, xb, xd, 0) ;
                     r-- ;
                 }
-                b = b_lo - 1 ;
-                continue ;
+                b-- ;
             }
 
-            int blk_off_nnz = off_rp [k2] - off_rp [k1] ;
-            for (int r = k1 ; r < k2 && !jb.oom ; )
-            {
-                if (blk_off_nnz == 0 && r + 8 <= k2)
-                {
-                    int min_l_col = r + 8, sum_l_deg = 0 ;
-                    for (int w = 0 ; w < 8 ; w++)
-                    {
-                        int p0 = l_rp [r + w], p1 = l_rp [r + w + 1] ;
-                        sum_l_deg += (p1 - p0) ;
-                        if (p1 > p0 && l_csr [p0].col < min_l_col)
-                            min_l_col = l_csr [p0].col ;
-                    }
-                    if (sum_l_deg == 0)
-                    {
-                        r += 8 ;
-                        continue ;
-                    }
-                    if (min_l_col >= r && sum_l_deg >= 8)
-                    {
-                        if (!loaded_absmask)
-                        {
-                            emit_vmovupd_ld (&jb, 1, 13, GP_RDI, -32) ;
-                            loaded_absmask = 1 ;
-                            slv_used_ymm   = 1 ;
-                        }
-                        int xb ; int32_t xd ;
-                        anchor_resolve (&jb, &ax_anc, r * 8, 1, &xb, &xd) ;
-                        emit_vmovupd_ld (&jb, 1, 0, xb, xd) ;
-                        int xb2 ; int32_t xd2 ;
-                        anchor_resolve (&jb, &ax_anc, (r + 4) * 8, 0, &xb2, &xd2) ;
-                        emit_vorpd_mem  (&jb, 1, 0, 0, xb2, xd2) ;
-                        emit_vptest256_rr (&jb, 13, 0) ;
-                        size_t p_skip = emit_jz_rel32 (&jb) ;
-                        for (int w = 0 ; w < 8 ; w++)
-                        {
-                            int rw = r + w ;
-                            int l0 = l_rp [rw], l1 = l_rp [rw + 1] ;
-                            if (l1 > l0)
-                            {
-                                emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, rw, 1,
-                                                        l_csr + l0, l1 - l0, csr_base_slot) ;
-                                int xbw ; int32_t xdw ;
-                                anchor_resolve (&jb, &ax_anc, rw * 8, 1, &xbw, &xdw) ;
-                                emit_vmovsd_st (&jb, xbw, xdw, 0) ;
-                            }
-                        }
-                        patch_rel32 (&jb, p_skip) ;
-                        ax_anc.valid = 0 ;
-                        r += 8 ;
-                        continue ;
-                    }
-                }
+            if (slv_used_ymm) emit_vzeroupper (&jb) ;
+            emit_ret (&jb) ;
+        }
 
+        size_t total_code = jb.len ;
+        sptrsv_bytes = use_flat_csr ? 0u : (total_code - sptrsv_off) ;
+
+        if (use_flat_csr && !jb.oom)
+        {
+            int *f_R           = (int *) malloc ((size_t) (nblocks + 1) * sizeof (int)) ;
+            int *f_off_slot    = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
+            int32_t *f_off_col = (int32_t *) malloc ((size_t) (off_act_total + 1) * sizeof (int32_t)) ;
+            int *f_u_slot      = (int *) calloc ((size_t) (n + 1), sizeof (int)) ;
+            int32_t *f_u_col   = (int32_t *) malloc ((size_t) (u_act_total + 1) * sizeof (int32_t)) ;
+            if (!f_R || !f_off_slot || !f_off_col || !f_u_slot || !f_u_col)
+            {
+                free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
+                free (off_rp) ; free (l_rp) ; free (u_rp) ;
+                free (off_csr) ; free (l_csr) ; free (u_csr) ;
+                free (u_col_rows) ; free (u_col_lu_slot) ;
+                free (block_of_col) ; free (cols) ; free (row_pool) ;
+                free (col_rows_tmp) ; free (col_a_az_idx) ; free (dst_slots_tmp) ;
+                free (slot_upd_cnt) ; free (slot_pin) ; free (row_buf) ;
+                jb_free (&jb) ;
+                free (unit_of_az) ; free (z_guard) ;
+                free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+                free (blk_u_sync) ; free (blk_l_sync) ;
+                return 0 ;
+            }
+            memcpy (f_R, R, (size_t) (nblocks + 1) * sizeof (int)) ;
+            for (int r = 0 ; r < n ; r++)
+            {
                 int o0 = off_rp [r], o1 = off_rp [r + 1] ;
-                int l0 = l_rp [r],   l1 = l_rp [r + 1] ;
-                int deg = (o1 - o0) + (l1 - l0) ;
-                if (deg > 0)
-                {
-                    if (o1 > o0 && l1 > l0)
-                    {
-                        int n_o = o1 - o0, n_l = l1 - l0 ;
-                        memcpy (row_buf,       off_csr + o0, (size_t) n_o * sizeof (CsrTerm)) ;
-                        memcpy (row_buf + n_o, l_csr   + l0, (size_t) n_l * sizeof (CsrTerm)) ;
-                        emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
-                                                row_buf, deg, csr_base_slot) ;
-                    }
-                    else if (o1 > o0)
-                    {
-                        emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
-                                                off_csr + o0, o1 - o0, csr_base_slot) ;
-                    }
-                    else
-                    {
-                        emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, 1,
-                                                l_csr + l0, l1 - l0, csr_base_slot) ;
-                    }
-                    int xb ; int32_t xd ;
-                    anchor_resolve (&jb, &ax_anc, r * 8, 1, &xb, &xd) ;
-                    emit_vmovsd_st (&jb, xb, xd, 0) ;
-                }
-                r++ ;
-            }
-
-            for (int r = k2 - 1 ; r >= k1 && !jb.oom ; )
-            {
-                if (r - 3 >= k1 && u_rp [r + 1] == u_rp [r - 3])
-                {
-                    int xb, db ; int32_t xd, dd ;
-                    anchor_resolve (&jb, &ax_anc, (r - 3) * 8, -1, &xb, &xd) ;
-                    anchor_resolve (&jb, &ud_anc, (r - 3) * 8, -1, &db, &dd) ;
-                    emit_vmovupd_ld (&jb, 1, 0, xb, xd) ;
-                    emit_vmulpd_mem (&jb, 1, 0, 0, db, dd) ;
-                    emit_vmovupd_st (&jb, 1, xb, xd, 0) ;
-                    slv_used_ymm = 1 ;
-                    r -= 4 ;
-                    continue ;
-                }
+                if (o1 > o0) f_off_slot [r] = off_csr [o0].lu_slot ;
+                for (int pos = o0 ; pos < o1 ; pos++)
+                    f_off_col [pos] = off_csr [pos].col ;
 
                 int u0 = u_rp [r], u1 = u_rp [r + 1] ;
-                emit_row_dot_into_xmm0 (&jb, &ax_anc, &lu_anc, r, -1,
-                                        u_csr + u0, u1 - u0, csr_base_slot) ;
-                int db, xb ; int32_t dd, xd ;
-                anchor_resolve (&jb, &ud_anc, r * 8, -1, &db, &dd) ;
-                emit_vmulsd_mem (&jb, 0, 0, db, dd) ;
-                anchor_resolve (&jb, &ax_anc, r * 8, -1, &xb, &xd) ;
-                emit_vmovsd_st (&jb, xb, xd, 0) ;
-                r-- ;
+                if (u1 > u0) f_u_slot [r] = u_csr [u0].lu_slot ;
+                for (int pos = u0 ; pos < u1 ; pos++)
+                    f_u_col [pos] = u_csr [pos].col ;
             }
-            b-- ;
+            st->has_flat_csr = 1 ;
+            st->f_R          = f_R ;
+            st->f_off_rp     = off_rp ;
+            st->f_off_slot   = f_off_slot ;
+            st->f_off_col    = f_off_col ;
+            st->f_l_rp       = l_rp ;
+            st->f_l_csr      = l_csr ;
+            st->f_u_rp       = u_rp ;
+            st->f_u_slot     = f_u_slot ;
+            st->f_u_col      = f_u_col ;
+            free (off_csr) ; free (u_csr) ;
         }
-
-        if (slv_used_ymm) emit_vzeroupper (&jb) ;
-        emit_ret (&jb) ;
-    }
-
-    if (jb.len == 0) emit_ret (&jb) ;
-    size_t total_code = jb.len ;
-
-    free (off_csr) ; free (u_csr) ;
-    if (!use_flat_sptrsv)
-    {
-        free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-    }
-    if (!use_flat_lu)
-    {
+        else
+        {
+            free (off_rp) ; free (l_rp) ; free (u_rp) ;
+            free (off_csr) ; free (l_csr) ; free (u_csr) ;
+        }
         free (u_col_rows) ; free (u_col_lu_slot) ;
         free (block_of_col) ; free (cols) ; free (row_pool) ;
-    }
-    free (col_rows_tmp) ; free (col_a_az_idx) ; free (dst_slots_tmp) ;
-    free (slot_upd_cnt) ; free (slot_pin) ; free (row_buf) ;
-    free (layer0_cols) ; free (layer1_cols) ;
+        free (col_rows_tmp) ; free (col_a_az_idx) ; free (dst_slots_tmp) ;
+        free (slot_upd_cnt) ; free (slot_pin) ; free (row_buf) ;
 
-#define KLU_FLAT_LU_CLEANUP() do { \
-    if (use_flat_lu) { \
-        free (u_col_rows) ; free (u_col_lu_slot) ; free (block_of_col) ; free (cols) ; free (row_pool) ; \
-        free (f_az_p) ; free (f_az_s) ; free (f_unit_cols) ; free (f_off_pairs) ; \
-        free (sing_lin_list) ; free (sing_nl_list) ; \
-    } \
-} while (0)
-
-    if (jb.oom || total_code == 0 || total_code > KLU_JIT_MAX_CODE_BYTES)
-    {
-        jb_free (&jb) ;
-        KLU_FLAT_LU_CLEANUP () ;
-        if (use_flat_sptrsv)
+        if (jb.oom || total_code == 0 || total_code > KLU_JIT_MAX_CODE_BYTES)
         {
-            free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-        }
-        free (unit_of_az) ;
-        free (z_guard) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        st->uncompilable = 1 ;
-        return 0 ;
-    }
-
-    /* ---------------------------------------------------------------------- */
-    /* 6. Allocate Executable mmap(PROT_READ|PROT_EXEC) & Aligned Buffers     */
-    /* ---------------------------------------------------------------------- */
-    size_t page_sz = 4096 ;
-    size_t mmap_sz = (total_code + page_sz - 1) & ~(page_sz - 1) ;
-    void *exec_mem = mmap (NULL, mmap_sz, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) ;
-    if (exec_mem == MAP_FAILED)
-    {
-        jb_free (&jb) ;
-        KLU_FLAT_LU_CLEANUP () ;
-        if (use_flat_sptrsv)
-        {
-            free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-        }
-        free (unit_of_az) ;
-        free (z_guard) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        return 0 ;
-    }
-    memcpy (exec_mem, jb.data, total_code) ;
-    jb_free (&jb) ;
-
-    if (mprotect (exec_mem, mmap_sz, PROT_READ | PROT_EXEC) != 0)
-    {
-        munmap (exec_mem, mmap_sz) ;
-        KLU_FLAT_LU_CLEANUP () ;
-        if (use_flat_sptrsv)
-        {
-            free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-        }
-        free (unit_of_az) ;
-        free (z_guard) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        return 0 ;
-    }
-
-    size_t lu_alloc_doubles = KLU_JIT_HEADER_DOUBLES + cur_lu_slot + 8 ;
-    void *lu_raw = NULL ;
-    if (posix_memalign (&lu_raw, 64, lu_alloc_doubles * sizeof (double)) != 0 || !lu_raw)
-    {
-        munmap (exec_mem, mmap_sz) ;
-        KLU_FLAT_LU_CLEANUP () ;
-        if (use_flat_sptrsv)
-        {
-            free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-        }
-        free (unit_of_az) ;
-        free (z_guard) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        return 0 ;
-    }
-    memset (lu_raw, 0, lu_alloc_doubles * sizeof (double)) ;
-    double *lu_alloc = (double *) lu_raw ;
-    double *lu_val   = lu_alloc + KLU_JIT_HEADER_DOUBLES ;
-
-    lu_alloc [0] = 1.0 ;
-    uint64_t abs_mask_u64 = 0x7FFFFFFFFFFFFFFFULL ;
-    for (int lane = 4 ; lane < 8 ; lane++)
-        memcpy (&lu_alloc [lane], &abs_mask_u64, sizeof (uint64_t)) ;
-
-    size_t scratch_doubles = ((size_t) max_nk + 47u) & ~7u ;
-    void *cs_raw = NULL ;
-    if (posix_memalign (&cs_raw, 64, scratch_doubles * sizeof (double)) != 0 || !cs_raw)
-    {
-        free (lu_raw) ; munmap (exec_mem, mmap_sz) ;
-        KLU_FLAT_LU_CLEANUP () ;
-        if (use_flat_sptrsv)
-        {
-            free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-        }
-        free (unit_of_az) ;
-        free (z_guard) ;
-        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
-        free (blk_u_sync) ; free (blk_l_sync) ;
-        return 0 ;
-    }
-    memset (cs_raw, 0, scratch_doubles * sizeof (double)) ;
-    double *col_scratch = (double *) cs_raw ;
-
-    if (!st->x_buf)
-    {
-        size_t n_pad = ((size_t) n + 15u) & ~7u ;
-        void *x_raw = NULL ;
-        if (posix_memalign (&x_raw, 64, n_pad * sizeof (double)) != 0 || !x_raw)
-        {
-            free (cs_raw) ; free (lu_raw) ; munmap (exec_mem, mmap_sz) ;
-            KLU_FLAT_LU_CLEANUP () ;
-            if (use_flat_sptrsv)
-            {
-                free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-                free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
-            }
+            jb_free (&jb) ;
             free (unit_of_az) ;
             free (z_guard) ;
             free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
             free (blk_u_sync) ; free (blk_l_sync) ;
+            klu_jit_release_compiled (st) ;
+            st->uncompilable = 1 ;
             return 0 ;
         }
-        memset (x_raw, 0, n_pad * sizeof (double)) ;
-        st->x_buf = (double *) x_raw ;
-    }
-    size_t nz_pad = ((size_t) nz_a + 7u) & ~3u ;
-    if (!st->az_prev)
-        st->az_prev = (double *) calloc (nz_pad, sizeof (double)) ;
-    if (!st->az_scale)
-    {
-        void *s_raw = NULL ;
-        if (posix_memalign (&s_raw, 64, nz_pad * sizeof (double)) == 0)
-            st->az_scale = (double *) s_raw ;
-    }
-    if (!st->az_scaled)
-    {
-        void *as_raw = NULL ;
-        if (posix_memalign (&as_raw, 64, nz_pad * sizeof (double)) == 0)
-            st->az_scaled = (double *) as_raw ;
-    }
-    if (!st->az_prev || !st->az_scale || !st->az_scaled)
-    {
-        free (cs_raw) ; free (lu_raw) ; munmap (exec_mem, mmap_sz) ;
-        KLU_FLAT_LU_CLEANUP () ;
-        if (use_flat_sptrsv)
+
+        size_t page_sz = 4096 ;
+        mmap_sz = (total_code + page_sz - 1) & ~(page_sz - 1) ;
+        exec_mem = mmap (NULL, mmap_sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) ;
+        if (exec_mem == MAP_FAILED)
         {
-            free (off_rp) ; free (l_rp) ; free (u_rp) ; free (l_csr) ;
-            free (f_R) ; free (f_off_slot) ; free (f_off_col) ; free (f_u_slot) ; free (f_u_col) ;
+            jb_free (&jb) ;
+            free (unit_of_az) ;
+            free (z_guard) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            klu_jit_release_compiled (st) ;
+            return 0 ;
         }
-        free (unit_of_az) ;
-        free (z_guard) ;
+        memcpy (exec_mem, jb.data, total_code) ;
+        jb_free (&jb) ;
+
+        if (mprotect (exec_mem, mmap_sz, PROT_READ | PROT_EXEC) != 0)
+        {
+            munmap (exec_mem, mmap_sz) ;
+            free (unit_of_az) ;
+            free (z_guard) ;
+            free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+            free (blk_u_sync) ; free (blk_l_sync) ;
+            klu_jit_release_compiled (st) ;
+            return 0 ;
+        }
+
+        uint8_t *code_base = (uint8_t *) exec_mem ;
+        for (int u = 0 ; u < n_units ; u++)
+            st->unit_fn [u] = (klu_jit_unit_fn_t) (void *) (code_base + unit_code_off [u]) ;
+        st->factor_all_fn = (klu_jit_unit_fn_t) (void *) (code_base + factor_all_off) ;
+        st->sptrsv_fn     = use_flat_csr ? NULL : (klu_jit_sptrsv_fn_t) (void *) (code_base + sptrsv_off) ;
+    }
+
+    /* 5. Allocate 64B-Aligned LU Buffer, Scratch, Equilibration & Solve Buffers */
+    void *lu_raw = NULL ;
+    size_t lu_bytes = is_fp32
+        ? ((KLU_JIT_HEADER_FLOATS + cur_lu_slot + 16u) * sizeof (float))
+        : ((KLU_JIT_HEADER_DOUBLES + cur_lu_slot + 8u) * sizeof (double)) ;
+    if (posix_memalign (&lu_raw, 64, lu_bytes) != 0 || !lu_raw)
+    {
+        if (exec_mem) { st->exec_mem = exec_mem ; st->exec_bytes = mmap_sz ; }
+        free (unit_of_az) ; free (z_guard) ;
         free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
         free (blk_u_sync) ; free (blk_l_sync) ;
+        klu_jit_release_compiled (st) ;
         return 0 ;
+    }
+    memset (lu_raw, 0, lu_bytes) ;
+    if (is_fp32)
+    {
+        float *la = (float *) lu_raw ;
+        la [0] = 1.0f ;
+        uint32_t abs_m32 = 0x7FFFFFFFu ;
+        for (int lane = 8 ; lane < 16 ; lane++)
+            memcpy (&la [lane], &abs_m32, sizeof (uint32_t)) ;
+        st->lu_val_f32 = la + KLU_JIT_HEADER_FLOATS ;
+        st->lu_val     = NULL ;
+    }
+    else
+    {
+        double *la = (double *) lu_raw ;
+        la [0] = 1.0 ;
+        uint64_t abs_m64 = 0x7FFFFFFFFFFFFFFFULL ;
+        for (int lane = 4 ; lane < 8 ; lane++)
+            memcpy (&la [lane], &abs_m64, sizeof (uint64_t)) ;
+        st->lu_val     = la + KLU_JIT_HEADER_DOUBLES ;
+        st->lu_val_f32 = NULL ;
+    }
+
+    void *cs_raw = NULL ;
+    size_t cs_bytes = is_fp32
+        ? ((((size_t) max_nk + 95u) & ~15u) * sizeof (float))
+        : ((((size_t) max_nk + 47u) & ~7u)  * sizeof (double)) ;
+    if (posix_memalign (&cs_raw, 64, cs_bytes) != 0 || !cs_raw)
+    {
+        free (lu_raw) ;
+        if (exec_mem) { st->exec_mem = exec_mem ; st->exec_bytes = mmap_sz ; }
+        free (unit_of_az) ; free (z_guard) ;
+        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+        free (blk_u_sync) ; free (blk_l_sync) ;
+        klu_jit_release_compiled (st) ;
+        return 0 ;
+    }
+    memset (cs_raw, 0, cs_bytes) ;
+
+    size_t n_pad_d  = ((size_t) n + 15u) & ~7u ;
+    size_t n_pad_f  = ((size_t) n + 31u) & ~15u ;
+    size_t nz_pad_d = ((size_t) nz_a + 15u) & ~7u ;
+    size_t nz_pad_f = ((size_t) nz_a + 31u) & ~15u ;
+
+    if (!st->x_buf)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        { memset (p, 0, n_pad_d * sizeof (double)) ; st->x_buf = (double *) p ; }
+    }
+    if (is_fp32 && !st->x_buf_f32)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, n_pad_f * sizeof (float)) == 0 && p)
+        { memset (p, 0, n_pad_f * sizeof (float)) ; st->x_buf_f32 = (float *) p ; }
+    }
+    if (!st->r_f64)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        { memset (p, 0, n_pad_d * sizeof (double)) ; st->r_f64 = (double *) p ; }
+    }
+    if (!st->dx_f64)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        { memset (p, 0, n_pad_d * sizeof (double)) ; st->dx_f64 = (double *) p ; }
+    }
+    if (is_fp32 && !st->r2_f64)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+        { memset (p, 0, n_pad_d * sizeof (double)) ; st->r2_f64 = (double *) p ; }
+    }
+    if (!st->az_prev)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
+        { memset (p, 0, nz_pad_d * sizeof (double)) ; st->az_prev = (double *) p ; }
+    }
+    if (!st->az_scale)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
+            st->az_scale = (double *) p ;
+    }
+    if (!st->cs_perm)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, n_pad_d * sizeof (double)) == 0 && p)
+            st->cs_perm = (double *) p ;
+    }
+    if (is_fp32 && !st->az_scaled_f32)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, nz_pad_f * sizeof (float)) == 0 && p)
+            st->az_scaled_f32 = (float *) p ;
+    }
+    if (!is_fp32 && !st->az_scaled)
+    {
+        void *p = NULL ;
+        if (posix_memalign (&p, 64, nz_pad_d * sizeof (double)) == 0 && p)
+            st->az_scaled = (double *) p ;
     }
     if (!st->p_in)
     {
@@ -3379,89 +5397,56 @@ static int klu_jit_compile
         }
     }
 
-#undef KLU_FLAT_LU_CLEANUP
-    uint8_t *code_base    = (uint8_t *) exec_mem ;
+    if (!st->x_buf || !st->r_f64 || !st->dx_f64 || !st->az_prev || !st->az_scale || !st->cs_perm ||
+        !st->p_in || !st->q_out ||
+        (is_fp32 && (!st->x_buf_f32 || !st->r2_f64 || !st->az_scaled_f32)) ||
+        (!is_fp32 && !st->az_scaled))
+    {
+        free (cs_raw) ; free (lu_raw) ;
+        if (exec_mem) { st->exec_mem = exec_mem ; st->exec_bytes = mmap_sz ; }
+        free (unit_of_az) ; free (z_guard) ;
+        free (off_sync) ; free (blk_u_sync_off) ; free (blk_l_sync_off) ;
+        free (blk_u_sync) ; free (blk_l_sync) ;
+        klu_jit_release_compiled (st) ;
+        return 0 ;
+    }
+
     st->exec_mem          = exec_mem ;
     st->exec_bytes        = mmap_sz ;
     st->l0_code_bytes     = l0_bytes ;
     st->l1_code_bytes     = l1_bytes ;
-    st->sptrsv_code_bytes = use_flat_sptrsv ? 0 : (total_code - sptrsv_off) ;
-    if (!use_flat_lu)
-    {
-        for (int u = 0 ; u < n_units ; u++)
-            st->unit_fn [u] = (klu_jit_unit_fn_t) (void *) (code_base + unit_code_off [u]) ;
-        st->factor_all_fn = (klu_jit_unit_fn_t) (void *) (code_base + factor_all_off) ;
-    }
-    st->has_flat_lu = use_flat_lu ;
-    if (use_flat_lu)
-    {
-        st->f_blk_of_col  = block_of_col ;
-        st->f_cols        = cols ;
-        st->f_u_col_rows  = u_col_rows ;
-        st->f_u_col_slot  = u_col_lu_slot ;
-        st->f_row_pool    = row_pool ;
-        st->f_az_p        = f_az_p ;
-        st->f_az_scat     = f_az_s ;
-        st->f_unit_cols   = f_unit_cols ;
-        memcpy (st->f_unit_off,  f_unit_off,  sizeof (f_unit_off)) ;
-        memcpy (st->f_unit_kind, f_unit_kind, sizeof (f_unit_kind)) ;
-        st->f_sing_lin    = sing_lin_list ;
-        st->f_n_sing_lin  = n_sing_lin ;
-        st->f_sing_nl     = sing_nl_list ;
-        st->f_n_sing_nl   = n_sing_nl ;
-        st->f_off_pairs   = f_off_pairs ;
-        st->f_n_off_pairs = off_act_total ;
-    }
-    st->sptrsv_fn         = use_flat_sptrsv ? NULL : (klu_jit_sptrsv_fn_t) (void *) (code_base + sptrsv_off) ;
-    st->has_flat_csr      = use_flat_sptrsv ;
-    if (use_flat_sptrsv)
-    {
-        st->f_R        = f_R ;
-        st->f_off_rp   = off_rp ;
-        st->f_off_slot = f_off_slot ;
-        st->f_off_col  = f_off_col ;
-        st->f_l_rp     = l_rp ;
-        st->f_l_csr    = l_csr ;
-        st->f_u_rp     = u_rp ;
-        st->f_u_slot   = f_u_slot ;
-        st->f_u_col    = f_u_col ;
-    }
-    st->is_compiled    = 1 ;
+    st->sptrsv_code_bytes = sptrsv_bytes ;
+    st->z_guard           = z_guard ;
+    st->n_z_guard         = n_z_guard ;
+    st->lu_alloc          = lu_raw ;
+    st->lu_len            = cur_lu_slot ;
+    st->col_scratch       = cs_raw ;
+    st->n_layer0          = n_layer0 ;
+    st->n_layer1          = n_layer1 ;
+    st->n_units           = n_units ;
+    st->n_l0_units        = n_l0_units ;
+    st->l0_mask_lo        = l0_mask_lo ;
+    st->l0_mask_hi        = l0_mask_hi ;
+    st->unit_of_az        = unit_of_az ;
+    st->off_sync          = off_sync ;
+    st->n_off_sync        = n_off_sync ;
+    st->blk_u_sync_off    = blk_u_sync_off ;
+    st->blk_u_sync        = blk_u_sync ;
+    st->blk_l_sync_off    = blk_l_sync_off ;
+    st->blk_l_sync        = blk_l_sync ;
+    st->orig_lu_nnz       = orig_lu_nnz ;
+    st->act_lu_nnz        = act_lu_nnz ;
+    st->orig_flops        = orig_flops ;
+    st->act_flops         = act_flops ;
+    st->l0_flops          = l0_flops ;
+    st->l1_flops          = l1_flops ;
+    st->fma_reg_1w        = fma_reg_1w ;
+    st->fma_mem_1w        = fma_mem_1w ;
+    st->fma_mem_2w        = fma_mem_2w ;
+    st->fma_mem_4w        = fma_mem_4w ;
+    st->is_compiled       = 1 ;
 
-    st->z_guard        = z_guard ;
-    st->n_z_guard      = n_z_guard ;
-    st->lu_alloc       = lu_alloc ;
-    st->lu_val         = lu_val ;
-    st->lu_len         = cur_lu_slot ;
-    st->col_scratch    = col_scratch ;
-
-    st->n_layer0       = n_layer0 ;
-    st->n_layer1       = n_layer1 ;
-    st->n_units        = n_units ;
-    st->n_l0_units     = n_l0_units ;
-    st->l0_mask_lo     = l0_mask_lo ;
-    st->l0_mask_hi     = l0_mask_hi ;
-    st->unit_of_az     = unit_of_az ;
-
-    st->off_sync       = off_sync ;
-    st->n_off_sync     = n_off_sync ;
-    st->blk_u_sync_off = blk_u_sync_off ;
-    st->blk_u_sync     = blk_u_sync ;
-    st->blk_l_sync_off = blk_l_sync_off ;
-    st->blk_l_sync     = blk_l_sync ;
-
-    st->orig_lu_nnz = orig_lu_nnz ;
-    st->act_lu_nnz  = act_lu_nnz ;
-    st->orig_flops  = orig_flops ;
-    st->act_flops   = act_flops ;
-    st->l0_flops    = l0_flops ;
-    st->l1_flops    = l1_flops ;
-    st->fma_reg_1w  = fma_reg_1w ;
-    st->fma_mem_1w  = fma_mem_1w ;
-    st->fma_mem_2w  = fma_mem_2w ;
-    st->fma_mem_4w  = fma_mem_4w ;
-
-    uint64_t bad = klu_jit_run_full_factor (st, Ai, Az, invRs) ;
+    uint64_t bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Q, invRs) ;
     if (bad != 0ULL)
     {
         klu_jit_release_compiled (st) ;
@@ -3478,7 +5463,7 @@ static int klu_jit_compile
 }
 
 /* -------------------------------------------------------------------------- */
-/* Hook 1: Post-Standard-Refactor Hotness Gate & JIT Compiler                 */
+/* Hook 1: Post-Standard-Refactor Hotness Gate & Compiler                     */
 /* -------------------------------------------------------------------------- */
 
 void klu_jit_post_std_refactor
@@ -3514,41 +5499,25 @@ void klu_jit_post_std_refactor
     if (!st)
     {
         long long raw_lu = (long long) Numeric->lnz + (long long) Numeric->unz + (long long) Numeric->nzoff ;
-        if (raw_lu > 2000000LL) return ;
-
-        long long est_flops = 0 ;
-        for (int b = 0 ; b < Symbolic->nblocks ; b++)
-        {
-            int k1 = Symbolic->R [b], nk = Symbolic->R [b + 1] - k1 ;
-            if (nk <= 1) continue ;
-            Unit *LU = (Unit *) Numeric->LUbx [b] ;
-            const int *Uip_b  = Numeric->Uip  + k1 ;
-            const int *Ulen_b = Numeric->Ulen + k1 ;
-            const int *Llen_b = Numeric->Llen + k1 ;
-            for (int kl = 0 ; kl < nk ; kl++)
-            {
-                int *Ui_o, ulen_o ;
-                double *Ux_o ;
-                GET_POINTER (LU, Uip_b, Ulen_b, Ui_o, Ux_o, kl, ulen_o) ;
-                (void) Ux_o ;
-                for (int up = 0 ; up < ulen_o ; up++)
-                    est_flops += Llen_b [Ui_o [up]] ;
-            }
-            if (est_flops > 6000000LL) break ;
-        }
-        if (est_flops * 7LL + raw_lu * 14LL > (long long) KLU_JIT_MAX_CODE_BYTES)
-            return ;
+        if (raw_lu > 20000000LL) return ;
 
         st = (KluJitState *) calloc (1, sizeof (KluJitState)) ;
         if (!st) return ;
-        st->owner     = Numeric ;
-        st->n         = Symbolic->n ;
-        st->nblocks   = Symbolic->nblocks ;
-        st->nz_a      = Numeric->ref_nz ;
-        st->scale     = Common->scale ;
-        st->est_flops = est_flops ;
-        int is_sub    = klu_jit_is_submatrix (Numeric) ;
-        int min_hot   = is_sub ? 96 : 48 ;
+        st->owner        = Numeric ;
+        st->n            = Symbolic->n ;
+        st->nblocks      = Symbolic->nblocks ;
+        st->nz_a         = Numeric->ref_nz ;
+        st->scale        = Common->scale ;
+        st->is_submatrix = klu_jit_is_submatrix (Numeric) ;
+        st->exp_fast     = (g_tls_exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
+
+        int min_hot ;
+        if (st->is_submatrix)
+            min_hot = 96 ;
+        else if (st->n >= 10000 || raw_lu >= 300000LL)
+            min_hot = 4 ;   /* VLSI Flat-CSC engine builds tables in <3ms; amortizes immediately! */
+        else
+            min_hot = 48 ;
         const char *mh_env = getenv ("NGSPICE_KLU_JIT_MIN_HOT") ;
         if (mh_env && mh_env [0] != '\0')
         {
@@ -3585,21 +5554,24 @@ void klu_jit_post_std_refactor
         klu_jit_spin_unlock () ;
     }
 
+    if (g_tls_exp_fast || g_jit_env_exp_fast)
+        st->exp_fast = 1 ;
     if (st->uncompilable) return ;
 
     if (st->is_compiled)
     {
+        int want_f32 = klu_jit_decide_fp32 (st->n, st->is_submatrix, st->exp_fast) ;
         const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
-        int need_rejit = 0 ;
-        for (int m = 0 ; m < st->n_z_guard ; m++)
+        int need_rejit = (want_f32 != st->is_fp32) ;
+        for (int m = 0 ; !need_rejit && m < st->n_z_guard ; m++)
         {
             if ((az_u64 [st->z_guard [m]] & 0x7FFFFFFFFFFFFFFFULL) != 0ULL)
-            { need_rejit = 1 ; break ; }
+                need_rejit = 1 ;
         }
         if (!need_rejit)
         {
             const double *invRs = (st->scale > 0) ? Numeric->ref_inv_rs : NULL ;
-            if (klu_jit_run_full_factor (st, Ai, Az, invRs) == 0ULL)
+            if (klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs) == 0ULL)
                 st->lu_unsynced = 0 ;
             else
                 klu_jit_release_compiled (st) ;
@@ -3609,16 +5581,18 @@ void klu_jit_post_std_refactor
     }
     else
     {
-        const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
-        for (int p = 0 ; p < st->nz_a ; p++)
+        if (st->n < 10000)
         {
-            if ((az_u64 [p] & 0x7FFFFFFFFFFFFFFFULL) != 0ULL)
-                st->ever_nz [p] = 1 ;
+            const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
+            for (int p = 0 ; p < st->nz_a ; p++)
+            {
+                if ((az_u64 [p] & 0x7FFFFFFFFFFFFFFFULL) != 0ULL)
+                    st->ever_nz [p] = 1 ;
+            }
         }
-        /* Fallback warmup nonlinear detector (used when KLUmatrix tracker isn't attached, e.g. submatrices):
-         * on same-timestep calls where < 45% of Az changed, mark those changing Az entries nonlinear! */
-        if (st->warmup_has_prev)
+        if (st->warmup_has_prev && st->warmup_prev_az)
         {
+            const uint64_t * restrict az_u64   = (const uint64_t *) Az ;
             const uint64_t * restrict prev_u64 = (const uint64_t *) st->warmup_prev_az ;
             int n_chg = 0 ;
             for (int p = 0 ; p < st->nz_a ; p++)
@@ -3629,19 +5603,25 @@ void klu_jit_post_std_refactor
                     if (az_u64 [p] != prev_u64 [p]) st->warmup_nl_az [p] = 1 ;
             }
         }
-        memcpy (st->warmup_prev_az, Az, (size_t) st->nz_a * sizeof (double)) ;
-        st->warmup_has_prev = 1 ;
+        if (st->warmup_prev_az)
+        {
+            memcpy (st->warmup_prev_az, Az, (size_t) st->nz_a * sizeof (double)) ;
+            st->warmup_has_prev = 1 ;
+        }
 
         st->ref_seen_cnt++ ;
         if (st->ref_seen_cnt < st->min_hot_thresh)
             return ;
     }
 
-    const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
-    for (int p = 0 ; p < st->nz_a ; p++)
+    if (st->n < 10000)
     {
-        if ((az_u64 [p] & 0x7FFFFFFFFFFFFFFFULL) != 0ULL)
-            st->ever_nz [p] = 1 ;
+        const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
+        for (int p = 0 ; p < st->nz_a ; p++)
+        {
+            if ((az_u64 [p] & 0x7FFFFFFFFFFFFFFFULL) != 0ULL)
+                st->ever_nz [p] = 1 ;
+        }
     }
     if (klu_jit_compile (st, Ap, Ai, Az, Symbolic, Numeric))
     {
@@ -3651,24 +5631,97 @@ void klu_jit_post_std_refactor
 }
 
 /* -------------------------------------------------------------------------- */
-/* Zero-Branch AVX2 Dirty-Unit Scan + Pre-Scaling (`d_lo` / `d_hi` registers) */
+/* Zero-Branch Dirty-Unit Scan + Pre-Scaling for Unrolled JIT Tier            */
 /* -------------------------------------------------------------------------- */
 
-__attribute__((target("avx2")))
-static void klu_jit_scan_and_scale_avx2
+__attribute__((target("avx512f,avx512vl,avx512dq")))
+static void klu_jit_scan_and_scale_units_avx512
 (
     const double * restrict Az,
     double * restrict az_prev,
     const double * restrict az_scale,
     double * restrict az_scaled,
+    float * restrict az_scaled_f32,
     const uint8_t * restrict umap,
     int nz,
+    int is_fp32,
+    int has_scale,
+    uint64_t *out_lo,
+    uint64_t *out_hi
+)
+{
+    uint64_t d_lo = 0ULL, d_hi = 0ULL ;
+    const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
+    uint64_t * restrict prev_u64     = (uint64_t *) az_prev ;
+    int p = 0 ;
+    for ( ; p + 7 < nz ; p += 8)
+    {
+        __m512i cur = _mm512_loadu_si512 ((const void *) (az_u64 + p)) ;
+        __m512i old = _mm512_loadu_si512 ((const void *) (prev_u64 + p)) ;
+        unsigned int m = (unsigned int) _mm512_cmpneq_epi64_mask (cur, old) ;
+        if (m)
+        {
+            _mm512_storeu_si512 ((void *) (prev_u64 + p), cur) ;
+            __m512d cd = _mm512_castsi512_pd (cur) ;
+            if (has_scale || is_fp32)
+                cd = _mm512_mul_pd (cd, _mm512_loadu_pd (az_scale + p)) ;
+            if (is_fp32)
+                _mm256_storeu_ps (az_scaled_f32 + p, _mm512_cvtpd_ps (cd)) ;
+            else
+                _mm512_storeu_pd (az_scaled + p, cd) ;
+
+            while (m)
+            {
+                int lane = __builtin_ctz (m) ;
+                m &= m - 1u ;
+                uint8_t u = umap [p + lane] ;
+                if (u < 64)       d_lo |= (1ULL << u) ;
+                else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+            }
+        }
+    }
+    for ( ; p < nz ; p++)
+    {
+        uint64_t c = az_u64 [p] ;
+        if (c != prev_u64 [p])
+        {
+            prev_u64 [p] = c ;
+            double sv = (has_scale || is_fp32) ? (Az [p] * az_scale [p]) : Az [p] ;
+            if (is_fp32) az_scaled_f32 [p] = (float) sv ;
+            else         az_scaled [p]     = sv ;
+            uint8_t u = umap [p] ;
+            if (u < 64)       d_lo |= (1ULL << u) ;
+            else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+        }
+    }
+    *out_lo = d_lo ;
+    *out_hi = d_hi ;
+}
+
+__attribute__((target("avx2")))
+static void klu_jit_scan_and_scale_units
+(
+    const double * restrict Az,
+    double * restrict az_prev,
+    const double * restrict az_scale,
+    double * restrict az_scaled,
+    float * restrict az_scaled_f32,
+    const uint8_t * restrict umap,
+    int nz,
+    int is_fp32,
     int has_scale,
     double rel_tol,
     uint64_t *out_lo,
     uint64_t *out_hi
 )
 {
+    if (rel_tol <= 0.0 && g_jit_avx512_ok)
+    {
+        klu_jit_scan_and_scale_units_avx512 (Az, az_prev, az_scale, az_scaled,
+                                             az_scaled_f32, umap, nz, is_fp32,
+                                             has_scale, out_lo, out_hi) ;
+        return ;
+    }
     uint64_t d_lo = 0ULL, d_hi = 0ULL ;
     const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
     uint64_t * restrict prev_u64     = (uint64_t *) az_prev ;
@@ -3689,9 +5742,12 @@ static void klu_jit_scan_and_scale_avx2
                 int base = v << 2 ;
                 _mm256_storeu_si256 (&vp [v], cur) ;
                 __m256d cd = _mm256_castsi256_pd (cur) ;
-                if (has_scale)
+                if (has_scale || is_fp32)
                     cd = _mm256_mul_pd (cd, _mm256_load_pd (az_scale + base)) ;
-                _mm256_store_pd (az_scaled + base, cd) ;
+                if (is_fp32)
+                    _mm_store_ps (az_scaled_f32 + base, _mm256_cvtpd_ps (cd)) ;
+                else
+                    _mm256_store_pd (az_scaled + base, cd) ;
 
                 while (diff_mask)
                 {
@@ -3708,8 +5764,10 @@ static void klu_jit_scan_and_scale_avx2
             uint64_t c = az_u64 [p] ;
             if (c != prev_u64 [p])
             {
-                prev_u64 [p]  = c ;
-                az_scaled [p] = has_scale ? (Az [p] * az_scale [p]) : Az [p] ;
+                prev_u64 [p] = c ;
+                double sv = (has_scale || is_fp32) ? (Az [p] * az_scale [p]) : Az [p] ;
+                if (is_fp32) az_scaled_f32 [p] = (float) sv ;
+                else         az_scaled [p]     = sv ;
                 uint8_t u = umap [p] ;
                 if (u < 64)       d_lo |= (1ULL << u) ;
                 else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
@@ -3718,13 +5776,53 @@ static void klu_jit_scan_and_scale_avx2
     }
     else
     {
-        for (int p = 0 ; p < nz ; p++)
+        __m256d vrel  = _mm256_set1_pd (rel_tol) ;
+        __m256d vsign = _mm256_castsi256_pd (_mm256_set1_epi64x (0x7FFFFFFFFFFFFFFFLL)) ;
+        const __m256i *va = (const __m256i *) az_u64 ;
+        __m256i *vp       = (__m256i *) prev_u64 ;
+        for (int v = 0 ; v < n_vec ; v++)
+        {
+            __m256i cur = _mm256_loadu_si256 (&va [v]) ;
+            __m256i old = _mm256_loadu_si256 (&vp [v]) ;
+            __m256i eq  = _mm256_cmpeq_epi64 (cur, old) ;
+            if ((~_mm256_movemask_pd (_mm256_castsi256_pd (eq))) & 0xF)
+            {
+                int base = v << 2 ;
+                __m256d cd   = _mm256_castsi256_pd (cur) ;
+                __m256d od   = _mm256_castsi256_pd (old) ;
+                __m256d diff = _mm256_and_pd (_mm256_sub_pd (cd, od), vsign) ;
+                __m256d thr  = _mm256_mul_pd (_mm256_and_pd (od, vsign), vrel) ;
+                __m256d le   = _mm256_cmp_pd (diff, thr, _CMP_LE_OQ) ;
+                int sig_mask = (~_mm256_movemask_pd (le)) & 0xF ;
+                if (sig_mask)
+                {
+                    /* Update only lanes that exceeded rel_tol so slow drift is never lost! */
+                    while (sig_mask)
+                    {
+                        int lane = __builtin_ctz (sig_mask) ;
+                        sig_mask &= sig_mask - 1 ;
+                        int idx = base + lane ;
+                        double c = Az [idx] ;
+                        az_prev [idx] = c ;
+                        double sv = (has_scale || is_fp32) ? (c * az_scale [idx]) : c ;
+                        if (is_fp32) az_scaled_f32 [idx] = (float) sv ;
+                        else         az_scaled [idx]     = sv ;
+                        uint8_t u = umap [idx] ;
+                        if (u < 64)       d_lo |= (1ULL << u) ;
+                        else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
+                    }
+                }
+            }
+        }
+        for (int p = n_vec << 2 ; p < nz ; p++)
         {
             double c = Az [p], o = az_prev [p] ;
             if (!(fabs (c - o) <= rel_tol * fabs (o)))
             {
-                az_prev [p]   = c ;
-                az_scaled [p] = has_scale ? (c * az_scale [p]) : c ;
+                az_prev [p] = c ;
+                double sv = (has_scale || is_fp32) ? (c * az_scale [p]) : c ;
+                if (is_fp32) az_scaled_f32 [p] = (float) sv ;
+                else         az_scaled [p]     = sv ;
                 uint8_t u = umap [p] ;
                 if (u < 64)       d_lo |= (1ULL << u) ;
                 else if (u < 128) d_hi |= (1ULL << (u - 64)) ;
@@ -3737,7 +5835,7 @@ static void klu_jit_scan_and_scale_avx2
 }
 
 /* -------------------------------------------------------------------------- */
-/* Hook 2: Fast 25-Cycle 128-Unit Incremental JIT Refactorization             */
+/* Hook 2: Fast Incremental JIT / Contiguous-CSC Refactorization              */
 /* -------------------------------------------------------------------------- */
 
 int klu_jit_try_refactor
@@ -3773,6 +5871,21 @@ int klu_jit_try_refactor
     }
 #endif
 
+    if (g_tls_exp_fast || g_jit_env_exp_fast)
+        st->exp_fast = 1 ;
+    int want_f32 = klu_jit_decide_fp32 (st->n, st->is_submatrix, st->exp_fast) ;
+    if (__builtin_expect (want_f32 != st->is_fp32, 0))
+    {
+        if (!klu_jit_compile (st, Ap, Ai, Az, Symbolic, Numeric))
+            return 0 ;
+        Common->status = KLU_OK ;
+        Common->numerical_rank = st->n ;
+        Common->singular_col   = st->n ;
+        Numeric->ref_inv_udiag_valid = 1 ;
+        st->lu_unsynced = 1 ;
+        return 1 ;
+    }
+
     /* 1. O(K) Zero-Guard Check for Dead-Fill Pruned Az Entries */
     const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
     if (st->n_z_guard > 0)
@@ -3807,104 +5920,129 @@ int klu_jit_try_refactor
     }
 
     const double *invRs = (st->scale > 0) ? Numeric->ref_inv_rs : NULL ;
-    double *cs_p16      = st->col_scratch + 16 ;
+    double cur_rs0 = invRs ? invRs [0] : 1.0 ;
     uint64_t bad = 0ULL ;
 
-    if (st->az_prev_valid && st->az_prev && st->n_units > 1 &&
-        (!invRs || (st->cached_inv_rs_ptr == invRs && st->cached_inv_rs0 == invRs [0])))
+    /* Choose bounded relative tolerance ONLY when exact FP64 Delta-Residual solve is active */
+    double az_rel = 0.0, lx_rel = 0.0 ;
+    if (g_jit_az_rel_ov >= 0.0)
     {
-        uint64_t d_lo = 0ULL, d_hi = 0ULL ;
-        klu_jit_scan_and_scale_avx2 (Az, st->az_prev, st->az_scale, st->az_scaled,
-                                     st->unit_of_az, st->nz_a, invRs != NULL,
-                                     g_jit_az_rel, &d_lo, &d_hi) ;
-
-        if ((d_lo | d_hi) == 0ULL)
+        az_rel = g_jit_az_rel_ov ;
+        lx_rel = (g_jit_lx_rel_ov >= 0.0) ? g_jit_lx_rel_ov : (4.0 * az_rel) ;
+    }
+    else if (st->is_fp32 && st->has_delta_solve && !st->is_submatrix)
+    {
+        if (st->exp_fast)
         {
-            st->calls_ref_zero++ ;
-            Common->status = KLU_OK ;
-            Common->numerical_rank = st->n ;
-            Common->singular_col   = st->n ;
-            Numeric->ref_inv_udiag_valid = 1 ;
-            return 1 ;
-        }
-
-        uint64_t prop_lo = d_lo, prop_hi = d_hi ;
-        uint64_t tmp = d_lo ;
-        while (tmp)
-        {
-            int u = __builtin_ctzll (tmp) ;
-            prop_lo |= st->dep_mask [u].lo ;
-            prop_hi |= st->dep_mask [u].hi ;
-            tmp &= tmp - 1ULL ;
-        }
-        tmp = d_hi ;
-        while (tmp)
-        {
-            int u = 64 + __builtin_ctzll (tmp) ;
-            prop_lo |= st->dep_mask [u].lo ;
-            prop_hi |= st->dep_mask [u].hi ;
-            tmp &= tmp - 1ULL ;
-        }
-
-        int n_dirty = __builtin_popcountll (prop_lo) + __builtin_popcountll (prop_hi) ;
-        if (n_dirty >= st->n_units)
-        {
-            bad = st->has_flat_lu
-                ? klu_jit_flat_lu_all (st)
-                : st->factor_all_fn (st->lu_val, st->az_scaled, cs_p16) ;
-            st->calls_ref_full++ ;
+            az_rel = 1.5e-4 ;
+            lx_rel = 6.0e-4 ;
         }
         else
         {
-            uint64_t run_lo = prop_lo, run_hi = prop_hi ;
-            if (st->has_flat_lu)
+            az_rel = 5.0e-5 ;
+            lx_rel = 2.0e-4 ;
+        }
+        if (g_jit_lx_rel_ov >= 0.0) lx_rel = g_jit_lx_rel_ov ;
+    }
+
+    if (st->az_prev_valid && st->az_prev &&
+        st->cached_inv_rs_ptr == invRs && st->cached_inv_rs0 == cur_rs0)
+    {
+        if (st->has_flat_lu)
+        {
+            if (st->is_fp32)
+                bad = klu_jit_flat_lu_inc_f32 (st, Ap, Az, az_rel, (float) lx_rel, 1.0e-11f) ;
+            else
+                bad = klu_jit_flat_lu_inc_f64 (st, Ap, Az, az_rel, lx_rel, 1.0e-13) ;
+        }
+        else if (st->n_units > 1)
+        {
+            uint64_t d_lo = 0ULL, d_hi = 0ULL ;
+            klu_jit_scan_and_scale_units (Az, st->az_prev, st->az_scale,
+                                          st->az_scaled, st->az_scaled_f32,
+                                          st->unit_of_az, st->nz_a, st->is_fp32,
+                                          invRs != NULL, az_rel, &d_lo, &d_hi) ;
+
+            if ((d_lo | d_hi) == 0ULL)
             {
-                while (run_lo)
-                {
-                    int u = __builtin_ctzll (run_lo) ;
-                    bad |= klu_jit_flat_lu_unit (st, u) ;
-                    run_lo &= run_lo - 1ULL ;
-                }
-                while (run_hi)
-                {
-                    int u = 64 + __builtin_ctzll (run_hi) ;
-                    bad |= klu_jit_flat_lu_unit (st, u) ;
-                    run_hi &= run_hi - 1ULL ;
-                }
+                st->calls_ref_zero++ ;
+                Common->status = KLU_OK ;
+                Common->numerical_rank = st->n ;
+                Common->singular_col   = st->n ;
+                Numeric->ref_inv_udiag_valid = 1 ;
+                return 1 ;
+            }
+
+            uint64_t prop_lo = d_lo, prop_hi = d_hi ;
+            uint64_t tmp = d_lo ;
+            while (tmp)
+            {
+                int u = __builtin_ctzll (tmp) ;
+                prop_lo |= st->dep_mask [u].lo ;
+                prop_hi |= st->dep_mask [u].hi ;
+                tmp &= tmp - 1ULL ;
+            }
+            tmp = d_hi ;
+            while (tmp)
+            {
+                int u = 64 + __builtin_ctzll (tmp) ;
+                prop_lo |= st->dep_mask [u].lo ;
+                prop_hi |= st->dep_mask [u].hi ;
+                tmp &= tmp - 1ULL ;
+            }
+
+            void *lv_ptr = st->is_fp32 ? (void *) st->lu_val_f32 : (void *) st->lu_val ;
+            const void *az_ptr = st->is_fp32 ? (const void *) st->az_scaled_f32 : (const void *) st->az_scaled ;
+            void *cs_mid = st->is_fp32
+                ? (void *) ((float *) st->col_scratch + 32)
+                : (void *) ((double *) st->col_scratch + 16) ;
+
+            int n_dirty = __builtin_popcountll (prop_lo) + __builtin_popcountll (prop_hi) ;
+            if (n_dirty >= st->n_units)
+            {
+                bad = st->factor_all_fn (lv_ptr, az_ptr, cs_mid) ;
+                st->calls_ref_full++ ;
             }
             else
             {
+                uint64_t run_lo = prop_lo, run_hi = prop_hi ;
                 while (run_lo)
                 {
                     int u = __builtin_ctzll (run_lo) ;
-                    bad |= st->unit_fn [u] (st->lu_val, st->az_scaled, cs_p16) ;
+                    bad |= st->unit_fn [u] (lv_ptr, az_ptr, cs_mid) ;
                     run_lo &= run_lo - 1ULL ;
                 }
                 while (run_hi)
                 {
                     int u = 64 + __builtin_ctzll (run_hi) ;
-                    bad |= st->unit_fn [u] (st->lu_val, st->az_scaled, cs_p16) ;
+                    bad |= st->unit_fn [u] (lv_ptr, az_ptr, cs_mid) ;
                     run_hi &= run_hi - 1ULL ;
                 }
+                st->calls_ref_inc++ ;
+                if (((prop_lo & st->l0_mask_lo) | (prop_hi & st->l0_mask_hi)) == 0ULL)
+                    st->calls_l0_skipped++ ;
+                st->inc_cols_run += (unsigned long long) n_dirty ;
+                st->inc_cols_tot += (unsigned long long) st->n_units ;
             }
-            st->calls_ref_inc++ ;
-            if (((prop_lo & st->l0_mask_lo) | (prop_hi & st->l0_mask_hi)) == 0ULL)
-                st->calls_l0_skipped++ ;
-            st->inc_cols_run += (unsigned long long) n_dirty ;
-            st->inc_cols_tot += (unsigned long long) st->n_units ;
+        }
+        else
+        {
+            bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs) ;
+            st->calls_ref_full++ ;
         }
     }
     else
     {
-        bad = klu_jit_run_full_factor (st, Ai, Az, invRs) ;
+        bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs) ;
         st->calls_ref_full++ ;
     }
 
     if (__builtin_expect (bad != 0ULL, 0))
     {
         st->calls_sing_fb++ ;
-        st->az_prev_valid = 0 ;
-        st->lu_unsynced   = 0 ;
+        st->az_prev_valid   = 0 ;
+        st->f_lx_prev_valid = 0 ;
+        st->lu_unsynced     = 0 ;
         Numeric->ref_prev_valid = 0 ;
         return 0 ;
     }
@@ -3914,6 +6052,252 @@ int klu_jit_try_refactor
     Common->singular_col   = st->n ;
     Numeric->ref_inv_udiag_valid = 1 ;
     st->lu_unsynced = 1 ;
+    return 1 ;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Core Equilibrated FP32 / FP64 Compressed Linear Solve + FP64 Residual      */
+/* -------------------------------------------------------------------------- */
+
+/* Solve M * dx_out = r_in (both in compressed 0..n-1 KLU indexing).
+ * Returns 1 on finite success, 0 on NaN/Inf. Sets *max_dx_out = max_j |dx_out[j]|. */
+static int klu_jit_solve_compressed_vec
+(
+    KluJitState *st,
+    klu_numeric *Numeric,
+    const double * restrict r_in,
+    double * restrict dx_out,
+    double *max_dx_out
+)
+{
+    const int n = st->n ;
+    const int * restrict Pnum = st->p_in ;
+    const int * restrict Q    = st->q_out ;
+    const double * restrict iRs = (st->scale > 0) ? Numeric->ref_inv_rs_perm : NULL ;
+    if (st->scale > 0 && !iRs) return 0 ;
+
+    if (st->is_fp32)
+    {
+        double * restrict Ytmp  = st->x_buf ;
+        float  * restrict X_f32 = st->x_buf_f32 ;
+        const double * restrict cs = st->cs_perm ;
+        double max_in = 0.0 ;
+
+        if (iRs)
+        {
+            for (int k = 0 ; k < n ; k++)
+            {
+                double v = r_in [Pnum [k]] * iRs [k] ;
+                Ytmp [k] = v ;
+                double av = fabs (v) ;
+                if (!(av < 1.0e290)) return 0 ;
+                if (av > max_in) max_in = av ;
+            }
+        }
+        else
+        {
+            for (int k = 0 ; k < n ; k++)
+            {
+                double v = r_in [Pnum [k]] ;
+                Ytmp [k] = v ;
+                double av = fabs (v) ;
+                if (!(av < 1.0e290)) return 0 ;
+                if (av > max_in) max_in = av ;
+            }
+        }
+
+        if (max_in == 0.0)
+        {
+            memset (dx_out, 0, (size_t) n * sizeof (double)) ;
+            if (max_dx_out) *max_dx_out = 0.0 ;
+            return 1 ;
+        }
+
+        double in_scale = 1.0, out_scale = 1.0 ;
+        if (__builtin_expect (max_in < 1.0e-18 || max_in > 1.0e18, 0))
+        {
+            int exp2 = 0 ;
+            (void) frexp (max_in, &exp2) ;
+            in_scale  = ldexp (1.0, -exp2) ;
+            out_scale = ldexp (1.0,  exp2) ;
+            for (int k = 0 ; k < n ; k++)
+                X_f32 [k] = (float) (Ytmp [k] * in_scale) ;
+        }
+        else
+        {
+            for (int k = 0 ; k < n ; k++)
+                X_f32 [k] = (float) Ytmp [k] ;
+        }
+
+        if (st->has_flat_csc)
+            klu_jit_flat_csc_sptrsv_f32 (st, X_f32) ;
+        else if (st->has_flat_csr)
+            klu_jit_flat_csr_sptrsv_f32 (st, X_f32) ;
+        else
+            st->sptrsv_fn (st->lu_val_f32, X_f32) ;
+
+        double max_dx = 0.0 ;
+        if (out_scale == 1.0)
+        {
+            for (int k = 0 ; k < n ; k++)
+            {
+                double v = (double) X_f32 [k] * cs [k] ;
+                double av = fabs (v) ;
+                if (!(av < 1.0e150)) return 0 ;
+                if (av > max_dx) max_dx = av ;
+                dx_out [Q [k]] = v ;
+            }
+        }
+        else
+        {
+            for (int k = 0 ; k < n ; k++)
+            {
+                double v = (double) X_f32 [k] * (cs [k] * out_scale) ;
+                double av = fabs (v) ;
+                if (!(av < 1.0e150)) return 0 ;
+                if (av > max_dx) max_dx = av ;
+                dx_out [Q [k]] = v ;
+            }
+        }
+        if (max_dx_out) *max_dx_out = max_dx ;
+        return 1 ;
+    }
+    else
+    {
+        double * restrict X = st->x_buf ;
+        uint64_t nz_or = 0ULL ;
+        if (iRs)
+        {
+            for (int k = 0 ; k < n ; k++)
+            {
+                double v = r_in [Pnum [k]] * iRs [k] ;
+                X [k] = v ;
+                uint64_t ub ;
+                memcpy (&ub, &v, 8) ;
+                nz_or |= ub ;
+            }
+        }
+        else
+        {
+            for (int k = 0 ; k < n ; k++)
+            {
+                double v = r_in [Pnum [k]] ;
+                X [k] = v ;
+                uint64_t ub ;
+                memcpy (&ub, &v, 8) ;
+                nz_or |= ub ;
+            }
+        }
+
+        if ((nz_or & 0x7FFFFFFFFFFFFFFFULL) == 0ULL)
+        {
+            memset (dx_out, 0, (size_t) n * sizeof (double)) ;
+            if (max_dx_out) *max_dx_out = 0.0 ;
+            return 1 ;
+        }
+
+        if (st->has_flat_csc)
+            klu_jit_flat_csc_sptrsv_f64 (st, X) ;
+        else if (st->has_flat_csr)
+            klu_jit_flat_csr_sptrsv_f64 (st, X) ;
+        else
+            st->sptrsv_fn (st->lu_val, X) ;
+
+        double max_dx = 0.0 ;
+        for (int k = 0 ; k < n ; k++)
+        {
+            double v = X [k] ;
+            double av = fabs (v) ;
+            if (!(av < 1.0e150)) return 0 ;
+            if (av > max_dx) max_dx = av ;
+            dx_out [Q [k]] = v ;
+        }
+        if (max_dx_out) *max_dx_out = max_dx ;
+        return 1 ;
+    }
+}
+
+/* Compute exact IEEE-754 FP64 compressed residual r_out = b_comp - A_f64 * x_comp */
+static void klu_jit_residual_compressed_f64
+(
+    int n,
+    const int * restrict Ap,
+    const int * restrict Ai,
+    const double * restrict Ax,
+    const double * restrict b_comp,
+    const double * restrict x_comp,
+    double * restrict r_out
+)
+{
+    memcpy (r_out, b_comp, (size_t) n * sizeof (double)) ;
+    for (int j = 0 ; j < n ; j++)
+    {
+        double xj = x_comp [j] ;
+        if (xj == 0.0) continue ;
+        int p = Ap [j], pend = Ap [j + 1] ;
+        for ( ; p + 3 < pend ; p += 4)
+        {
+            int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
+            double r0 = r_out [i0] - Ax [p]     * xj ;
+            double r1 = r_out [i1] - Ax [p + 1] * xj ;
+            double r2 = r_out [i2] - Ax [p + 2] * xj ;
+            double r3 = r_out [i3] - Ax [p + 3] * xj ;
+            r_out [i0] = r0 ; r_out [i1] = r1 ; r_out [i2] = r2 ; r_out [i3] = r3 ;
+        }
+        for ( ; p < pend ; p++)
+            r_out [Ai [p]] -= Ax [p] * xj ;
+    }
+}
+
+static int klu_jit_ensure_rhs_map
+(
+    KluJitState *st,
+    const unsigned int *map_new_to_old,
+    unsigned int nrhs_len
+)
+{
+    if (st->cached_map_ptr == map_new_to_old && st->cached_nrhs_len == nrhs_len &&
+        st->p_rhs && st->q_rhs)
+        return 1 ;
+
+    const int n = st->n ;
+    free (st->p_rhs) ;
+    free (st->q_rhs) ;
+    free (st->rhs_zero_idx) ;
+    st->p_rhs = (int *) malloc ((size_t) n * sizeof (int)) ;
+    st->q_rhs = (int *) malloc ((size_t) n * sizeof (int)) ;
+    uint8_t *covered = (uint8_t *) calloc ((size_t) (nrhs_len + 1), 1) ;
+    if (!st->p_rhs || !st->q_rhs || !covered)
+    {
+        free (covered) ;
+        return 0 ;
+    }
+
+    int is_id = 1 ;
+    for (int k = 0 ; k < n ; k++)
+    {
+        if (map_new_to_old [k + 1] != (unsigned int) (k + 1)) is_id = 0 ;
+        unsigned int pin  = map_new_to_old [st->p_in [k] + 1] ;
+        unsigned int qout = map_new_to_old [st->q_out [k] + 1] ;
+        st->p_rhs [k] = (int) pin ;
+        st->q_rhs [k] = (int) qout ;
+        if (qout < nrhs_len) covered [qout] = 1 ;
+    }
+    covered [0] = 1 ;
+    int zc = 0 ;
+    for (unsigned int idx = 1 ; idx < nrhs_len ; idx++)
+        if (!covered [idx]) zc++ ;
+    st->rhs_zero_idx = (int *) malloc ((size_t) (zc + 1) * sizeof (int)) ;
+    st->n_rhs_zero = 0 ;
+    if (st->rhs_zero_idx)
+    {
+        for (unsigned int idx = 1 ; idx < nrhs_len ; idx++)
+            if (!covered [idx]) st->rhs_zero_idx [st->n_rhs_zero++] = (int) idx ;
+    }
+    free (covered) ;
+    st->cached_map_ptr   = map_new_to_old ;
+    st->cached_nrhs_len  = nrhs_len ;
+    st->cached_is_id_map = is_id ;
     return 1 ;
 }
 
@@ -3940,66 +6324,23 @@ int klu_jit_try_solve
         return 0 ;
 
     KluJitState *st = klu_jit_lookup (Numeric) ;
-    if (!st || st->uncompilable || !st->az_prev_valid || (!st->sptrsv_fn && !st->has_flat_csr) || !st->x_buf)
+    if (!st || st->uncompilable || !st->az_prev_valid ||
+        (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr) || !st->x_buf)
         return 0 ;
 
-    const int n = st->n ;
-    double * restrict X = st->x_buf ;
-    const int * restrict Pnum = st->p_in ;
-    const int * restrict Q    = st->q_out ;
-
-    if (st->scale > 0)
+    double max_dx = 0.0 ;
+    if (!klu_jit_solve_compressed_vec (st, Numeric, Bz, Bz, &max_dx))
     {
-        const double * restrict iRs = Numeric->ref_inv_rs_perm ;
-        if (!iRs) { klu_jit_sync_numeric (Numeric) ; return 0 ; }
-        int k = 0 ;
-        for ( ; k + 3 < n ; k += 4)
-        {
-            X [k]     = Bz [Pnum [k]]     * iRs [k] ;
-            X [k + 1] = Bz [Pnum [k + 1]] * iRs [k + 1] ;
-            X [k + 2] = Bz [Pnum [k + 2]] * iRs [k + 2] ;
-            X [k + 3] = Bz [Pnum [k + 3]] * iRs [k + 3] ;
-        }
-        for ( ; k < n ; k++)
-            X [k] = Bz [Pnum [k]] * iRs [k] ;
+        klu_jit_sync_numeric (Numeric) ;
+        return 0 ;
     }
-    else
-    {
-        int k = 0 ;
-        for ( ; k + 3 < n ; k += 4)
-        {
-            X [k]     = Bz [Pnum [k]] ;
-            X [k + 1] = Bz [Pnum [k + 1]] ;
-            X [k + 2] = Bz [Pnum [k + 2]] ;
-            X [k + 3] = Bz [Pnum [k + 3]] ;
-        }
-        for ( ; k < n ; k++)
-            X [k] = Bz [Pnum [k]] ;
-    }
-
-    if (st->sptrsv_fn)
-        st->sptrsv_fn (st->lu_val, X) ;
-    else
-        klu_jit_flat_csr_sptrsv (st, X) ;
-
-    int k = 0 ;
-    for ( ; k + 3 < n ; k += 4)
-    {
-        Bz [Q [k]]     = X [k] ;
-        Bz [Q [k + 1]] = X [k + 1] ;
-        Bz [Q [k + 2]] = X [k + 2] ;
-        Bz [Q [k + 3]] = X [k + 3] ;
-    }
-    for ( ; k < n ; k++)
-        Bz [Q [k]] = X [k] ;
-
     Common->status = KLU_OK ;
     st->calls_solve++ ;
     return 1 ;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Hook 4: Single-Pass Fused `SMPsolve` (Fuses `map_new_to_old` + `Pnum`/`Q`) */
+/* Hook 4: Direct `SMPsolve` (with 1-Step FP64 IR when `st->is_fp32 == 1`)    */
 /* -------------------------------------------------------------------------- */
 
 int klu_jit_try_smp_solve
@@ -4019,100 +6360,307 @@ int klu_jit_try_smp_solve
         return 0 ;
 
     KluJitState *st = klu_jit_lookup (Numeric) ;
-    if (!st || st->uncompilable || !st->az_prev_valid || (!st->sptrsv_fn && !st->has_flat_csr) || !st->x_buf)
+    if (!st || st->uncompilable || st->is_fp32 || !st->az_prev_valid ||
+        (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr) || !st->x_buf)
+        return 0 ;
+
+    if (!klu_jit_ensure_rhs_map (st, map_new_to_old, nrhs_len))
         return 0 ;
 
     const int n = st->n ;
-
-    if (st->cached_map_ptr != map_new_to_old || st->cached_nrhs_len != nrhs_len || !st->p_rhs || !st->q_rhs)
-    {
-        free (st->p_rhs) ;
-        free (st->q_rhs) ;
-        free (st->rhs_zero_idx) ;
-        st->p_rhs = (int *) malloc ((size_t) n * sizeof (int)) ;
-        st->q_rhs = (int *) malloc ((size_t) n * sizeof (int)) ;
-        uint8_t *covered = (uint8_t *) calloc ((size_t) (nrhs_len + 1), 1) ;
-        if (!st->p_rhs || !st->q_rhs || !covered)
-        {
-            free (covered) ;
-            return 0 ;
-        }
-        for (int k = 0 ; k < n ; k++)
-        {
-            unsigned int pin  = map_new_to_old [st->p_in [k] + 1] ;
-            unsigned int qout = map_new_to_old [st->q_out [k] + 1] ;
-            st->p_rhs [k] = (int) pin ;
-            st->q_rhs [k] = (int) qout ;
-            if (qout < nrhs_len) covered [qout] = 1 ;
-        }
-        int zc = 0 ;
-        for (unsigned int idx = 0 ; idx < nrhs_len ; idx++)
-            if (!covered [idx]) zc++ ;
-        st->rhs_zero_idx = (int *) malloc ((size_t) (zc + 1) * sizeof (int)) ;
-        st->n_rhs_zero = 0 ;
-        if (st->rhs_zero_idx)
-        {
-            for (unsigned int idx = 0 ; idx < nrhs_len ; idx++)
-                if (!covered [idx]) st->rhs_zero_idx [st->n_rhs_zero++] = (int) idx ;
-        }
-        free (covered) ;
-        st->cached_map_ptr  = map_new_to_old ;
-        st->cached_nrhs_len = nrhs_len ;
-    }
-
-    double * restrict X = st->x_buf ;
+    double * restrict X   = st->x_buf ;
     const int * restrict Pr = st->p_rhs ;
     const int * restrict Qr = st->q_rhs ;
     RHS [0] = 0.0 ;
 
-    if (st->scale > 0)
     {
-        const double * restrict iRs = Numeric->ref_inv_rs_perm ;
-        if (!iRs) { klu_jit_sync_numeric (Numeric) ; return 0 ; }
-        int k = 0 ;
-        for ( ; k + 3 < n ; k += 4)
+        const double * restrict rhs_in = RHS ;
+        if (st->scale > 0)
         {
-            X [k]     = RHS [Pr [k]]     * iRs [k] ;
-            X [k + 1] = RHS [Pr [k + 1]] * iRs [k + 1] ;
-            X [k + 2] = RHS [Pr [k + 2]] * iRs [k + 2] ;
-            X [k + 3] = RHS [Pr [k + 3]] * iRs [k + 3] ;
+            const double * restrict iRs = Numeric->ref_inv_rs_perm ;
+            if (!iRs) { klu_jit_sync_numeric (Numeric) ; return 0 ; }
+            int k = 0 ;
+            for ( ; k + 3 < n ; k += 4)
+            {
+                X [k]     = rhs_in [Pr [k]]     * iRs [k] ;
+                X [k + 1] = rhs_in [Pr [k + 1]] * iRs [k + 1] ;
+                X [k + 2] = rhs_in [Pr [k + 2]] * iRs [k + 2] ;
+                X [k + 3] = rhs_in [Pr [k + 3]] * iRs [k + 3] ;
+            }
+            for ( ; k < n ; k++)
+                X [k] = rhs_in [Pr [k]] * iRs [k] ;
         }
-        for ( ; k < n ; k++)
-            X [k] = RHS [Pr [k]] * iRs [k] ;
-    }
-    else
-    {
-        int k = 0 ;
-        for ( ; k + 3 < n ; k += 4)
+        else
         {
-            X [k]     = RHS [Pr [k]] ;
-            X [k + 1] = RHS [Pr [k + 1]] ;
-            X [k + 2] = RHS [Pr [k + 2]] ;
-            X [k + 3] = RHS [Pr [k + 3]] ;
+            int k = 0 ;
+            for ( ; k + 3 < n ; k += 4)
+            {
+                X [k]     = rhs_in [Pr [k]] ;
+                X [k + 1] = rhs_in [Pr [k + 1]] ;
+                X [k + 2] = rhs_in [Pr [k + 2]] ;
+                X [k + 3] = rhs_in [Pr [k + 3]] ;
+            }
+            for ( ; k < n ; k++)
+                X [k] = rhs_in [Pr [k]] ;
         }
-        for ( ; k < n ; k++)
-            X [k] = RHS [Pr [k]] ;
     }
 
-    if (st->sptrsv_fn)
+    if (st->has_flat_csc)
+        klu_jit_flat_csc_sptrsv_f64 (st, X) ;
+    else if (st->has_flat_csr)
+        klu_jit_flat_csr_sptrsv_f64 (st, X) ;
+    else
         st->sptrsv_fn (st->lu_val, X) ;
-    else
-        klu_jit_flat_csr_sptrsv (st, X) ;
 
-    int k = 0 ;
-    for ( ; k + 3 < n ; k += 4)
     {
-        RHS [Qr [k]]     = X [k] ;
-        RHS [Qr [k + 1]] = X [k + 1] ;
-        RHS [Qr [k + 2]] = X [k + 2] ;
-        RHS [Qr [k + 3]] = X [k + 3] ;
-    }
-    for ( ; k < n ; k++)
-        RHS [Qr [k]] = X [k] ;
+        double * restrict rhs_out = RHS ;
+        int k = 0 ;
+        for ( ; k + 3 < n ; k += 4)
+        {
+            rhs_out [Qr [k]]     = X [k] ;
+            rhs_out [Qr [k + 1]] = X [k + 1] ;
+            rhs_out [Qr [k + 2]] = X [k + 2] ;
+            rhs_out [Qr [k + 3]] = X [k + 3] ;
+        }
+        for ( ; k < n ; k++)
+            rhs_out [Qr [k]] = X [k] ;
 
+        const int * restrict zidx = st->rhs_zero_idx ;
+        const int nz_gaps = st->n_rhs_zero ;
+        for (int g = 0 ; g < nz_gaps ; g++)
+            rhs_out [zidx [g]] = 0.0 ;
+    }
+
+    Common->status = KLU_OK ;
+    st->calls_solve++ ;
+    return 1 ;
+}
+
+int klu_jit_try_smp_solve_km (KLUmatrix *km, double *RHS)
+{
+    if (__builtin_expect (g_jit_disabled || g_jit_len == 0, 0) || !km || !RHS)
+        return 0 ;
+    klu_symbolic *Symbolic = km->KLUmatrixSymbolic ;
+    klu_numeric  *Numeric  = km->KLUmatrixNumeric ;
+    klu_common   *Common   = km->KLUmatrixCommon ;
+    const unsigned int *map = km->KLUmatrixNodeCollapsingNewToOld ;
+    unsigned int n_u = km->KLUmatrixN ;
+    unsigned int nrhs_len = km->KLUmatrixNrhs ;
+    if (!Symbolic || !Numeric || !Common || !map || (int) n_u != Symbolic->n)
+        return 0 ;
+
+    KluJitState *st = klu_jit_lookup (Numeric) ;
+    /* Use Delta-Residual solve ONLY when equilibrated FP32 LU is active (so FP64
+     * L2-resident matrices avoid any Ax * Xold SpMV overhead in SMPsolve!) */
+    if (!st || !st->is_fp32 || st->uncompilable || !st->az_prev_valid ||
+        (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr))
+        return 0 ;
+
+    if (!st->is_fp32)
+        return klu_jit_try_smp_solve (Symbolic, Numeric, Common, map, n_u, nrhs_len, RHS) ;
+
+    if (!km->KLUmatrixAp || !km->KLUmatrixAi || !km->KLUmatrixAx)
+        return 0 ;
+    if (!klu_jit_ensure_rhs_map (st, map, nrhs_len))
+        return 0 ;
+
+    const int n = st->n ;
+    double * restrict b_comp = st->r_f64 ;
+    double * restrict x1     = st->dx_f64 ;
+    RHS [0] = 0.0 ;
+
+    if (st->cached_is_id_map)
+    {
+        memcpy (b_comp, RHS + 1, (size_t) n * sizeof (double)) ;
+    }
+    else
+    {
+        for (int j = 0 ; j < n ; j++)
+        {
+            unsigned int idx = map [j + 1] ;
+            b_comp [j] = idx ? RHS [idx] : 0.0 ;
+        }
+    }
+
+    double max_x1 = 0.0 ;
+    if (!klu_jit_solve_compressed_vec (st, Numeric, b_comp, x1, &max_x1))
+        return 0 ;
+
+    /* 1-step FP64 Iterative Refinement for direct non-delta solve -> 1e-14 precision */
+    if (max_x1 > 0.0 && st->r2_f64)
+    {
+        klu_jit_residual_compressed_f64 (n, km->KLUmatrixAp, km->KLUmatrixAi,
+                                         km->KLUmatrixAx, b_comp, x1, st->r2_f64) ;
+        double max_dx2 = 0.0 ;
+        if (klu_jit_solve_compressed_vec (st, Numeric, st->r2_f64, b_comp, &max_dx2) &&
+            max_dx2 <= 0.5 * max_x1 + 1.0e-6)
+        {
+            for (int j = 0 ; j < n ; j++)
+                x1 [j] += b_comp [j] ;
+            st->calls_ir++ ;
+        }
+    }
+
+    if (st->cached_is_id_map)
+    {
+        memcpy (RHS + 1, x1, (size_t) n * sizeof (double)) ;
+    }
+    else
+    {
+        for (int j = 0 ; j < n ; j++)
+        {
+            unsigned int idx = map [j + 1] ;
+            if (idx) RHS [idx] = x1 [j] ;
+        }
+    }
     const int * restrict zidx = st->rhs_zero_idx ;
-    const int nz_gaps = st->n_rhs_zero ;
-    for (int g = 0 ; g < nz_gaps ; g++)
+    for (int g = 0 ; g < st->n_rhs_zero ; g++)
+        RHS [zidx [g]] = 0.0 ;
+
+    Common->status = KLU_OK ;
+    st->calls_solve++ ;
+    return 1 ;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Hook 5: Fused FP64 Delta-Residual Newton Solve (`SMPkluSolveDelta`)        */
+/*   r_f64 = RHS - A_f64 * Xold                                               */
+/*   dx    = (L * U)^{-1} r_f64   (FP32 or FP64 + Sparse-RHS Zero Skip)       */
+/*   RHS   = Xold + dx            (Full IEEE-754 FP64 Fixed Point!)           */
+/* -------------------------------------------------------------------------- */
+
+int klu_jit_try_smp_solve_delta
+(
+    KLUmatrix *km,
+    double *RHS,
+    const double *Xold,
+    int exp_fast
+)
+{
+    if (__builtin_expect (g_jit_disabled || g_jit_len == 0, 0) || !km || !RHS || !Xold)
+        return 0 ;
+    klu_symbolic *Symbolic = km->KLUmatrixSymbolic ;
+    klu_numeric  *Numeric  = km->KLUmatrixNumeric ;
+    klu_common   *Common   = km->KLUmatrixCommon ;
+    const unsigned int *map = km->KLUmatrixNodeCollapsingNewToOld ;
+    const int * restrict Ap = km->KLUmatrixAp ;
+    const int * restrict Ai = km->KLUmatrixAi ;
+    const double * restrict Ax = km->KLUmatrixAx ;
+    unsigned int n_u = km->KLUmatrixN ;
+    unsigned int nrhs_len = km->KLUmatrixNrhs ;
+
+    if (!Symbolic || !Numeric || !Common || !map || !Ap || !Ai || !Ax || (int) n_u != Symbolic->n)
+        return 0 ;
+
+    KluJitState *st = klu_jit_lookup (Numeric) ;
+    /* Use Delta-Residual solve ONLY when equilibrated FP32 LU is active (so FP64
+     * L2-resident matrices avoid any Ax * Xold SpMV overhead in SMPsolve!) */
+    if (!st || !st->is_fp32 || st->uncompilable || !st->az_prev_valid ||
+        (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr))
+        return 0 ;
+
+    if (!klu_jit_ensure_rhs_map (st, map, nrhs_len))
+        return 0 ;
+
+    int ef = (exp_fast > 0 || st->exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
+    if (ef) st->exp_fast = 1 ;
+    st->has_delta_solve = 1 ;
+
+    const int n = st->n ;
+    double * restrict r_comp = st->r_f64 ;
+    double * restrict dx     = st->dx_f64 ;
+
+    /* 1. Compute exact IEEE-754 FP64 KCL imbalance r_comp = b - A_f64 * Xold */
+    if (st->cached_is_id_map)
+    {
+        memcpy (r_comp, RHS + 1, (size_t) n * sizeof (double)) ;
+        for (int j = 0 ; j < n ; j++)
+        {
+            double xj = Xold [j + 1] ;
+            if (xj == 0.0) continue ;
+            if (__builtin_expect (!(fabs (xj) < 1.0e150), 0)) return 0 ;
+            int p = Ap [j], pend = Ap [j + 1] ;
+            for ( ; p + 3 < pend ; p += 4)
+            {
+                int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
+                double r0 = r_comp [i0] - Ax [p]     * xj ;
+                double r1 = r_comp [i1] - Ax [p + 1] * xj ;
+                double r2 = r_comp [i2] - Ax [p + 2] * xj ;
+                double r3 = r_comp [i3] - Ax [p + 3] * xj ;
+                r_comp [i0] = r0 ; r_comp [i1] = r1 ; r_comp [i2] = r2 ; r_comp [i3] = r3 ;
+            }
+            for ( ; p < pend ; p++)
+                r_comp [Ai [p]] -= Ax [p] * xj ;
+        }
+    }
+    else
+    {
+        for (int j = 0 ; j < n ; j++)
+        {
+            unsigned int idx = map [j + 1] ;
+            r_comp [j] = idx ? RHS [idx] : 0.0 ;
+        }
+        for (int j = 0 ; j < n ; j++)
+        {
+            unsigned int idx = map [j + 1] ;
+            double xj = idx ? Xold [idx] : 0.0 ;
+            if (xj == 0.0) continue ;
+            if (__builtin_expect (!(fabs (xj) < 1.0e150), 0)) return 0 ;
+            int p = Ap [j], pend = Ap [j + 1] ;
+            for ( ; p + 3 < pend ; p += 4)
+            {
+                int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
+                double r0 = r_comp [i0] - Ax [p]     * xj ;
+                double r1 = r_comp [i1] - Ax [p + 1] * xj ;
+                double r2 = r_comp [i2] - Ax [p + 2] * xj ;
+                double r3 = r_comp [i3] - Ax [p + 3] * xj ;
+                r_comp [i0] = r0 ; r_comp [i1] = r1 ; r_comp [i2] = r2 ; r_comp [i3] = r3 ;
+            }
+            for ( ; p < pend ; p++)
+                r_comp [Ai [p]] -= Ax [p] * xj ;
+        }
+    }
+
+    /* 2. Solve M * dx = r_comp (Equilibrated FP32 or FP64 + Sparse-RHS Zero Skip) */
+    double max_dx = 0.0 ;
+    if (!klu_jit_solve_compressed_vec (st, Numeric, r_comp, dx, &max_dx))
+        return 0 ;
+
+    /* 3. Adaptive 1-Step FP64 Iterative Refinement when using FP32 LU:
+     *    - default mode (!ef): refine whenever max_dx > 1e-5 (-> full 1e-14 FP64 step!)
+     *    - exp_fast mode (ef): refine on large switching steps max_dx > 5e-3 so Newton
+     *      converges quadratically in 0 extra CKTload iterations; skip on polishing steps! */
+    if (st->is_fp32 && st->r2_f64 &&
+        ((!ef && max_dx > 1.0e-5) || (ef && max_dx > 5.0e-3)))
+    {
+        klu_jit_residual_compressed_f64 (n, Ap, Ai, Ax, r_comp, dx, st->r2_f64) ;
+        double max_dx2 = 0.0 ;
+        if (klu_jit_solve_compressed_vec (st, Numeric, st->r2_f64, r_comp, &max_dx2) &&
+            max_dx2 < 0.5 * max_dx)
+        {
+            for (int j = 0 ; j < n ; j++)
+                dx [j] += r_comp [j] ;
+            st->calls_ir++ ;
+        }
+    }
+
+    /* 4. Commit x_new = Xold + dx in full IEEE-754 FP64 */
+    RHS [0] = 0.0 ;
+    if (st->cached_is_id_map)
+    {
+        for (int j = 0 ; j < n ; j++)
+            RHS [j + 1] = Xold [j + 1] + dx [j] ;
+    }
+    else
+    {
+        for (int j = 0 ; j < n ; j++)
+        {
+            unsigned int idx = map [j + 1] ;
+            if (idx) RHS [idx] = Xold [idx] + dx [j] ;
+        }
+    }
+    const int * restrict zidx = st->rhs_zero_idx ;
+    for (int g = 0 ; g < st->n_rhs_zero ; g++)
         RHS [zidx [g]] = 0.0 ;
 
     Common->status = KLU_OK ;

@@ -770,8 +770,8 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
             LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
         }
 #if defined(KLU_JIT_X64_AVAILABLE)
-        if (Gmin == 0.0) {
-            klu_jit_maybe_reorder_linear_first (Matrix->SMPkluMatrix) ;
+        if (Matrix->SMPkluMatrix->KLUmatrixResCapAg0 > 0.0) {
+            klu_jit_maybe_reorder_linear_first (Matrix->SMPkluMatrix, Gmin) ;
         }
 #endif
 
@@ -1176,6 +1176,12 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
         {
             KLUmatrix *km = Matrix->SMPkluMatrix ;
             unsigned int n = km->KLUmatrixN ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+            if (klu_jit_try_smp_solve_km (km, RHS))
+            {
+                return ;
+            }
+#endif
             if (km->KLUmatrixIdentityMap < 0) {
                 int is_id = 1 ;
                 const unsigned int *map = km->KLUmatrixNodeCollapsingNewToOld ;
@@ -1303,6 +1309,36 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
 }
 
 #if NGSPICE_OPT_GENERAL
+void
+SMPkluSetExpFast (SMPmatrix *Matrix, int exp_fast)
+{
+#if defined(KLU_JIT_X64_AVAILABLE)
+    if (Matrix && Matrix->CKTkluMODE && Matrix->SMPkluMatrix)
+        klu_jit_set_exp_fast (Matrix->SMPkluMatrix, exp_fast) ;
+#else
+    NG_IGNORE (Matrix) ;
+    NG_IGNORE (exp_fast) ;
+#endif
+}
+
+int
+SMPkluSolveDelta (SMPmatrix *Matrix, double RHS[], const double Xold[], int exp_fast)
+{
+#if defined(KLU_JIT_X64_AVAILABLE)
+    if (!Matrix || !Matrix->CKTkluMODE || !Matrix->SMPkluMatrix || !RHS || !Xold)
+        return 0 ;
+    if (CircuitIsDigital () && Matrix->SMPkluMatrix->KLUmatrixN == 0)
+        return 1 ;
+    return klu_jit_try_smp_solve_delta (Matrix->SMPkluMatrix, RHS, Xold, exp_fast) ;
+#else
+    NG_IGNORE (Matrix) ;
+    NG_IGNORE (RHS) ;
+    NG_IGNORE (Xold) ;
+    NG_IGNORE (exp_fast) ;
+    return 0 ;
+#endif
+}
+
 #define KLU_CHORD_MAX_BANDS 64
 
 typedef struct sKLUChordCache {

@@ -703,6 +703,8 @@ NIiter(CKTcircuit *ckt, int maxIter)
             }
 
 #if defined(KLU) && NGSPICE_OPT_GENERAL
+            if (ckt->CKTkluMODE)
+                SMPkluSetExpFast(ckt->CKTmatrix, ckt->CKTexpFast);
             if (ckt->CKTmrSubActive && ckt->CKTkluMODE && (ckt->CKTmode & MODETRAN)) {
                 double dx_norm = 1.0e30, sub_decomp_t = 0.0, sub_solve_t = 0.0;
                 int rhs_len = (int)ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNrhs;
@@ -1145,7 +1147,12 @@ NIiter(CKTcircuit *ckt, int maxIter)
 #if defined(KLU) && NGSPICE_OPT_GENERAL
             if (!used_chord) {
                 startTime = SPfrontEnd->IFseconds();
-                SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
+                if (!(ckt->CKTkluMODE && !(ckt->CKTmode & MODEINITSMSIG) &&
+                      ckt->CKTrhsOld != NULL &&
+                      SMPkluSolveDelta(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld, ckt->CKTexpFast)))
+                {
+                    SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
+                }
                 ckt->CKTstat->STATsolveTime +=
                     SPfrontEnd->IFseconds() - startTime;
                 int super_vlsi_lu_post = (ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&

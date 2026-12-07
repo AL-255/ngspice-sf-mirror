@@ -37,7 +37,15 @@ extern "C" {
  * re-order so passive G + ag0*C subnetworks eliminate first into Layer 0. */
 void klu_jit_maybe_reorder_linear_first
 (
-    KLUmatrix *km
+    KLUmatrix *km,
+    double gmin
+) ;
+
+/* Record current circuit exp_fast mode for mixed-precision FP32/FP64 selection. */
+void klu_jit_set_exp_fast
+(
+    KLUmatrix *km,
+    int exp_fast
 ) ;
 
 /* Release any KLUmatrix linear-first tracking entry when KLUmatrix is freed. */
@@ -98,6 +106,27 @@ int klu_jit_try_smp_solve
     unsigned int n,
     unsigned int nrhs_len,
     double *RHS
+) ;
+
+/* Full KLUmatrix-aware direct SMPsolve (adds automatic 1-step FP64 iterative
+ * refinement when Numeric uses equilibrated FP32 LU factors). */
+int klu_jit_try_smp_solve_km
+(
+    KLUmatrix *km,
+    double *RHS
+) ;
+
+/* Fused Delta-Residual Newton solve:
+ *   r_f64 = RHS - A_f64 * Xold  (exact IEEE-754 FP64 KCL imbalance)
+ *   dx    = (L * U)^{-1} r_f64  (FP32 or FP64 SpTRSV + sparse-RHS zero skip)
+ *   RHS   = Xold + dx           (exact IEEE-754 FP64 update)
+ * Returns 1 if handled, 0 to fall back to standard SMPsolve. */
+int klu_jit_try_smp_solve_delta
+(
+    KLUmatrix *km,
+    double *RHS,
+    const double *Xold,
+    int exp_fast
 ) ;
 
 /* If JIT factored in lu_val without writing Numeric->LUbx/Udiag/Offx, materialize

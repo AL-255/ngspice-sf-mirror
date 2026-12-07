@@ -71,6 +71,8 @@ void SMPcaSolve(SMPmatrix *Matrix, double RHS[], double iRHS[],
 void SMPcSolve( SMPmatrix *, double [], double [], double [], double []);
 void SMPsolve( SMPmatrix *, double [], double []);
 #if defined(KLU) && NGSPICE_OPT_GENERAL
+void SMPkluSetExpFast(SMPmatrix *Matrix, int exp_fast);
+int  SMPkluSolveDelta(SMPmatrix *Matrix, double RHS[], const double Xold[], int exp_fast);
 int SMPkluChordSolve(SMPmatrix *Matrix, const double RHS[], const double Xold[],
                      double Gmin, double *dx_norm_out);
 int SMPkluDeltaSolve(SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out);
