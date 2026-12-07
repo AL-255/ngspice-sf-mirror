@@ -1027,7 +1027,14 @@ bsim4_avx512_integrate_and_assemble_mask(
     if (!reuse_hist) {
         double a_hb[8] = {0}, a_hg[8] = {0}, a_hd[8] = {0};
         unsigned int hm = (unsigned int)write_mask;
-        if (is_gear3) {
+        if (__builtin_expect(write_mask == 0xFFu && is_gear2, 1)) {
+            for (int lane = 0; lane < 8; lane++) {
+                int st = dyn->stateBase[lane];
+                a_hb[lane] = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                a_hg[lane] = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                a_hd[lane] = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+            }
+        } else if (is_gear3) {
             while (hm) {
                 int lane = __builtin_ctz(hm);
                 hm &= hm - 1u;

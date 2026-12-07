@@ -46,27 +46,31 @@ typedef struct {
     BSIM4Avx512Block  *protoBlks;     /* 64B-aligned [nGeoms], lane 0..7 identical unit device */
     uint8_t           *built2d;       /* [nGeoms] lazy build flag for z=0 2D table */
     double            *pool2d;        /* contiguous [nGeoms * geom_stride] allocated on first use */
+    double            *scratch_raw;   /* reusable build scratch buffer (eliminates mmap/munmap faults) */
+    size_t             scratch_cap;
 } BSIM4AvxLutSet;
 
 static inline void
-b4_lut_init_grid(BSIM4AvxLutSet *lut, double vdd)
+b4_lut_init_grid(BSIM4AvxLutSet *lut, double vdd, int wide_margin)
 {
-    int div_xy = (vdd > 2.5) ? 64 : 32;
-    double dx  = vdd / (double)div_xy;
+    int div_xy  = (vdd > 2.5) ? 64 : 32;
+    double dx   = vdd / (double)div_xy;
+    int neg_pad = wide_margin ? 12 : 4;
+    int pos_pad = wide_margin ? 8  : 4;
 
     lut->vdd         = vdd;
     lut->gmin        = -1.0;
     lut->div_xy      = div_xy;
     lut->dx          = dx;
     lut->inv_dx      = (double)div_xy / vdd;
-    lut->ng2d        = div_xy + 9;            /* [-4*dx .. (div_xy+4)*dx] */
-    lut->nd          = div_xy + 5;            /* [0 .. (div_xy+4)*dx] */
+    lut->ng2d        = div_xy + neg_pad + pos_pad + 1;
+    lut->nd          = div_xy + pos_pad + 1;
     lut->knots2d     = (size_t)lut->ng2d * (size_t)lut->nd;
     lut->fn_stride   = lut->knots2d * 4u;
-    lut->geom_stride = lut->fn_stride * 5u;   /* 20 doubles/knot = 242.7 KB/geom @ 1.8V */
-    lut->x_min2d     = -4.0 * dx;
-    lut->x_max_safe  = (double)(div_xy + 4) * dx - 1.0e-9;
-    lut->y_max_safe  = (double)(div_xy + 4) * dx - 1.0e-9;
+    lut->geom_stride = lut->fn_stride * 5u;
+    lut->x_min2d     = -(double)neg_pad * dx;
+    lut->x_max_safe  = (double)(div_xy + pos_pad) * dx - 1.0e-9;
+    lut->y_max_safe  = (double)(div_xy + pos_pad) * dx - 1.0e-9;
 }
 
 static inline void
@@ -74,6 +78,7 @@ b4_free_lut_set(void *p)
 {
     BSIM4AvxLutSet *lut = (BSIM4AvxLutSet *)p;
     if (!lut) return;
+    free(lut->scratch_raw);
     free(lut->protoBlks);
     free(lut->built2d);
     free(lut->pool2d);
@@ -196,6 +201,7 @@ b4_lut_clamp_slope(double m, double dm, double dp)
  */
 static void
 b4_lut_build_geom2d(
+    BSIM4AvxLutSet * restrict lut,
     const BSIM4Avx512Block * restrict proto,
     double gmin,
     int ng, int nd,
@@ -213,7 +219,13 @@ b4_lut_build_geom2d(
         tdyn.stateBase[ln] = ln * 32;
 
     const int nKnots = ng * nd;
-    double *raw = (double *)malloc((size_t)nKnots * 15u * sizeof(double));
+    const size_t need = (size_t)nKnots * 15u;
+    if (lut->scratch_cap < need) {
+        free(lut->scratch_raw);
+        lut->scratch_raw = (double *)malloc(need * sizeof(double));
+        lut->scratch_cap = lut->scratch_raw ? need : 0;
+    }
+    double *raw = lut->scratch_raw;
     if (!raw) return;
 
     double a_vds[8], a_vgs[8];
@@ -297,7 +309,6 @@ b4_lut_build_geom2d(
             }
         }
     }
-    free(raw);
 }
 
 static void
@@ -316,7 +327,7 @@ b4_lut_ensure_geom2d(BSIM4AvxLutSet *lut, int gid, double gmin)
     }
     if (!lut->built2d[gid]) {
         double *dst = lut->pool2d + (size_t)gid * lut->geom_stride;
-        b4_lut_build_geom2d(&lut->protoBlks[gid], gmin,
+        b4_lut_build_geom2d(lut, &lut->protoBlks[gid], gmin,
                             lut->ng2d, lut->nd,
                             lut->x_min2d, lut->dx, dst);
         lut->built2d[gid] = 1;
