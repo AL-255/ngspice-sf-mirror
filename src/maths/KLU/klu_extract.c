@@ -10,6 +10,7 @@
  */
 
 #include "klu_internal.h"
+#include "klu_jit_x64.h"
 
 Int KLU_extract     /* returns TRUE if successful, FALSE otherwise */
 (
@@ -75,6 +76,9 @@ Int KLU_extract     /* returns TRUE if successful, FALSE otherwise */
     }
 
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
     n = Symbolic->n ;
     nblocks = Symbolic->nblocks ;
 
@@ -331,6 +335,9 @@ Int KLU_extract_Udiag     /* returns TRUE if successful, FALSE otherwise */
     }
 
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
     n = Symbolic->n ;
     nblocks = Symbolic->nblocks ;
 

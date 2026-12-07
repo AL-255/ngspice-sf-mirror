@@ -10,6 +10,7 @@
  */
 
 #include "klu_internal.h"
+#include "klu_jit_x64.h"
 
 Int KLU_tsolve
 (
@@ -57,6 +58,9 @@ Int KLU_tsolve
         return (FALSE) ;
     }
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* get the contents of the Symbolic object */

@@ -19,6 +19,7 @@
 #endif
 #endif
 #include "klu_sptrsv.h"
+#include "klu_jit_x64.h"
 
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
 static inline void klu_scatter_sub (double * restrict Xr, const Int * restrict Lir,
@@ -807,7 +808,8 @@ static KLUParSched *klu_par_sched_build (KLU_symbolic *Symbolic, KLU_numeric *Nu
     ps->li_sorted = all_sorted ;
     ps->total_work = total_work ;
 
-    int want_lx_prev = ((n >= 100000 && total_work >= 500000000LL) ||
+    int want_lx_prev = (((n >= 32768 && total_work >= 5000000LL) ||
+                         (n >= 100000 && total_work >= 500000000LL)) ||
                         getenv ("NGSPICE_KLU_INC_REL_FORCE") != NULL) ? 1 : 0 ;
     if (want_lx_prev)
     {
@@ -1703,7 +1705,8 @@ static Int klu_refactor_parallel_exec
                    Numeric->ref_az_prev != NULL && Numeric->ref_dirty != NULL) ? 1 : 0 ;
 
     double rel_tol = 0.0 ;
-    if ((n >= 100000 && ps->total_work >= 500000000LL) ||
+    if (((n >= 32768 && ps->total_work >= 5000000LL) ||
+         (n >= 100000 && ps->total_work >= 500000000LL)) ||
         getenv ("NGSPICE_KLU_INC_REL_FORCE") != NULL)
     {
         const char *rel_env = getenv ("NGSPICE_KLU_INC_REL") ;
@@ -1895,7 +1898,7 @@ static Int klu_refactor_parallel_exec
             /* Zero non-singleton columns changed -> LUbx, Lx_prev, Lx_csr, Ux_csr unchanged! */
             if (shared_block_dirty > 0)
             {
-                if (use_rel && (long long) shared_block_dirty * 32LL > (long long) n)
+                if (use_rel && (long long) shared_block_dirty * ((eff_threads == 1) ? 4LL : 32LL) > (long long) n)
                 {
                     /* Global ramp / dt change (>3.125% dirty): refresh exact LU + Lx_prev + sep_Ux_prev + CSR */
                     #pragma omp for schedule(static) nowait
@@ -2817,7 +2820,7 @@ static Int klu_refactor_parallel_exec
             else if (shared_block_dirty > 0)
                 ps->lx_prev_valid = 0 ;
         }
-        if (!use_inc || !use_rel || (long long) shared_block_dirty * 32LL > (long long) n)
+        if (!use_inc || !use_rel || (long long) shared_block_dirty * ((eff_threads == 1) ? 4LL : 32LL) > (long long) n)
             ps->approx_dirty = 0 ;
         else
             ps->approx_dirty = 1 ;
@@ -2886,6 +2889,13 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
     Common->singular_col = EMPTY ;
 
     Az = (Entry *) Ax ;
+
+#if defined(KLU_JIT_X64_AVAILABLE)
+    if (Symbolic != NULL && klu_jit_try_refactor (Ap, Ai, Ax, Symbolic, Numeric, Common))
+    {
+        return (TRUE) ;
+    }
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* get the contents of the Symbolic object */
@@ -3087,24 +3097,35 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
         !omp_in_parallel ())
     {
         int max_t = omp_get_max_threads () ;
-        if (max_t > 1)
+        if (max_t > 1 || (max_t == 1 && use_partial))
         {
             KLUParSched *ps = klu_par_sched_get_or_create (Symbolic, Numeric, max_t) ;
             if (ps != NULL && ps->total_work >= 250000LL)
             {
-                long long w_cap = ps->total_work / 120000LL ;
-                if (w_cap < 2) w_cap = 2 ;
-                int eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
-                if (n < 100000 && ps->total_work < 500000000LL)
+                int eff_t = 1 ;
+                if (max_t > 1)
                 {
-                    if (eff_t > 16) eff_t = 16 ;
+                    long long w_cap = ps->total_work / 120000LL ;
+                    if (w_cap < 2) w_cap = 2 ;
+                    eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
+                    if (n < 100000 && ps->total_work < 500000000LL)
+                    {
+                        if (eff_t > 16) eff_t = 16 ;
+                    }
+                    else if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
+                    else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
+                    else if (ps->total_work < 4000000000LL && eff_t > 64) eff_t = 64 ;
+                    else if (eff_t > 128) eff_t = 128 ;
                 }
-                else if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
-                else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;
-                else if (ps->total_work < 4000000000LL && eff_t > 64) eff_t = 64 ;
-                else if (eff_t > 128) eff_t = 128 ;
-                return klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
+                Int par_ret = klu_refactor_parallel_exec (Ap, Ai, Az, Symbolic, Numeric,
                     Common, ps, eff_t, use_partial, inc_disabled, partial_disabled) ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+                if (par_ret && Common->status == KLU_OK)
+                {
+                    klu_jit_post_std_refactor (Ap, Ai, Ax, Symbolic, Numeric, Common) ;
+                }
+#endif
+                return par_ret ;
             }
         }
     }
@@ -3865,6 +3886,13 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
     if (Common->status == KLU_OK)
     {
         klu_solve_sched_update (Numeric) ;
+    }
+#endif
+
+#if defined(KLU_JIT_X64_AVAILABLE)
+    if (Common->status == KLU_OK)
+    {
+        klu_jit_post_std_refactor (Ap, Ai, Ax, Symbolic, Numeric, Common) ;
     }
 #endif
 
