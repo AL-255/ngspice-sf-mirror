@@ -1,4 +1,5 @@
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/bool.h"
 #include "ngspice/dstring.h"
 #include "ngspice/wordlist.h"
@@ -1068,6 +1069,12 @@ bool plotit(wordlist *wl, const char *hcopy, const char *devname)
             if (d->v_flags & VF_PERMANENT) {
                 struct dvec * const n = vec_copy(d);
                 n->v_flags &= ~VF_PERMANENT;
+#if NGSPICE_OPT_GENERAL
+                {
+                    extern int ng_has_temp_vecs;
+                    ng_has_temp_vecs = 1;
+                }
+#endif
                 n->v_link2 = d->v_link2;
                 d = n;
                 *prevvp = d;

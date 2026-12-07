@@ -188,6 +188,7 @@ typedef struct sCAPmodel {      /* model structure for a capacitor */
     double       *CAPmrDvdtPrev;
     double       *CAPmrDvdtTmp;
     double       *CAPmrNodeDd;
+    unsigned int  CAPjobEpoch;
 #endif
 } CAPmodel;
 

@@ -374,6 +374,36 @@ struct CKTcircuit {
     int CKTtaSolCount;
     int CKTtaPredActive;
     int CKTtaLastIter;
+
+    /* Compiled-circuit setup/temp/DCOP reuse & stash state */
+    unsigned int CKTjobEpoch;
+    int CKTtopologyDirty;
+    int CKTtempDirty;
+    int CKTvsrcTempDirty;
+    int CKTlastTempValid;
+    double CKTlastTempDone;
+    double CKTlastNomTempDone;
+    int CKTsetupKluMode;
+    int CKTsetupMaxOrder;
+    double CKTsetupRshunt;
+    double CKTsetupCshunt;
+    int CKTdcOpValid;
+    int CKTdcOpSmsigValid;
+    int CKTdcOpRhsLen;
+    int CKTdcOpStateLen;
+    double *CKTdcOpRhs;
+    double *CKTdcOpState0;
+    int CKThasWarmDcOp;
+    int CKTwarmDcOpRhsLen;
+    int CKTwarmDcOpStateLen;
+    double *CKTwarmDcOpRhs;
+    double *CKTwarmDcOpState0;
+    int CKTacListSize;
+    int CKTfromStash;
+    int CKTacLinearChecked;
+    int CKTacIsLinearOmega;
+    int CKTcachedNumNames;
+    IFuid *CKTcachedNameList;
 #endif
 };
 

@@ -984,7 +984,8 @@ int BindKluCompareCSCKLUforCIDER (const void *a, const void *b) ;
 typedef struct sKLUmatrix {
     klu_common *KLUmatrixCommon ;                   /* KLU common object */
     klu_symbolic *KLUmatrixSymbolic ;               /* KLU symbolic object */
-    klu_numeric *KLUmatrixNumeric ;                 /* KLU numeric object */
+    klu_numeric *KLUmatrixNumeric ;                 /* KLU numeric object (Real) */
+    klu_numeric *KLUmatrixNumericComplex ;          /* KLU numeric object (Complex AC/PZ) */
     int *KLUmatrixAp ;                              /* KLU column pointer */
     int *KLUmatrixAi ;                              /* KLU row pointer */
     double *KLUmatrixAx ;                           /* KLU Real Elements */

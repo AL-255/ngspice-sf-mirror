@@ -12,6 +12,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpdefs.h"
 #include "ngspice/ftedefs.h"
 #include "ngspice/devdefs.h"
@@ -117,6 +118,12 @@ void ft_ckspace(void)
        The caller then has to take care of memory available */
     return;
 #else
+#if NGSPICE_OPT_GENERAL
+    static unsigned int ck_calls = 0;
+    static int ample_mem = 0;
+    if (ample_mem && ((++ck_calls & 4095u) != 0u))
+        return;
+#endif
     const unsigned long long freemem = getAvailableMemorySize();
     const unsigned long long usage = getCurrentRSS();
 
@@ -125,6 +132,9 @@ void ft_ckspace(void)
     }
 
     const unsigned long long avail = usage + freemem;
+#if NGSPICE_OPT_GENERAL
+    ample_mem = (freemem > (1ULL << 30) && (double)usage < (double)avail * 0.85) ? 1 : 0;
+#endif
     if ((double) usage > (double) avail * 0.95) {
         (void) fprintf(cp_err,
                 "Warning - approaching max data size: "

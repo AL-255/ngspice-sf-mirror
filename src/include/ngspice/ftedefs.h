@@ -69,6 +69,15 @@ struct circ {
                                    in device instantiation lines */
 
     FTESTATistics *FTEstats;  /* Statistics for the front end */
+#if NGSPICE_OPT_GENERAL
+    int ci_stash_ineligible;
+    int ci_from_stash;
+    char *ci_stash_key;
+    char *ci_stash_dir;
+    void *ci_src_snap;
+    int ci_src_snap_count;
+    void *ci_def_task_snap;
+#endif
 } ;
 
 

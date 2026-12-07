@@ -2580,9 +2580,23 @@ static int totalreset(void)
 
     rem_controls();
 
+#if NGSPICE_OPT_GENERAL
+    {
+        extern int ng_remcirc_no_stash;
+        extern void ng_circ_stash_clear(void);
+        ng_remcirc_no_stash = 1;
+        ng_circ_stash_clear();
+    }
+#endif
     while (ft_curckt) {
         com_remcirc(NULL);
     }
+#if NGSPICE_OPT_GENERAL
+    {
+        extern int ng_remcirc_no_stash;
+        ng_remcirc_no_stash = 0;
+    }
+#endif
 
     cp_destroy_keywords();
     destroy_ivars();

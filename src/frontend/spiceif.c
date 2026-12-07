@@ -571,6 +571,17 @@ if_option(CKTcircuit *ckt, char *name, enum cp_types type, void *value)
                                         if_parm->id, &pval,
                                         NULL)) != OK)
         ft_sperror(err, "setAnalysisParm(options) ci_curOpt");
+#if NGSPICE_OPT_GENERAL
+    if (ckt && !eq(name, "temp")) {
+        ckt->CKTdcOpValid = 0;
+        ckt->CKTdcOpSmsigValid = 0;
+    } else if (ckt && eq(name, "temp") && ft_curckt && ft_curckt->ci_defTask) {
+        if (ckt->CKTlastTempValid && ft_curckt->ci_defTask->TSKtemp != ckt->CKTlastTempDone) {
+            ckt->CKTdcOpValid = 0;
+            ckt->CKTdcOpSmsigValid = 0;
+        }
+    }
+#endif
     tfree(sfree);
     return 1;
 #endif
@@ -959,6 +970,16 @@ if_setparam_model(CKTcircuit *ckt, char **name, char *val)
             prevMod = mods;
         }
     }
+#if NGSPICE_OPT_GENERAL
+    if (ckt) {
+        ckt->CKTtopologyDirty = 1;
+        ckt->CKTtempDirty = 1;
+        ckt->CKTdcOpValid = 0;
+        ckt->CKTdcOpSmsigValid = 0;
+    }
+    if (ft_curckt)
+        ft_curckt->ci_stash_ineligible = 1;
+#endif
 }
 
 
@@ -992,6 +1013,23 @@ if_setparam(CKTcircuit *ckt, char **name, char *param, struct dvec *val, int do_
         dev = NULL;
     }
     doset(ckt, typecode, dev, mod, opt, val);
+#if NGSPICE_OPT_GENERAL
+    if (ckt) {
+        ckt->CKTdcOpValid = 0;
+        ckt->CKTdcOpSmsigValid = 0;
+        if (!do_model && device && device->name &&
+            (strcmp(device->name, "Vsource") == 0 || strcmp(device->name, "Isource") == 0))
+        {
+            ckt->CKTvsrcTempDirty = 1;
+        } else {
+            ckt->CKTtempDirty = 1;
+            if (do_model)
+                ckt->CKTtopologyDirty = 1;
+            if (ft_curckt)
+                ft_curckt->ci_stash_ineligible = 1;
+        }
+    }
+#endif
 
     /* Call to CKTtemp(ckt) will be invoked here only by 'altermod' commands,
        to set internal model parameters pParam of each instance for immediate use,

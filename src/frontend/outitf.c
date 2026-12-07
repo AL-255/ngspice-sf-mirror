@@ -130,34 +130,41 @@ OUTpBeginPlot(CKTcircuit *circuitPtr, JOB *analysisPtr,
 
     if (!cp_getvar("no_mem_check", CP_BOOL, NULL, 0)) {
         /* Estimate the required memory */
-        double timesteps = ft_curckt->ci_ckt->CKTfinalTime / ft_curckt->ci_ckt->CKTstep;
+        double timesteps = (ft_curckt->ci_ckt->CKTstep > 0.0)
+            ? (ft_curckt->ci_ckt->CKTfinalTime / ft_curckt->ci_ckt->CKTstep)
+            : 0.0;
         double dmemrequ = timesteps * (double)n * sizeof(double);
-        double dmemavail = (double)getAvailableMemorySize();
-        char *cmemrequ = eng(dmemrequ, 6, FALSE, TRUE);
-        char *cmemavail = eng(dmemavail, 6, FALSE, TRUE);
-        char *ctimesteps = eng(timesteps, 6, TRUE, FALSE);
-        if (dmemrequ > dmemavail) {
-#ifdef _WIN32
-            fprintf(stderr, "\nError: memory required (%sB), made of\n"
-                "       %d nodes and approximately %s time steps,\n"
-                "       is more than the memory available (%sB)!\n",
-                cmemrequ, n,ctimesteps, cmemavail);
-            fprintf(stderr, "Setting the output memory is not possible.\n");
-            tfree(cmemrequ);
-            tfree(cmemavail);
-            tfree(ctimesteps);
-            controlled_exit(1);
-#else
-            fprintf(stderr, "\nWarning: memory required (%sB), made of\n"
-                "       %d nodes and approximately %s time steps,\n"
-                "       is more than the DRAM memory available (%sB)!\n",
-                cmemrequ, n, ctimesteps, cmemavail);
-            fprintf(stderr, "       Swapping data to SSD may slow down the simulation.\n");
+#if NGSPICE_OPT_GENERAL
+        if (dmemrequ >= 64.0 * 1024.0 * 1024.0)
 #endif
+        {
+            double dmemavail = (double)getAvailableMemorySize();
+            if (dmemrequ > dmemavail) {
+                char *cmemrequ = eng(dmemrequ, 6, FALSE, TRUE);
+                char *cmemavail = eng(dmemavail, 6, FALSE, TRUE);
+                char *ctimesteps = eng(timesteps, 6, TRUE, FALSE);
+#ifdef _WIN32
+                fprintf(stderr, "\nError: memory required (%sB), made of\n"
+                    "       %d nodes and approximately %s time steps,\n"
+                    "       is more than the memory available (%sB)!\n",
+                    cmemrequ, n,ctimesteps, cmemavail);
+                fprintf(stderr, "Setting the output memory is not possible.\n");
+                tfree(cmemrequ);
+                tfree(cmemavail);
+                tfree(ctimesteps);
+                controlled_exit(1);
+#else
+                fprintf(stderr, "\nWarning: memory required (%sB), made of\n"
+                    "       %d nodes and approximately %s time steps,\n"
+                    "       is more than the DRAM memory available (%sB)!\n",
+                    cmemrequ, n, ctimesteps, cmemavail);
+                fprintf(stderr, "       Swapping data to SSD may slow down the simulation.\n");
+#endif
+                tfree(cmemrequ);
+                tfree(cmemavail);
+                tfree(ctimesteps);
+            }
         }
-        tfree(cmemrequ);
-        tfree(cmemavail);
-        tfree(ctimesteps);
     }
 
     return ret;
@@ -321,25 +328,45 @@ beginPlot(JOB *analysisPtr, CKTcircuit *circuitPtr, char *cktName, char *analNam
             }
         } else {
             for (i = 0; i < numNames; i++)
-                if (!refName || !name_eq(dataNames[i], refName))
+                if (!refName || !name_eq(dataNames[i], refName)) {
+                    const char *dn = dataNames[i];
+#if NGSPICE_OPT_GENERAL
+                    const char *hp = strchr(dn, '#');
+                    bool allow_node = !(savenosub && strchr(dn, '.')) &&
+                                      !strstr(dn, "probe_int_") &&
+                                      (hp == NULL ||
+                                       ((!savenointernals || strstr(hp, "#branch") != NULL) &&
+                                        !strstr(hp, "#internal") &&
+                                        !strstr(hp, "#source") &&
+                                        !strstr(hp, "#drain") &&
+                                        !strstr(hp, "#collector") &&
+                                        !strstr(hp, "#collCX") &&
+                                        !strstr(hp, "#emitter") &&
+                                        !strstr(hp, "#base")));
+                    if (allow_node) {
+                        addDataDesc(run, dataNames[i], dataType, i, initmem);
+                    }
+#else
                     /*  Save the node (with restrictions) */
                         /* don't save subckt nodes */
-                    if (!(savenosub && strchr(dataNames[i], '.')) &&
+                    if (!(savenosub && strchr(dn, '.')) &&
                         /* no internals at all, but still #branch */
-                        (!(savenointernals && strstr(dataNames[i], "#")) || strstr(dataNames[i], "#branch")) &&
+                        (!(savenointernals && strstr(dn, "#")) || strstr(dn, "#branch")) &&
                         /* created by .probe */
-                        !strstr(dataNames[i], "probe_int_") &&
+                        !strstr(dn, "probe_int_") &&
                         /* don't save internal device nodes */
-                        !strstr(dataNames[i], "#internal") &&
-                        !strstr(dataNames[i], "#source") &&
-                        !strstr(dataNames[i], "#drain") &&
-                        !strstr(dataNames[i], "#collector") &&
-                        !strstr(dataNames[i], "#collCX") &&
-                        !strstr(dataNames[i], "#emitter") &&
-                        !strstr(dataNames[i], "#base"))
+                        !strstr(dn, "#internal") &&
+                        !strstr(dn, "#source") &&
+                        !strstr(dn, "#drain") &&
+                        !strstr(dn, "#collector") &&
+                        !strstr(dn, "#collCX") &&
+                        !strstr(dn, "#emitter") &&
+                        !strstr(dn, "#base"))
                     {
                         addDataDesc(run, dataNames[i], dataType, i, initmem);
                     }
+#endif
+                }
             /* generate a vector of real time information */
             if (ft_ngdebug && refName && eq(refName, "time")) {
                  addDataDesc(run, "speedcheck", IF_REAL, numNames, initmem);
@@ -354,6 +381,10 @@ beginPlot(JOB *analysisPtr, CKTcircuit *circuitPtr, char *cktName, char *analNam
         if (savealli) {
             depind = 0;
             for (i = 0; i < numNames; i++) {
+#if NGSPICE_OPT_GENERAL
+                if (strchr(dataNames[i], '#') == NULL)
+                    continue;
+#endif
                 if (strstr(dataNames[i], "#internal") ||
                     strstr(dataNames[i], "#source") ||
                     strstr(dataNames[i], "#drain") ||
@@ -502,7 +533,10 @@ beginPlot(JOB *analysisPtr, CKTcircuit *circuitPtr, char *cktName, char *analNam
     sh_vecinit(run);
 #endif
 
-    startclock = clock();
+#if NGSPICE_OPT_GENERAL
+    if (!(run->circuit && run->circuit->CKTfromStash))
+#endif
+        startclock = clock();
     return (OK);
 }
 
@@ -595,6 +629,32 @@ static void
 OUTpD_memory(runDesc *run, IFvalue *refValue, IFvalue *valuePtr)
 {
     int i, n = run->numData;
+
+#if NGSPICE_OPT_GENERAL && !defined(TCL_MODULE) && !defined(SHARED_MODULE)
+    if (run->allRegularReal && !ft_ngdebug && n > 0) {
+        dataDesc * restrict dd = run->data;
+        const double * restrict rVec = valuePtr->v.vec.rVec;
+        double refVal = refValue->rValue;
+        struct dvec *v0 = dd[0].vec;
+        int pt = v0->v_length;
+        if (pt >= v0->v_alloc_length) {
+            int newlen = pt + vlength2delta(pt);
+            for (i = 0; i < n; i++) {
+                if (dd[i].vec->v_length >= dd[i].vec->v_alloc_length)
+                    dvec_extend(dd[i].vec, newlen);
+            }
+        }
+        int next_len = pt + 1;
+        for (i = 0; i < n; i++) {
+            struct dvec * restrict v = dd[i].vec;
+            int idx = dd[i].outIndex;
+            v->v_realdata[pt] = (idx >= 0) ? rVec[idx] : refVal;
+            v->v_length = next_len;
+            v->v_dims[0] = next_len;
+        }
+        return;
+    }
+#endif
 
     for (i = 0; i < n; i++) {
 
@@ -800,7 +860,11 @@ OUTpData(runDesc *plotPtr, IFvalue *refValue, IFvalue *valuePtr)
             variable just the same  */
 
 #ifndef HAS_WINGUI
-        if (!orflag && !ft_norefprint && !cp_background) {
+        if (!orflag && !ft_norefprint && !cp_background
+#if NGSPICE_OPT_GENERAL
+            && !(run->circuit && run->circuit->CKTfromStash)
+#endif
+           ) {
             currclock = clock();
             if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
                 if (run->isComplex) {
@@ -1143,7 +1207,22 @@ plotInit(runDesc *run)
 
     pl->pl_title = copy(run->name);
     pl->pl_name = copy(run->type);
+#if NGSPICE_OPT_GENERAL
+    {
+        static time_t s_last_sec = (time_t)-1;
+        static char s_date_buf[64];
+        time_t now = time(NULL);
+        if (now != s_last_sec || s_date_buf[0] == '\0') {
+            const char *ds = datestring();
+            strncpy(s_date_buf, ds ? ds : "", sizeof(s_date_buf) - 1);
+            s_date_buf[sizeof(s_date_buf) - 1] = '\0';
+            s_last_sec = now;
+        }
+        pl->pl_date = copy(s_date_buf);
+    }
+#else
     pl->pl_date = copy(datestring());
+#endif
     pl->pl_ndims = 0;
     plot_new(pl);
     plot_setcur(pl->pl_typename);
@@ -1176,6 +1255,27 @@ plotInit(runDesc *run)
         vec_new(v);
         dd->vec = v;
     }
+#if NGSPICE_OPT_GENERAL
+    run->allRegularReal = !run->isComplex;
+    run->allRegularComplex = run->isComplex ? 1 : 0;
+    for (i = 0; i < run->numData; i++) {
+        dataDesc *dd = &run->data[i];
+        if (dd->outIndex != -1 && !dd->regular) {
+            run->allRegularReal = 0;
+            run->allRegularComplex = 0;
+            break;
+        }
+        if (!run->isComplex) {
+            if (dd->type != IF_REAL || !isreal(dd->vec))
+                run->allRegularReal = 0;
+        } else {
+            if ((dd->outIndex == -1 && dd->type != IF_REAL) ||
+                (dd->outIndex >= 0 && dd->type != IF_COMPLEX) ||
+                isreal(dd->vec))
+                run->allRegularComplex = 0;
+        }
+    }
+#endif
 }
 
 /* prepare the vector length data for memory allocation
@@ -1222,6 +1322,12 @@ vlength2delta(int len)
         /* op with length 1 */
         return 1;
     }
+#if NGSPICE_OPT_GENERAL
+    else if ((ft_curckt->ci_ckt->CKTmode & MODEAC) && len == 0 &&
+             ft_curckt->ci_ckt->CKTacListSize > 0) {
+        return ft_curckt->ci_ckt->CKTacListSize;
+    }
+#endif
     /* other analysis types that do not set CKTtimeListSize */
     else
         return 1024;
@@ -1281,8 +1387,64 @@ plotAddComplexValue(dataDesc *desc, IFcomplex value)
 static void
 plotEnd(runDesc *run)
 {
+#if NGSPICE_OPT_GENERAL
+    if (run && run->circuit && run->circuit->CKTfromStash)
+        return;
+#endif
     fprintf(stdout, "\nNo. of Data Rows : %d\n", run->pointCount);
 }
+
+#if NGSPICE_OPT_GENERAL
+int
+OUTpAcBatch8(runDesc *run, int nbatch, const double *freqs,
+             int nEq, const double *sol_re_blk, const double *sol_im_blk)
+{
+#if defined(TCL_MODULE) || defined(SHARED_MODULE)
+    NG_IGNORE(run); NG_IGNORE(nbatch); NG_IGNORE(freqs);
+    NG_IGNORE(nEq); NG_IGNORE(sol_re_blk); NG_IGNORE(sol_im_blk);
+    return 0;
+#else
+    if (!run || run->writeOut || !run->allRegularComplex || nbatch <= 0 || run->numData <= 0)
+        return 0;
+    int n = run->numData;
+    dataDesc * restrict dd = run->data;
+    struct dvec *v0 = dd[0].vec;
+    int pt = v0->v_length;
+    int need_len = pt + nbatch;
+    if (need_len > v0->v_alloc_length) {
+        int grow = pt + vlength2delta(pt);
+        if (grow < need_len)
+            grow = need_len + 16;
+        for (int i = 0; i < n; i++) {
+            if (dd[i].vec->v_alloc_length < need_len)
+                dvec_extend(dd[i].vec, grow);
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        struct dvec * restrict v = dd[i].vec;
+        ngcomplex_t * restrict cd = v->v_compdata + pt;
+        int idx = dd[i].outIndex;
+        if (idx == -1) {
+            for (int lane = 0; lane < nbatch; lane++) {
+                cd[lane].cx_real = freqs[lane];
+                cd[lane].cx_imag = 0.0;
+            }
+        } else if (idx >= 0 && idx < nEq) {
+            const double * restrict sr = sol_re_blk + (size_t)idx * 8;
+            const double * restrict si = sol_im_blk + (size_t)idx * 8;
+            for (int lane = 0; lane < nbatch; lane++) {
+                cd[lane].cx_real = sr[lane];
+                cd[lane].cx_imag = si[lane];
+            }
+        }
+        v->v_length = need_len;
+        v->v_dims[0] = need_len;
+    }
+    run->pointCount += nbatch;
+    return 1;
+#endif
+}
+#endif
 
 
 /* ParseSpecial takes something of the form "@name[param,index]" and rips
@@ -1543,7 +1705,11 @@ InterpFileAdd(runDesc *run, IFvalue *refValue, IFvalue *valuePtr)
             interpolatenow = FALSE;
         }
 #ifndef HAS_WINGUI
-        if (!orflag && !ft_norefprint && !cp_background) {
+        if (!orflag && !ft_norefprint && !cp_background
+#if NGSPICE_OPT_GENERAL
+            && !(run->circuit && run->circuit->CKTfromStash)
+#endif
+           ) {
             currclock = clock();
             if ((currclock-lastclock) > (0.25*CLOCKS_PER_SEC)) {
                 fprintf(stdout, " Reference value : % 12.5e\r",

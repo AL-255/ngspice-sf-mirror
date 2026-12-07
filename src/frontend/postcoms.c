@@ -8,6 +8,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpdefs.h"
 #include "ngspice/ftedefs.h"
 #include "ngspice/dvec.h"
@@ -85,6 +86,12 @@ com_remzerovec(wordlist* wl)
     for (ov = plot_cur->pl_dvecs; ov; ov = ov->v_next) {
         if (ov->v_length == 0) {
             ov->v_flags &= ~VF_PERMANENT;
+#if NGSPICE_OPT_GENERAL
+            {
+                extern int ng_has_temp_vecs;
+                ng_has_temp_vecs = 1;
+            }
+#endif
             /* Remove from the keyword list. */
             cp_remkword(CT_VECTOR, ov->v_name);
         }

@@ -7,6 +7,65 @@
 #include "ngspice/ngspice.h"
 #include "ngspice/dvec.h"
 
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+#define NG_DVEC_POOL_CAP 512
+static struct dvec *ng_dvec_pool[NG_DVEC_POOL_CAP];
+static int ng_dvec_pool_cnt = 0;
+
+/* 3 exact-capacity TMALLOC double-buffer pools: 8, 256, 512 doubles */
+static void *ng_dbuf_pool_8[NG_DVEC_POOL_CAP];
+static int   ng_dbuf_cnt_8 = 0;
+static void *ng_dbuf_pool_256[NG_DVEC_POOL_CAP];
+static int   ng_dbuf_cnt_256 = 0;
+static void *ng_dbuf_pool_512[NG_DVEC_POOL_CAP];
+static int   ng_dbuf_cnt_512 = 0;
+
+static inline void *
+ng_dbuf_pop(int * inout_doubles)
+{
+    int nd = *inout_doubles;
+    if (nd <= 8) {
+        *inout_doubles = 8;
+        if (ng_dbuf_cnt_8 > 0)
+            return ng_dbuf_pool_8[--ng_dbuf_cnt_8];
+        return TMALLOC(double, 8);
+    }
+    if (nd <= 256) {
+        *inout_doubles = 256;
+        if (ng_dbuf_cnt_256 > 0)
+            return ng_dbuf_pool_256[--ng_dbuf_cnt_256];
+        return TMALLOC(double, 256);
+    }
+    if (nd <= 512) {
+        *inout_doubles = 512;
+        if (ng_dbuf_cnt_512 > 0)
+            return ng_dbuf_pool_512[--ng_dbuf_cnt_512];
+        return TMALLOC(double, 512);
+    }
+    return NULL;
+}
+
+static inline int
+ng_dbuf_try_push(void *ptr, int alloc_doubles)
+{
+    if (!ptr)
+        return 0;
+    if (alloc_doubles == 8 && ng_dbuf_cnt_8 < NG_DVEC_POOL_CAP) {
+        ng_dbuf_pool_8[ng_dbuf_cnt_8++] = ptr;
+        return 1;
+    }
+    if (alloc_doubles == 256 && ng_dbuf_cnt_256 < NG_DVEC_POOL_CAP) {
+        ng_dbuf_pool_256[ng_dbuf_cnt_256++] = ptr;
+        return 1;
+    }
+    if (alloc_doubles == 512 && ng_dbuf_cnt_512 < NG_DVEC_POOL_CAP) {
+        ng_dbuf_pool_512[ng_dbuf_cnt_512++] = ptr;
+        return 1;
+    }
+    return 0;
+}
+#endif
+
 #if defined SHARED_MODULE
 
 /*Use Windows threads if on W32 without pthreads*/
@@ -53,7 +112,13 @@ extern mutexType vecreallocMutex;
 struct dvec *dvec_alloc(/* NOT const -- assigned to char */ char *name,
         int type, short flags, int length, void *storage)
 {
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+    struct dvec * const rv = (ng_dvec_pool_cnt > 0)
+        ? ng_dvec_pool[--ng_dvec_pool_cnt]
+        : TMALLOC(struct dvec, 1);
+#else
     struct dvec * const rv = TMALLOC(struct dvec, 1);
+#endif
 
     /* If the allocation failed, return NULL as a failure flag.
      * As of 2019-03, TMALLOC will not return on failure, so this check is
@@ -144,6 +209,27 @@ void dvec_extend(struct dvec *v, int length)
 #if defined SHARED_MODULE
     mutex_lock(&vecreallocMutex);
 #endif
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+    if (v->v_alloc_length == 0 && length > 0) {
+        if (isreal(v) && v->v_realdata == NULL && length <= 512) {
+            int nd = length;
+            void *p = ng_dbuf_pop(&nd);
+            if (p) {
+                v->v_realdata = (double *)p;
+                v->v_alloc_length = nd;
+                return;
+            }
+        } else if (!isreal(v) && v->v_compdata == NULL && length <= 256) {
+            int nd = length * 2;
+            void *p = ng_dbuf_pop(&nd);
+            if (p) {
+                v->v_compdata = (ngcomplex_t *)p;
+                v->v_alloc_length = nd / 2;
+                return;
+            }
+        }
+    }
+#endif
     if (isreal(v)) {
         v->v_realdata = TREALLOC(double, v->v_realdata, length);
     }
@@ -179,6 +265,23 @@ void dvec_free(struct dvec *v)
     if (v->v_name) {
         txfree(v->v_name);
     }
+#if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
+    if (v->v_realdata) {
+        if (!ng_dbuf_try_push(v->v_realdata, v->v_alloc_length))
+            txfree(v->v_realdata);
+        v->v_realdata = NULL;
+    }
+    else if (v->v_compdata) {
+        if (!ng_dbuf_try_push(v->v_compdata, v->v_alloc_length * 2))
+            txfree(v->v_compdata);
+        v->v_compdata = NULL;
+    }
+    if (ng_dvec_pool_cnt < NG_DVEC_POOL_CAP) {
+        ng_dvec_pool[ng_dvec_pool_cnt++] = v;
+        return;
+    }
+    txfree(v);
+#else
     if (v->v_realdata) {
         txfree(v->v_realdata);
     }
@@ -186,6 +289,7 @@ void dvec_free(struct dvec *v)
         txfree(v->v_compdata);
     }
     txfree(v);
+#endif
 } /* end of function dvec_free */
 
 

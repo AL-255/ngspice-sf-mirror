@@ -100,6 +100,12 @@ CKTdestroy(CKTcircuit *ckt)
         FREE(ckt->CKTtaSol[i]);
     ckt->CKTtaSolSize = 0;
     ckt->CKTtaSolCount = 0;
+    FREE(ckt->CKTdcOpRhs);
+    FREE(ckt->CKTdcOpState0);
+    FREE(ckt->CKTwarmDcOpRhs);
+    FREE(ckt->CKTwarmDcOpState0);
+    FREE(ckt->CKTcachedNameList);
+    ckt->CKTcachedNumNames = 0;
 #endif
 
 #ifdef PREDICTOR

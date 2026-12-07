@@ -68,6 +68,8 @@ CKTsetup(CKTcircuit *ckt)
     ckt->CKTnumStates=0;
 #if NGSPICE_OPT_GENERAL
     ckt->CKTactiveDevsValid = 0;
+    FREE(ckt->CKTcachedNameList);
+    ckt->CKTcachedNumNames = 0;
 #endif
 
 #ifdef WANT_SENSE2
@@ -209,6 +211,25 @@ CKTsetup(CKTcircuit *ckt)
         if(error) return(error);
     }
 
+#if NGSPICE_OPT_GENERAL
+#ifdef KLU
+    ckt->CKTsetupKluMode = (int)ckt->CKTkluMODE;
+#else
+    ckt->CKTsetupKluMode = 0;
+#endif
+    ckt->CKTsetupMaxOrder = ckt->CKTmaxOrder;
+    ckt->CKTsetupRshunt = ckt->CKTgshunt;
+    ckt->CKTsetupCshunt = ckt->CKTcshunt;
+    ckt->CKTtopologyDirty = 0;
+    ckt->CKTtempDirty = 1;
+    ckt->CKTvsrcTempDirty = 0;
+    ckt->CKTlastTempValid = 0;
+    ckt->CKTdcOpValid = 0;
+    ckt->CKTdcOpSmsigValid = 0;
+    ckt->CKTacLinearChecked = 0;
+    ckt->CKTacIsLinearOmega = 0;
+#endif
+
     return(OK);
 }
 
@@ -250,6 +271,8 @@ CKTunsetup(CKTcircuit *ckt)
     ckt->CKTisSetup = 0;
 #if NGSPICE_OPT_GENERAL
     ckt->CKTactiveDevsValid = 0;
+    FREE(ckt->CKTcachedNameList);
+    ckt->CKTcachedNumNames = 0;
 #endif
     if(error) return(error);
 

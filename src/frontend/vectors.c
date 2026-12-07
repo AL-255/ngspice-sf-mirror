@@ -8,6 +8,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpdefs.h"
 #include "ngspice/ftedefs.h"
 #include "ngspice/dvec.h"
@@ -28,6 +29,10 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #endif
 
 static struct dvec *findvec_all(struct plot *pl);
+#if NGSPICE_OPT_GENERAL
+int ng_has_temp_vecs = 1;
+int ng_skip_vlink2_gc = 0;
+#endif
 static struct dvec *findvec_allv(struct plot *pl);
 static struct dvec *findvec_alli(struct plot *pl);
 static struct dvec *findvec_ally(struct plot *pl);
@@ -176,6 +181,42 @@ static struct dvec *findvec(char *word, struct plot *pl)
 
     /* The find is not for one of the "all" cases */
     if (!pl->pl_lookup_valid) {
+#if NGSPICE_OPT_GENERAL
+        if (pl->pl_lookup_queries < 6) {
+            pl->pl_lookup_queries++;
+            struct dvec *d = NULL;
+            for (struct dvec *cand = pl->pl_dvecs; cand; cand = cand->v_next) {
+                if ((cand->v_flags & VF_PERMANENT) && cieq(cand->v_name, word)) {
+                    d = cand;
+                    break;
+                }
+            }
+            if (!d) {
+                size_t wlen = strlen(word);
+                for (struct dvec *cand = pl->pl_dvecs; cand; cand = cand->v_next) {
+                    if ((cand->v_flags & VF_PERMANENT) &&
+                        (cand->v_name[0] == 'v' || cand->v_name[0] == 'V') &&
+                        cand->v_name[1] == '(' &&
+                        strncasecmp(cand->v_name + 2, word, wlen) == 0 &&
+                        cand->v_name[2 + wlen] == ')' &&
+                        cand->v_name[3 + wlen] == '\0')
+                    {
+                        d = cand;
+                        break;
+                    }
+                }
+            }
+#ifdef XSPICE
+            if (!d)
+                d = EVTfindvec(word);
+#endif
+            if (d && d->v_link2) {
+                d = vec_copy(d);
+                vec_new(d);
+            }
+            return d;
+        }
+#endif
         /* Table lookup not valid, so rebuild to make valid */
         vec_rebuild_lookup_table(pl);
     }
@@ -509,6 +550,9 @@ vec_remove(const char *name)
         return;
 
     ov->v_flags &= ~VF_PERMANENT;
+#if NGSPICE_OPT_GENERAL
+    ng_has_temp_vecs = 1;
+#endif
 
     /* Remove from the keyword list. */
     cp_remkword(CT_VECTOR, name);
@@ -950,6 +994,10 @@ vec_new(struct dvec *d)
         struct plot *v_plot = d->v_plot;
         d->v_next = v_plot->pl_dvecs;
         v_plot->pl_dvecs = d;
+#if NGSPICE_OPT_GENERAL
+        if (!(d->v_flags & VF_PERMANENT))
+            ng_has_temp_vecs = 1;
+#endif
     }
 }
 
@@ -967,17 +1015,28 @@ vec_gc(void)
     struct dvec *d, *nd;
     struct plot *pl;
 
-    for (pl = plot_list; pl; pl = pl->pl_next)
-        for (d = pl->pl_dvecs; d; d = nd) {
-            nd = d->v_next;
-            if (!(d->v_flags & VF_PERMANENT)) {
-                if (ft_vecdb)
-                    fprintf(cp_err,
-                            "vec_gc: throwing away %s.%s\n",
-                            pl->pl_typename, d->v_name);
-                vec_free(d);
+#if NGSPICE_OPT_GENERAL
+    if (ng_has_temp_vecs) {
+        ng_has_temp_vecs = 0;
+#endif
+        for (pl = plot_list; pl; pl = pl->pl_next)
+            for (d = pl->pl_dvecs; d; d = nd) {
+                nd = d->v_next;
+                if (!(d->v_flags & VF_PERMANENT)) {
+                    if (ft_vecdb)
+                        fprintf(cp_err,
+                                "vec_gc: throwing away %s.%s\n",
+                                pl->pl_typename, d->v_name);
+                    vec_free(d);
+                }
             }
-        }
+#if NGSPICE_OPT_GENERAL
+    }
+    if (ng_skip_vlink2_gc) {
+        ng_skip_vlink2_gc = 0;
+        return;
+    }
+#endif
 
     for (pl = plot_list; pl; pl = pl->pl_next)
         for (d = pl->pl_dvecs; d; d = d->v_next)

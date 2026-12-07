@@ -36,6 +36,12 @@ extern void line_free_x(struct card *deck, bool recurse);
 extern INPmodel *modtab;
 extern NGHASHPTR modtabhash;
 extern int DCtran_step_quit(CKTcircuit* ckt);
+#if NGSPICE_OPT_GENERAL
+extern int ng_remcirc_no_stash;
+extern int ng_circ_stash_try_push(struct circ *ct);
+extern void ng_circ_free_stash_meta(struct circ *ct);
+extern void com_source(wordlist *wl);
+#endif
 
 #ifdef SHARED_MODULE
 extern void exec_controls(wordlist *newcontrols);
@@ -181,7 +187,26 @@ com_rset(wordlist *wl)
         fprintf(cp_err, "    Command 'reset' is ignored.\n");
         return;
     }
+#if NGSPICE_OPT_GENERAL
+    if (ft_curckt->ci_from_stash && ft_curckt->ci_filename) {
+        char *fname = copy(ft_curckt->ci_filename);
+        ng_remcirc_no_stash = 1;
+        com_remcirc(NULL);
+        ng_remcirc_no_stash = 0;
+        wordlist wl_tmp;
+        wl_tmp.wl_word = fname;
+        wl_tmp.wl_next = NULL;
+        wl_tmp.wl_prev = NULL;
+        com_source(&wl_tmp);
+        tfree(fname);
+        return;
+    }
+    ng_remcirc_no_stash = 1;
+#endif
     com_remcirc(NULL);
+#if NGSPICE_OPT_GENERAL
+    ng_remcirc_no_stash = 0;
+#endif
     inp_source_recent();
 }
 
@@ -201,6 +226,12 @@ com_remcirc(wordlist *wl)
         fprintf(cp_err, "    Command 'remcirc' is ignored.\n");
         return;
     }
+
+#if NGSPICE_OPT_GENERAL
+    if (ng_circ_stash_try_push(ft_curckt))
+        return;
+    ng_circ_free_stash_meta(ft_curckt);
+#endif
 
     /* delete numparam data structure dicoS */
     nupa_del_dicoS();

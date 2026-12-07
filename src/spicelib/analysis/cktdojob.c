@@ -5,17 +5,21 @@ Modified: 2000 AlansFixes
 **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/smpdefs.h"
 #include "ngspice/cktdefs.h"
+#include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
 #include "ngspice/trandefs.h"
 #include "ngspice/cpextern.h"
 #include "ngspice/fteext.h"
+#include "ngspice/ftedefs.h"
 
 #include "analysis.h"
 
 #ifdef XSPICE
 /* gtri - add - wbk - 11/26/90 - add include for MIF and EVT global data */
 #include "ngspice/mif.h"
+#include "ngspice/evt.h"
 #include "ngspice/evtproto.h"
 /* gtri - end - wbk - 11/26/90 */
 /* gtri - add - 12/12/90 - wbk - include ipc stuff */
@@ -119,19 +123,42 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
     ckt->CKTlteTrtol = task->TSKlteTrtol;
     ckt->CKTnewtrunc = task->TSKnewtrunc;
 
-    fprintf(stdout, "Doing analysis at TEMP = %f and TNOM = %f\n\n",
-        ckt->CKTtemp - CONSTCtoK, ckt->CKTnomTemp - CONSTCtoK);
+#if NGSPICE_OPT_GENERAL
+    if (!ckt->CKTfromStash)
+#endif
+    {
+        fprintf(stdout, "Doing analysis at TEMP = %f and TNOM = %f\n\n",
+            ckt->CKTtemp - CONSTCtoK, ckt->CKTnomTemp - CONSTCtoK);
+    }
 
     if (ckt->CKTnewtrunc)
         fprintf(stdout, "Note: Voltage based truncation error correction selected\n");
 
+#if NGSPICE_OPT_GENERAL
+    int need_temp = (!ckt->CKTlastTempValid ||
+                     ckt->CKTtemp != ckt->CKTlastTempDone ||
+                     ckt->CKTnomTemp != ckt->CKTlastNomTempDone ||
+                     ckt->CKTtempDirty);
+    if (need_temp) {
+        ckt->CKTdcOpValid = 0;
+        ckt->CKTdcOpSmsigValid = 0;
+        if (ft_curckt && (ft_curckt->devtlist || ft_curckt->modtlist))
+            inp_evaluate_temper(ft_curckt);
+    }
+#else
     /* call altermod and alter on device and model parameters assembled in
        devtlist and modtlist (if using temper) because we have a new temperature */
     inp_evaluate_temper(ft_curckt);
+#endif
 
     error = 0;
 
     if (reset) {
+#if NGSPICE_OPT_GENERAL
+        ckt->CKTjobEpoch++;
+        if (ckt->CKTjobEpoch == 0)
+            ckt->CKTjobEpoch = 1;
+#endif
 
         ckt->CKTdelta = 0.0;
         ckt->CKTtime = 0.0;
@@ -156,15 +183,86 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
         /* make sure this is either up do date or NULL */
         ckt->CKTcurJob = NULL;
 
-        /* normal reset */
-        if (!error)
-            error = CKTunsetup(ckt);
+#if NGSPICE_OPT_GENERAL
+        int can_reuse_setup = 0;
+        if (!error && ckt->CKTisSetup && !ckt->CKTtopologyDirty &&
+            !ckt->CKTsenInfo && ckt->CKTmatrix != NULL &&
+#ifdef KLU
+            (int)ckt->CKTkluMODE == ckt->CKTsetupKluMode &&
+#endif
+#ifdef XSPICE
+            (!ckt->evt || ckt->evt->counts.num_insts == 0) &&
+#endif
+            ckt->CKTmaxOrder == ckt->CKTsetupMaxOrder &&
+            ckt->CKTgshunt == ckt->CKTsetupRshunt &&
+            ckt->CKTcshunt == ckt->CKTsetupCshunt)
+        {
+            int has_ns_ic = 0;
+            for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+                if (nd->icGiven || nd->nsGiven) {
+                    has_ns_ic = 1;
+                    break;
+                }
+            }
+            if (!has_ns_ic)
+                can_reuse_setup = 1;
+        }
 
-        if (!error)
-            error = CKTsetup(ckt);
+        if (can_reuse_setup) {
+#ifdef KLU
+            if (ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix) {
+                KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+                if (km->KLUmatrixIsComplex != KLUmatrixReal) {
+                    for (int di = 0; di < DEVmaxnum; di++) {
+                        if (DEVices[di] && DEVices[di]->DEVbindCSCComplexToReal && ckt->CKThead[di])
+                            DEVices[di]->DEVbindCSCComplexToReal(ckt->CKThead[di], ckt);
+                    }
+                    km->KLUmatrixIsComplex = KLUmatrixReal;
+                }
+            }
+#endif
+            ckt->CKTkluLuValid = 0;
+            ckt->CKTkluChordCount = 0;
+            ckt->CKTkluLastStepSmooth = 0;
+            ckt->CKTmrSubActive = 0;
+            ckt->CKTmrSubLuValid = 0;
+            ckt->CKTniState = NIDIDPREORDER | NIPZSHOULDREORDER;
+#ifdef KLU
+            if (!(ckt->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix &&
+                  ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNumeric != NULL))
+                ckt->CKTniState |= NISHOULDREORDER;
+            if (!(ckt->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix &&
+                  ckt->CKTmatrix->SMPkluMatrix->KLUmatrixNumericComplex != NULL))
+                ckt->CKTniState |= NIACSHOULDREORDER;
+#else
+            ckt->CKTniState |= NISHOULDREORDER | NIACSHOULDREORDER;
+#endif
+            if (need_temp) {
+                error = CKTtemp(ckt);
+            } else if (ckt->CKTvsrcTempDirty) {
+                int v_code = CKTtypelook("Vsource");
+                if (v_code >= 0 && DEVices[v_code] && DEVices[v_code]->DEVtemperature && ckt->CKThead[v_code])
+                    error = DEVices[v_code]->DEVtemperature(ckt->CKThead[v_code], ckt);
+                if (!error) {
+                    int i_code = CKTtypelook("Isource");
+                    if (i_code >= 0 && DEVices[i_code] && DEVices[i_code]->DEVtemperature && ckt->CKThead[i_code])
+                        error = DEVices[i_code]->DEVtemperature(ckt->CKThead[i_code], ckt);
+                }
+                ckt->CKTvsrcTempDirty = 0;
+            }
+        } else
+#endif
+        {
+            /* normal reset */
+            if (!error)
+                error = CKTunsetup(ckt);
 
-        if (!error)
-            error = CKTtemp(ckt);
+            if (!error)
+                error = CKTsetup(ckt);
+
+            if (!error)
+                error = CKTtemp(ckt);
+        }
 
         if (error) {
             return error;

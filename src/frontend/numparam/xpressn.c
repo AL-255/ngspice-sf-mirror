@@ -44,12 +44,15 @@ ternary_fcn(double conditional, double if_value, double else_value)
 }
 
 
+unsigned long long ng_rng_draw_gen = 0;
+
 static double
 agauss(double nominal_val, double abs_variation, double sigma)
 {
     double stdvar;
     if (abs_variation <= 0 || sigma <= 0)
         return nominal_val;
+    ng_rng_draw_gen++;
     stdvar = abs_variation / sigma;
     return (nominal_val + stdvar * gauss1());
 }
@@ -61,6 +64,7 @@ gauss(double nominal_val, double rel_variation, double sigma)
     double stdvar;
     if (rel_variation <= 0 || sigma <= 0)
         return nominal_val;
+    ng_rng_draw_gen++;
     stdvar = nominal_val * rel_variation / sigma;
     return (nominal_val + stdvar * gauss1());
 }
@@ -69,6 +73,8 @@ gauss(double nominal_val, double rel_variation, double sigma)
 static double
 unif(double nominal_val, double rel_variation)
 {
+    if (rel_variation != 0.0)
+        ng_rng_draw_gen++;
     return (nominal_val + nominal_val * rel_variation * drand());
 }
 
@@ -76,6 +82,8 @@ unif(double nominal_val, double rel_variation)
 static double
 aunif(double nominal_val, double abs_variation)
 {
+    if (abs_variation != 0.0)
+        ng_rng_draw_gen++;
     return (nominal_val + abs_variation * drand());
 }
 
@@ -83,6 +91,8 @@ aunif(double nominal_val, double abs_variation)
 static double
 limit(double nominal_val, double abs_variation)
 {
+    if (abs_variation != 0.0)
+        ng_rng_draw_gen++;
     return (nominal_val + (drand() > 0 ? abs_variation : -1. * abs_variation));
 }
 

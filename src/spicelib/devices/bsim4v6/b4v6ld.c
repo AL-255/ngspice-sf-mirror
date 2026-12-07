@@ -220,6 +220,11 @@ BSIM4v6kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         head->BSIM4v6KluNz = nz;
     }
 #if NGSPICE_OPT_ZEN4
+    if (head->BSIM4v6AvxJobEpoch != ckt->CKTjobEpoch) {
+        BSIM4v6latentUnfreezeAll(head, ckt, km);
+        head->BSIM4v6AvxDynValid = 0;
+        head->BSIM4v6AvxJobEpoch = ckt->CKTjobEpoch;
+    }
     if (head->BSIM4v6KluAll4Term &&
         (BSIM4v6isAvxEligibleTran(ckt) || BSIM4v6isAvxEligibleDcOp(ckt))) {
         BSIM4v6ensureAvxPack(head, ckt);

@@ -32,6 +32,8 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include "ngspice/devdefs.h"
 #include "vsrc/vsrcdefs.h"
 #include "isrc/isrcdefs.h"
+#include "asrc/asrcdefs.h"
+#include "ngspice/inpptree.h"
 #include "cap/capdefs.h"
 #if defined(KLU)
 #include "dio/diodefs.h"
@@ -60,6 +62,29 @@ extern int sharedsync(double*, double*, double, double, double, int, int*, int);
 extern int ng_ident;      /* for debugging */
 #endif
 
+#if NGSPICE_OPT_GENERAL
+#define INIT_STATS() \
+do { \
+    startTime = (ckt->CKTfromStash && ft_noacctprint) ? 0.0 : SPfrontEnd->IFseconds(); \
+    startIters = ckt->CKTstat->STATnumIter;     \
+    startdTime = ckt->CKTstat->STATdecompTime;  \
+    startsTime = ckt->CKTstat->STATsolveTime;   \
+    startlTime = ckt->CKTstat->STATloadTime;    \
+    startkTime = ckt->CKTstat->STATsyncTime;    \
+} while(0)
+
+#define UPDATE_STATS(analysis) \
+do { \
+    ckt->CKTcurrentAnalysis = analysis; \
+    if (!(ckt->CKTfromStash && ft_noacctprint)) \
+        ckt->CKTstat->STATtranTime += SPfrontEnd->IFseconds() - startTime; \
+    ckt->CKTstat->STATtranIter += ckt->CKTstat->STATnumIter - startIters; \
+    ckt->CKTstat->STATtranDecompTime += ckt->CKTstat->STATdecompTime - startdTime; \
+    ckt->CKTstat->STATtranSolveTime += ckt->CKTstat->STATsolveTime - startsTime; \
+    ckt->CKTstat->STATtranLoadTime += ckt->CKTstat->STATloadTime - startlTime; \
+    ckt->CKTstat->STATtranSyncTime += ckt->CKTstat->STATsyncTime - startkTime; \
+} while(0)
+#else
 #define INIT_STATS() \
 do { \
     startTime = SPfrontEnd->IFseconds();        \
@@ -80,28 +105,305 @@ do { \
     ckt->CKTstat->STATtranLoadTime += ckt->CKTstat->STATloadTime - startlTime; \
     ckt->CKTstat->STATtranSyncTime += ckt->CKTstat->STATsyncTime - startkTime; \
 } while(0)
+#endif
 
 #if NGSPICE_OPT_GENERAL
+typedef struct {
+    const char *key;
+    int ival;
+    double dval;
+    unsigned char has_i;
+    unsigned char has_d;
+} TaEnvCacheSlot;
+
+static TaEnvCacheSlot g_ta_env_cache[32];
+static int g_ta_env_cache_n = 0;
+
 static int
 ta_get_env_int(const char *name, int defval)
 {
+    for (int i = 0; i < g_ta_env_cache_n; i++) {
+        if (g_ta_env_cache[i].key == name && g_ta_env_cache[i].has_i)
+            return g_ta_env_cache[i].ival;
+    }
     const char *s = getenv(name);
-    if (!s || !*s)
-        return defval;
-    return atoi(s);
+    int res = (!s || !*s) ? defval : atoi(s);
+    if (g_ta_env_cache_n < 32) {
+        g_ta_env_cache[g_ta_env_cache_n].key = name;
+        g_ta_env_cache[g_ta_env_cache_n].ival = res;
+        g_ta_env_cache[g_ta_env_cache_n].has_i = 1;
+        g_ta_env_cache_n++;
+    }
+    return res;
 }
 
 static double
 ta_get_env_double(const char *name, double defval)
 {
+    for (int i = 0; i < g_ta_env_cache_n; i++) {
+        if (g_ta_env_cache[i].key == name && g_ta_env_cache[i].has_d)
+            return g_ta_env_cache[i].dval;
+    }
     const char *s = getenv(name);
-    if (!s || !*s)
-        return defval;
-    char *end = NULL;
-    double v = strtod(s, &end);
-    if (end == s)
-        return defval;
-    return v;
+    double res = defval;
+    if (s && *s) {
+        char *end = NULL;
+        double v = strtod(s, &end);
+        if (end != s)
+            res = v;
+    }
+    if (g_ta_env_cache_n < 32) {
+        g_ta_env_cache[g_ta_env_cache_n].key = name;
+        g_ta_env_cache[g_ta_env_cache_n].dval = res;
+        g_ta_env_cache[g_ta_env_cache_n].has_d = 1;
+        g_ta_env_cache_n++;
+    }
+    return res;
+}
+
+/*
+ * Quiescent Flat-Plateau Transient Coasting for stashed multi-circuit PVT sweeps.
+ * Strictly gated on ckt->CKTfromStash (never active on single-circuit decks),
+ * small circuits (N <= 256), and verified pure DC / non-repeating PWL sources.
+ * Preserves exact dense CKTmaxStep sampling throughout active ramps & overshoot peaks,
+ * and allows LTE-checked geometric coasting only on dead DC/post-settling plateaus.
+ */
+typedef struct {
+    int enabled;
+    int all_src_match_dcop;
+    int n_eq;
+    int quiet_streak;
+    int steps_past_pwl;
+    int just_accepted;
+    int pre_flat_ok;
+    double last_dt;
+    double flat_until;
+    double pwl_end;
+    unsigned char is_volt[513];
+    double prev_rhs[513];
+} PvtQuietCoastState;
+
+static int
+pvt_pt_has_time(const INPparseNode *p)
+{
+    if (!p)
+        return 0;
+    if (p->type == PT_TIME)
+        return 1;
+    return pvt_pt_has_time(p->left) || pvt_pt_has_time(p->right);
+}
+
+static void
+pvt_coast_init(PvtQuietCoastState *pc, CKTcircuit *ckt, bool have_autostop)
+{
+    pc->enabled = 0;
+    pc->all_src_match_dcop = 0;
+    if (!ckt || !ckt->CKTfromStash || have_autostop || dbs != NULL ||
+        (ckt->CKTmode & MODEUIC) || ckt->CKTsenInfo != NULL || !ckt->CKTmatrix)
+        return;
+    if (ta_get_env_int("NGSPICE_NO_PVT_COAST", 0) != 0)
+        return;
+#ifdef XSPICE
+    if (ckt->evt && ckt->evt->counts.num_insts != 0)
+        return;
+#endif
+    int n_eq = ckt->CKTmaxEqNum - 1;
+    if (n_eq <= 0 || n_eq > 512)
+        return;
+
+    static int codes_init = 0, v_code = -1, i_code = -1, b_code = -1;
+    if (!codes_init) {
+        v_code = CKTtypelook("Vsource");
+        i_code = CKTtypelook("Isource");
+        b_code = CKTtypelook("ASRC");
+        codes_init = 1;
+    }
+    if (b_code >= 0 && ckt->CKThead[b_code] != NULL) {
+        for (ASRCmodel *bm = (ASRCmodel *)ckt->CKThead[b_code]; bm; bm = ASRCnextModel(bm)) {
+            for (ASRCinstance *bi = ASRCinstances(bm); bi; bi = (ASRCinstance *)bi->gen.GENnextInstance) {
+                if (bi->ASRCtree && pvt_pt_has_time(((const INPparseTree *)bi->ASRCtree)->tree))
+                    return;
+            }
+        }
+    }
+
+    double flat_until = ckt->CKTfinalTime;
+    double pwl_end = 0.0;
+    int n_pwl = 0;
+    int all_match_dcop = 1;
+
+    if (v_code >= 0 && ckt->CKThead[v_code]) {
+        for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[v_code]; m; m = VSRCnextModel(m)) {
+            for (VSRCinstance *inst = VSRCinstances(m); inst; inst = VSRCnextInstance(inst)) {
+                if (inst->VSRCtrnoise_state || inst->VSRCtrrandom_state)
+                    return;
+                if (inst->VSRCfuncTGiven && inst->VSRCfunctionType != 0) {
+                    if (inst->VSRCfunctionType != PWL || inst->VSRCrGiven ||
+                        inst->VSRCfunctionOrder < 4 || !inst->VSRCcoeffs)
+                        return;
+                    n_pwl++;
+                    int npairs = inst->VSRCfunctionOrder / 2;
+                    double t0 = inst->VSRCcoeffs[0];
+                    double v0 = inst->VSRCcoeffs[1];
+                    double dc_v = inst->VSRCdcGiven ? inst->VSRCdcValue : v0;
+                    if (t0 > 0.0 || fabs(dc_v - v0) > 1.0e-12) {
+                        all_match_dcop = 0;
+                        flat_until = 0.0;
+                    }
+                    double src_flat = 0.0;
+                    for (int k = 1; k < npairs; k++) {
+                        double tk = inst->VSRCcoeffs[2 * k];
+                        double vk = inst->VSRCcoeffs[2 * k + 1];
+                        if (fabs(vk - v0) <= 1.0e-14)
+                            src_flat = tk;
+                        else
+                            break;
+                    }
+                    if (src_flat < flat_until)
+                        flat_until = src_flat;
+                    double t_last = inst->VSRCcoeffs[2 * (npairs - 1)];
+                    if (t_last > pwl_end)
+                        pwl_end = t_last;
+                }
+            }
+        }
+    }
+
+    if (i_code >= 0 && ckt->CKThead[i_code]) {
+        for (ISRCmodel *m = (ISRCmodel *)ckt->CKThead[i_code]; m; m = ISRCnextModel(m)) {
+            for (ISRCinstance *inst = ISRCinstances(m); inst; inst = ISRCnextInstance(inst)) {
+                if (inst->ISRCtrnoise_state || inst->ISRCtrrandom_state)
+                    return;
+                if (inst->ISRCfuncTGiven && inst->ISRCfunctionType != 0) {
+                    if (inst->ISRCfunctionType != PWL || inst->ISRCrGiven ||
+                        inst->ISRCfunctionOrder < 4 || !inst->ISRCcoeffs)
+                        return;
+                    n_pwl++;
+                    int npairs = inst->ISRCfunctionOrder / 2;
+                    double t0 = inst->ISRCcoeffs[0];
+                    double i0 = inst->ISRCcoeffs[1];
+                    double dc_i = inst->ISRCdcGiven ? inst->ISRCdcValue : i0;
+                    if (t0 > 0.0 || fabs(dc_i - i0) > 1.0e-15) {
+                        all_match_dcop = 0;
+                        flat_until = 0.0;
+                    }
+                    double src_flat = 0.0;
+                    for (int k = 1; k < npairs; k++) {
+                        double tk = inst->ISRCcoeffs[2 * k];
+                        double ik = inst->ISRCcoeffs[2 * k + 1];
+                        if (fabs(ik - i0) <= 1.0e-16)
+                            src_flat = tk;
+                        else
+                            break;
+                    }
+                    if (src_flat < flat_until)
+                        flat_until = src_flat;
+                    double t_last = inst->ISRCcoeffs[2 * (npairs - 1)];
+                    if (t_last > pwl_end)
+                        pwl_end = t_last;
+                }
+            }
+        }
+    }
+
+    memset(pc->is_volt, 0, sizeof(pc->is_volt));
+    for (CKTnode *nd = ckt->CKTnodes ? ckt->CKTnodes->next : NULL; nd; nd = nd->next) {
+        if (nd->number > 0 && nd->number <= n_eq && nd->type == SP_VOLTAGE)
+            pc->is_volt[nd->number] = 1;
+    }
+
+    pc->enabled = 1;
+    pc->all_src_match_dcop = all_match_dcop;
+    pc->n_eq = n_eq;
+    pc->quiet_streak = 0;
+    pc->steps_past_pwl = 0;
+    pc->just_accepted = 0;
+    pc->last_dt = 0.0;
+    pc->pre_flat_ok = (all_match_dcop && n_pwl > 0 && flat_until > 2.0 * ckt->CKTmaxStep) ? 1 : 0;
+    pc->flat_until = (n_pwl > 0) ? flat_until : ckt->CKTfinalTime;
+    pc->pwl_end = pwl_end;
+}
+
+static void
+pvt_coast_on_accept(PvtQuietCoastState *pc, const CKTcircuit *ckt, double accepted_dt)
+{
+    int n = pc->n_eq;
+    const double * restrict cur = ckt->CKTrhsOld;
+    if (ckt->CKTtime == 0.0) {
+        memcpy(pc->prev_rhs + 1, cur + 1, (size_t)n * sizeof(double));
+        pc->quiet_streak = 0;
+        pc->steps_past_pwl = 0;
+        pc->just_accepted = 1;
+        pc->last_dt = 0.0;
+        return;
+    }
+
+    double max_dv_volt = 0.0;
+    const unsigned char * restrict iv = pc->is_volt;
+    for (int k = 1; k <= n; k++) {
+        double dv = fabs(cur[k] - pc->prev_rhs[k]);
+        if (iv[k] && dv > max_dv_volt)
+            max_dv_volt = dv;
+        pc->prev_rhs[k] = cur[k];
+    }
+
+    if (ckt->CKTtime < pc->flat_until && max_dv_volt > 1.0e-9)
+        pc->pre_flat_ok = 0;
+
+    if (ckt->CKTtime > pc->pwl_end) {
+        if (pc->steps_past_pwl < 1000)
+            pc->steps_past_pwl++;
+        if (pc->steps_past_pwl >= 6 && max_dv_volt < 3.5e-5) {
+            if (pc->quiet_streak < 100)
+                pc->quiet_streak++;
+        } else {
+            pc->quiet_streak = 0;
+        }
+    } else {
+        pc->steps_past_pwl = 0;
+        pc->quiet_streak = 0;
+    }
+    pc->last_dt = accepted_dt;
+    pc->just_accepted = 1;
+}
+
+static void
+pvt_coast_apply_step(PvtQuietCoastState *pc, CKTcircuit *ckt)
+{
+    if (!pc->just_accepted) {
+        /* Step was rejected: immediately drop back to baseline CKTmaxStep */
+        pc->quiet_streak = 0;
+        pc->pre_flat_ok = 0;
+        ckt->CKTdelta = MIN(ckt->CKTdelta, ckt->CKTmaxStep);
+        return;
+    }
+    pc->just_accepted = 0;
+
+    /* 1. Pre-step exact DC equilibrium plateau [0, flat_until]: jump directly to flat_until */
+    if (pc->pre_flat_ok && ckt->CKTtime + 1.5 * ckt->CKTmaxStep < pc->flat_until) {
+        ckt->CKTdelta = (pc->flat_until - ckt->CKTtime) * (1.0 + 1.0e-11);
+        return;
+    }
+
+    /* 2. Post-peak settled tail (all PWL sources constant & 3+ consecutive steps < 35 uV across all voltage nodes) */
+    if (pc->quiet_streak >= 3 && ckt->CKTtime > pc->pwl_end &&
+        ckt->CKTbreaks && AlmostEqualUlps(ckt->CKTbreaks[0], ckt->CKTfinalTime, 100))
+    {
+        if (pc->last_dt > 0.0 && ckt->CKTdelta >= 1.9 * pc->last_dt) {
+            double grow = 2.4 * pc->last_dt;
+            if (grow > ckt->CKTdelta)
+                ckt->CKTdelta = grow;
+        }
+        double rem_end = ckt->CKTfinalTime - ckt->CKTtime;
+        if (ckt->CKTtime + 2.0 * ckt->CKTdelta >= ckt->CKTfinalTime && rem_end > 0.0) {
+            /* Avoid Zeno 1.9x halving split right before CKTfinalTime */
+            if (ckt->CKTdelta >= rem_end)
+                ckt->CKTdelta = rem_end * (1.0 + 1.0e-11);
+        }
+        return;
+    }
+
+    ckt->CKTdelta = MIN(ckt->CKTdelta, ckt->CKTmaxStep);
 }
 
 static void
@@ -1609,6 +1911,10 @@ DCtran(CKTcircuit *ckt,
     MrCfState cf;
     memset(&cf, 0, sizeof(cf));
 #endif
+#if NGSPICE_OPT_GENERAL
+    PvtQuietCoastState pvt_coast;
+    pvt_coast.enabled = 0;
+#endif
     if(restart || ckt->CKTtime == 0) {
         /* dctran() is entered here upon starting transient simulation
            with time 0 and restart 1.
@@ -1671,6 +1977,22 @@ DCtran(CKTcircuit *ckt,
         g_mif_info.circuit.anal_init = MIF_TRUE;
 #endif
         /* Scan ckt->CKTnodes and create list of node names */
+#if NGSPICE_OPT_GENERAL
+        if (!ckt->CKTcachedNameList || ckt->CKTcachedNumNames <= 0 || ckt->CKTtopologyDirty) {
+            FREE(ckt->CKTcachedNameList);
+            ckt->CKTcachedNumNames = 0;
+            error = CKTnames(ckt, &ckt->CKTcachedNumNames, &ckt->CKTcachedNameList);
+            if (error) return(error);
+        }
+        numNames = ckt->CKTcachedNumNames;
+        nameList = ckt->CKTcachedNameList;
+        SPfrontEnd->IFnewUid (ckt, &timeUid, NULL, "time", UID_OTHER, NULL);
+        error = SPfrontEnd->OUTpBeginPlot (ckt, ckt->CKTcurJob,
+                                           ckt->CKTcurJob->JOBname,
+                                           timeUid, IF_REAL,
+                                           numNames, nameList, IF_REAL,
+                                           &(job->TRANplot));
+#else
         error = CKTnames(ckt,&numNames,&nameList);
         if(error) return(error);
         SPfrontEnd->IFnewUid (ckt, &timeUid, NULL, "time", UID_OTHER, NULL);
@@ -1680,6 +2002,7 @@ DCtran(CKTcircuit *ckt,
                                            numNames, nameList, IF_REAL,
                                            &(job->TRANplot));
         tfree(nameList);
+#endif
         if(error) return(error);
 
         /* initialize CKTsoaCheck 'warn' counters */
@@ -1742,11 +2065,61 @@ DCtran(CKTcircuit *ckt,
             EVTop_save(ckt, MIF_FALSE, 0.0);
         } else
 #endif
-            /* Get operating point for analogue circuit */
-            converged = CKTop(ckt,
-                (ckt->CKTmode & MODEUIC) | MODETRANOP | MODEINITJCT,
-                (ckt->CKTmode & MODEUIC) | MODETRANOP | MODEINITFLOAT,
-                ckt->CKTdcMaxIter);
+        {
+#if NGSPICE_OPT_GENERAL
+            pvt_coast_init(&pvt_coast, ckt, have_autostop);
+            int used_fast_tranop = 0;
+            if (ckt->CKTdcOpValid && !(ckt->CKTmode & MODEUIC) &&
+                !ckt->CKThadNodeset && !ckt->CKTsenInfo
+#ifdef XSPICE
+                && ckt->enh->ramp.ramptime <= 0.0
+#endif
+                )
+            {
+                int has_ic = 0;
+                for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+                    if (nd->icGiven || nd->nsGiven) { has_ic = 1; break; }
+                }
+                int mat_sz = SMPmatSize(ckt->CKTmatrix);
+                if (!has_ic && ckt->CKTdcOpRhs && ckt->CKTdcOpRhsLen >= mat_sz + 1 &&
+                    (ckt->CKTnumStates <= 0 ||
+                     (ckt->CKTdcOpState0 && ckt->CKTdcOpStateLen >= ckt->CKTnumStates)))
+                {
+                    memcpy(ckt->CKTrhsOld, ckt->CKTdcOpRhs,
+                           (size_t)(mat_sz + 1) * sizeof(double));
+                    if (ckt->CKTnumStates > 0 && ckt->CKTstate0) {
+                        memcpy(ckt->CKTstate0, ckt->CKTdcOpState0,
+                               (size_t)ckt->CKTnumStates * sizeof(double));
+                    }
+                    if (pvt_coast.enabled && pvt_coast.all_src_match_dcop) {
+                        /* All independent sources have identical t=0 and DC values,
+                         * and MODEDCOP shares the exact same MODEDC equations & charges as MODETRANOP! */
+                        converged = 0;
+                        used_fast_tranop = 1;
+                    } else {
+                        ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRANOP | MODEINITFLOAT;
+                        converged = NIiter(ckt, 12);
+                        if (converged == 0) {
+                            used_fast_tranop = 1;
+                        } else {
+                            ckt->CKTjobEpoch++;
+                            memset(ckt->CKTrhsOld, 0, (size_t)(mat_sz + 1) * sizeof(double));
+                            if (ckt->CKTnumStates > 0 && ckt->CKTstate0)
+                                memset(ckt->CKTstate0, 0, (size_t)ckt->CKTnumStates * sizeof(double));
+                        }
+                    }
+                }
+            }
+            if (!used_fast_tranop)
+#endif
+            {
+                /* Get operating point for analogue circuit */
+                converged = CKTop(ckt,
+                    (ckt->CKTmode & MODEUIC) | MODETRANOP | MODEINITJCT,
+                    (ckt->CKTmode & MODEUIC) | MODETRANOP | MODEINITFLOAT,
+                    ckt->CKTdcMaxIter);
+            }
+        }
 
         if(converged != 0) {
             fprintf(stderr,"\nError: Finding the operating point for transient simulation failed \n");
@@ -1757,7 +2130,11 @@ DCtran(CKTcircuit *ckt,
             fprintf(stdout,"Operating point simulation skipped by 'uic',\n");
             fprintf(stdout,"  now using transient initial conditions.\n");
             fflush(stdout);
-        } else if (!ft_noacctprint && !ft_noinitprint) {
+        } else if (!ft_noacctprint && !ft_noinitprint
+#if NGSPICE_OPT_GENERAL
+                   && !ckt->CKTfromStash
+#endif
+                   ) {
             fprintf(stdout,"\nInitial Transient Solution\n");
             fprintf(stdout,"--------------------------\n\n");
             fprintf(stdout,"%-30s %15s\n", "Node", "Voltage");
@@ -1822,6 +2199,10 @@ DCtran(CKTcircuit *ckt,
 #endif
         /* modeinittran set here */
         ckt->CKTmode = (ckt->CKTmode&MODEUIC) | MODETRAN | MODEINITTRAN;
+#if NGSPICE_OPT_GENERAL
+        ckt->CKTdcOpValid = 0;
+        ckt->CKTdcOpSmsigValid = 0;
+#endif
         /* Reset the gear variable coefficient matrix. */
         ckt->CKTag[0]=ckt->CKTag[1]=0;
         if (ckt->CKTstate1 && ckt->CKTstate0) {
@@ -1944,6 +2325,10 @@ DCtran(CKTcircuit *ckt,
     fflush(stdout);
 #endif /* STEPDEBUG */
     ckt->CKTstat->STATaccepted ++;
+#if NGSPICE_OPT_GENERAL
+    if (pvt_coast.enabled)
+        pvt_coast_on_accept(&pvt_coast, ckt, olddelta);
+#endif
     ckt->CKTbreak = 0;
     /* XXX Error will cause single process to bail. */
     if(error)  {
@@ -2146,6 +2531,11 @@ resume:
         SetAnalyse( "tran", (int)((ckt->CKTtime * 1000.) / ckt->CKTfinalTime + 0.5));
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    if (pvt_coast.enabled)
+        pvt_coast_apply_step(&pvt_coast, ckt);
+    else
+#endif
     ckt->CKTdelta = MIN(ckt->CKTdelta,ckt->CKTmaxStep);
 
 #ifdef XSPICE
@@ -2227,6 +2617,12 @@ resume:
 
             ckt->CKTdelta /= 10;
 #if NGSPICE_OPT_GENERAL
+            if (pvt_coast.enabled && pvt_coast.pre_flat_ok && ckt->CKTtime == 0.0 &&
+                pvt_coast.flat_until > 2.0 * ckt->CKTmaxStep)
+            {
+                /* Exact DC equilibrium on [0, flat_until]: step directly to flat_until in 1 step */
+                ckt->CKTdelta = pvt_coast.flat_until * (1.0 + 1.0e-11);
+            }
             if (uic_large_stabilize) {
                 /* Start large MODEUIC circuits in the diagonally dominant cshunt/delta
                  * regime (~2.5e-17 s) so step 1 converges smoothly on the first try

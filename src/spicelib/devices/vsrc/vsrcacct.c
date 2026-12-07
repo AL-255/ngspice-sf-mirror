@@ -38,6 +38,13 @@ VSRCaccept(CKTcircuit *ckt, GENmodel *inModel)
                 /* not transient, so shouldn't be here */
                 return(OK);
             } else {
+#if NGSPICE_OPT_GENERAL
+                if (here->VSRCjobEpoch != ckt->CKTjobEpoch) {
+                    here->VSRCbreak_time = -1.0;
+                    here->VSRCrBreakpt = 0;
+                    here->VSRCjobEpoch = ckt->CKTjobEpoch;
+                }
+#endif
                 /* use the transient functions */
                 switch(here->VSRCfunctionType) {
 

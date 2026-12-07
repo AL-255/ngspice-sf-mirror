@@ -9,6 +9,7 @@ Modified: 2000 AlansFixes
  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/gendefs.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/cpdefs.h"
@@ -1281,6 +1282,185 @@ if_set_binned_model(CKTcircuit *ckt, char *devname, char *param, struct dvec *va
 }
 
 
+#if NGSPICE_OPT_GENERAL
+extern int ng_cmd_fast_clean;
+
+static bool
+alter_parse_pure_double(const char *s, double *out)
+{
+    if (!s || !*s)
+        return FALSE;
+    char *endp = NULL;
+    double v = strtod(s, &endp);
+    if (endp == s || *endp != '\0')
+        return FALSE;
+    *out = v;
+    return TRUE;
+}
+
+/*
+ * Zero-allocation fast-path for numeric device 'alter' commands:
+ *   alter <dev> = <float>
+ *   alter @<dev>[<param>] = <float>
+ *   alter @<dev>[<param>] = [ <float> ... ]
+ * Falls back untouched to com_alter_common for models, geometry w/l rebinning,
+ * wildcards, SPICE suffix expressions, or vector expressions.
+ */
+static bool
+try_fast_numeric_alter(wordlist *wl, int do_model)
+{
+    if (do_model || !wl || !wl->wl_word || !ft_curckt || !ft_curckt->ci_ckt)
+        return FALSE;
+
+    const char *lhs = wl->wl_word;
+    const wordlist *rhs_wl = NULL;
+    size_t lhs_len = 0;
+
+    const char *eq_in_lhs = strchr(lhs, '=');
+    if (eq_in_lhs) {
+        if (eq_in_lhs == lhs)
+            return FALSE;
+        lhs_len = (size_t)(eq_in_lhs - lhs);
+        if (eq_in_lhs[1] != '\0') {
+            /* Single token 'dev=val' */
+            if (wl->wl_next != NULL)
+                return FALSE;
+            double single_val;
+            if (!alter_parse_pure_double(eq_in_lhs + 1, &single_val))
+                return FALSE;
+            char lhs_buf[128];
+            if (lhs_len >= sizeof(lhs_buf))
+                return FALSE;
+            memcpy(lhs_buf, lhs, lhs_len);
+            lhs_buf[lhs_len] = '\0';
+
+            char *dev_s = lhs_buf;
+            char *param_s = NULL;
+            if (*dev_s == '@' || *dev_s == '#') {
+                dev_s++;
+                char *lb = strchr(dev_s, '[');
+                if (!lb)
+                    return FALSE;
+                *lb++ = '\0';
+                char *rb = strchr(lb, ']');
+                if (!rb || rb[1] != '\0')
+                    return FALSE;
+                *rb = '\0';
+                param_s = lb;
+            }
+            if (!*dev_s || strpbrk(dev_s, "*?["))
+                return FALSE;
+            strtolower(dev_s);
+            if (param_s) {
+                strtolower(param_s);
+                if (dev_s[0] == 'm' && (eq(param_s, "w") || eq(param_s, "l")))
+                    return FALSE;
+            }
+            struct dvec stack_dv;
+            ZERO(&stack_dv, struct dvec);
+            stack_dv.v_name = "real";
+            stack_dv.v_type = SV_NOTYPE;
+            stack_dv.v_flags = VF_REAL;
+            stack_dv.v_length = 1;
+            stack_dv.v_alloc_length = 1;
+            stack_dv.v_numdims = 1;
+            stack_dv.v_dims[0] = 1;
+            stack_dv.v_realdata = &single_val;
+            if_setparam(ft_curckt->ci_ckt, &dev_s, param_s, &stack_dv, 0);
+            ng_cmd_fast_clean = 1;
+            return TRUE;
+        }
+        rhs_wl = wl->wl_next;
+    } else {
+        if (!wl->wl_next || !wl->wl_next->wl_word)
+            return FALSE;
+        const char *w1 = wl->wl_next->wl_word;
+        if (w1[0] != '=')
+            return FALSE;
+        lhs_len = strlen(lhs);
+        if (w1[1] == '\0') {
+            rhs_wl = wl->wl_next->wl_next;
+        } else {
+            return FALSE;
+        }
+    }
+
+    if (!rhs_wl || !rhs_wl->wl_word || lhs_len == 0 || lhs_len >= 128)
+        return FALSE;
+
+    char lhs_buf[128];
+    memcpy(lhs_buf, lhs, lhs_len);
+    lhs_buf[lhs_len] = '\0';
+
+    char *dev_s = lhs_buf;
+    char *param_s = NULL;
+    if (*dev_s == '@' || *dev_s == '#') {
+        dev_s++;
+        char *lb = strchr(dev_s, '[');
+        if (!lb)
+            return FALSE;
+        *lb++ = '\0';
+        char *rb = strchr(lb, ']');
+        if (!rb || rb[1] != '\0')
+            return FALSE;
+        *rb = '\0';
+        param_s = lb;
+    }
+    if (!*dev_s || strpbrk(dev_s, "*?["))
+        return FALSE;
+    strtolower(dev_s);
+    if (param_s) {
+        strtolower(param_s);
+        if (dev_s[0] == 'm' && (eq(param_s, "w") || eq(param_s, "l")))
+            return FALSE;
+    }
+
+    double vals[32];
+    int nvals = 0;
+    if (rhs_wl->wl_word[0] == '[' && rhs_wl->wl_word[1] == '\0') {
+        const wordlist *cur = rhs_wl->wl_next;
+        bool closed = FALSE;
+        for (; cur; cur = cur->wl_next) {
+            const char *tok = cur->wl_word;
+            if (!tok)
+                return FALSE;
+            if (tok[0] == ']' && tok[1] == '\0') {
+                if (cur->wl_next != NULL)
+                    return FALSE;
+                closed = TRUE;
+                break;
+            }
+            if (nvals >= 32 || !alter_parse_pure_double(tok, &vals[nvals]))
+                return FALSE;
+            nvals++;
+        }
+        if (!closed || nvals < 1)
+            return FALSE;
+    } else {
+        if (rhs_wl->wl_next != NULL)
+            return FALSE;
+        if (!alter_parse_pure_double(rhs_wl->wl_word, &vals[0]))
+            return FALSE;
+        nvals = 1;
+    }
+
+    struct dvec stack_dv;
+    ZERO(&stack_dv, struct dvec);
+    stack_dv.v_name = "real";
+    stack_dv.v_type = SV_NOTYPE;
+    stack_dv.v_flags = VF_REAL;
+    stack_dv.v_length = nvals;
+    stack_dv.v_alloc_length = nvals;
+    stack_dv.v_numdims = 1;
+    stack_dv.v_dims[0] = nvals;
+    stack_dv.v_realdata = vals;
+
+    if_setparam(ft_curckt->ci_ckt, &dev_s, param_s, &stack_dv, 0);
+    ng_cmd_fast_clean = 1;
+    return TRUE;
+}
+#endif
+
 static void
 com_alter_common(wordlist *wl, int do_model)
 {
@@ -1296,6 +1476,11 @@ com_alter_common(wordlist *wl, int do_model)
         fprintf(cp_err, "Error: no circuit loaded\n");
         return;
     }
+
+#if NGSPICE_OPT_GENERAL
+    if (try_fast_numeric_alter(wl, do_model))
+        return;
+#endif
 
     /*
      * when the assignment operator '=' is embedded in a wl_word
