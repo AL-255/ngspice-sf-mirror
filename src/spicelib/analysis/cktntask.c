@@ -147,7 +147,12 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
         tsk->TSKkluMemGrowFactor = 1.2 ;
 #endif
 #if NGSPICE_OPT_GENERAL
-        tsk->TSKexpFast         = 0;
+        {
+            const char *ef_env = getenv("NGSPICE_EXP_FAST");
+            tsk->TSKexpFast = (ef_env && ef_env[0] != '\0') ? atoi(ef_env) : 0;
+            if (ckt)
+                ckt->CKTexpFast = tsk->TSKexpFast;
+        }
 #endif
 
 #if (1) /*CDHW*/
