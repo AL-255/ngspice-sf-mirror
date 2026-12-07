@@ -418,6 +418,16 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             int *hslot_of_inst = (int *)malloc((size_t)count * sizeof(int));
             if (hkeys && hcnt && hm_sum && htt && hslot_of_inst) {
                 for (int idx = 0; idx < count; idx++) hslot_of_inst[idx] = -1;
+                int pex_lut_min_n = 1150;
+                {
+                    const char *e_pl = getenv("NGSPICE_LUT_PEX_MIN_N");
+                    if (e_pl && *e_pl)
+                        pex_lut_min_n = atoi(e_pl);
+                }
+                const int is_sc_lut_skip = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
+                                            ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
+                                            ckt->CKTreltol <= 3.0e-3);
+                const int allow_pex_lut = (!is_sc_lut_skip && ckt->CKTmaxEqNum >= pex_lut_min_n);
                 int hmask = hcap - 1;
                 for (int ei = 0; ei < nElig; ei++) {
                     int idx = eligIdx[ei];
@@ -432,25 +442,26 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     int want_rk = (m->B4P(type) > 0) ? 1 : 2;
                     /* Classify post-PEX 0.28um CMOS inverter pull-up/pull-down FETs (S==B, D!=S) as digital
                      * even when extracted ad/as > 0 or bulk sits on an interior vdd/vss tap island! */
-                    if (instIsDig && ckt->CKTmaxEqNum >= 1150 && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
+                    int is_pex_sb_dig = (ckt->CKTmaxEqNum >= 1150 && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
                         h->B4P(dNode) == h->B4P(dNodePrime) &&
                         h->B4P(sNode) == h->B4P(sNodePrime) &&
                         h->B4P(m) > 0.0 &&
                         h->B4P(drainConductance) == 0.0 && h->B4P(sourceConductance) == 0.0 &&
                         h->B4P(sNodePrime) != h->B4P(dNodePrime) &&
-                        h->B4P(sNodePrime) == bn)
-                    {
+                        h->B4P(sNodePrime) == bn);
+                    if (instIsDig && is_pex_sb_dig) {
                         instIsDig[idx] = 1;
                         nDigInsts++;
                     }
-                    if (bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk)
+                    if ((bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk) && !(allow_pex_lut && is_pex_sb_dig))
                         continue;
                     if (!p_sz || p_sz->B4P(leff) > 0.85e-6 ||
                         h->B4P(dNode) != h->B4P(dNodePrime) ||
                         h->B4P(sNode) != h->B4P(sNodePrime) ||
                         h->B4P(m) <= 0.0 || h->B4P(nf) != 1.0 ||
                         h->B4P(drainConductance) != 0.0 || h->B4P(sourceConductance) != 0.0 ||
-                        fabs(h->B4P(drainArea)) > 1.0e-30 || fabs(h->B4P(sourceArea)) > 1.0e-30 ||
+                        ((fabs(h->B4P(drainArea)) > 1.0e-30 || fabs(h->B4P(sourceArea)) > 1.0e-30) &&
+                         !allow_pex_lut) ||
                         fabs(h->B4P(Aseff) - h->B4P(Adeff)) > 1.0e-26 ||
                         fabs(h->B4P(Pseff) - h->B4P(Pdeff)) > 1.0e-20 ||
                         fabs(h->B4P(SourceSatCurrent) - h->B4P(DrainSatCurrent)) > 1.0e-28 ||
@@ -500,8 +511,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 int *slot_gid = (int *)malloc((size_t)hcap * sizeof(int));
                 if (slot_gid) {
                     for (int s = 0; s < hcap; s++) {
-                        int min_hcnt = htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12 : 32) : 8;
-                        double min_hm = htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12.0 : 32.0) : 12.0;
+                        int min_hcnt = (allow_pex_lut && count < 2048) ? 4 : (htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12 : 32) : 8);
+                        double min_hm = (allow_pex_lut && count < 2048) ? 6.0 : (htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12.0 : 32.0) : 12.0);
                         int ok_geom = (hcnt[s] >= min_hcnt) ||
                                       ((count < 8192 || !htt[s]) && hcnt[s] >= 4 && hm_sum[s] >= min_hm);
                         if (ok_geom && nDigGeoms < 32000)
@@ -3859,7 +3870,7 @@ B4P(evalAvxRangeListEx)(
     const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
-    const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 6 : ((nBlocks > 200) ? 5 : 3));
+    const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200) ? 5 : 3));
 
     int need_aos = B4P(AvxNeedAosSync) || force_aos;
     double vtol = dc_only ? -1.0 : B4P(avxBypassTol)(ckt);

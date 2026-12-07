@@ -311,7 +311,14 @@ CAPaccept(CKTcircuit *ckt, GENmodel *inModel)
             memcpy(head->CAPmrQnode[1], head->CAPmrQnode[0], (size_t)(N + 1) * sizeof(double));
             memcpy(head->CAPmrQnode[2], head->CAPmrQnode[0], (size_t)(N + 1) * sizeof(double));
         }
-        head->CAPmrHistValid = (ckt->CKTexpFast && ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep < 1.0e-8) ? 1 : 0;
+        {
+            static double s_capmr_ms = -1.0;
+            if (s_capmr_ms < 0.0) {
+                const char *ems = getenv("NGSPICE_CAPMR_MAXSTEP");
+                s_capmr_ms = (ems && *ems) ? strtod(ems, NULL) : 2.0e-8;
+            }
+            head->CAPmrHistValid = (ckt->CKTexpFast && ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep < s_capmr_ms) ? 1 : 0;
+        }
         head->CAPcacheValid = 0;
         head->CAPjobEpoch = ckt->CKTjobEpoch;
         if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix)
