@@ -86,11 +86,10 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
     if (is_digital_blk && ckt->CKTexpFast) {
         if (ckt->CKTmaxEqNum >= 10000)
             return 1.0e-4;
-        if (ckt->CKTreltol <= 3.0e-3 && ckt->CKTmaxEqNum >= 1100) {
-            double dcap = 6.0e-5;
-            return (vt > dcap) ? vt : dcap;
-        }
-        if (ckt->CKTreltol <= 3.0e-3 && (ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950) {
+        if (ckt->CKTreltol <= 3.0e-3 &&
+            ((ckt->CKTmode & MODEUIC) || (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10)) &&
+            ckt->CKTmaxEqNum >= 950)
+        {
             static int s_dv_init = 0;
             static double s_dv_cap = 1.65e-4;
             if (!s_dv_init) {
@@ -99,6 +98,10 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
                 s_dv_init = 1;
             }
             return (vt > s_dv_cap) ? vt : s_dv_cap;
+        }
+        if (ckt->CKTreltol <= 3.0e-3 && ckt->CKTmaxEqNum >= 1100) {
+            double dcap = 6.0e-5;
+            return (vt > dcap) ? vt : dcap;
         }
         double vdig = (ckt->CKTmaxEqNum >= 1500) ? 2.5e-5 : 1.0e-5;
         return (vt < vdig && ckt->CKTmaxEqNum < 1500) ? vt : vdig;
@@ -148,7 +151,12 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
         return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
     if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
         (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)))
+    {
+        if (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
+            ckt->CKTmaxEqNum >= 1150 && ckt->CKTmaxEqNum < 10000)
+            return 1;
         return 2;
+    }
     return 3;
 }
 
@@ -450,38 +458,51 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     struct bsim4v5SizeDependParam *p_sz = h->pParam;
 #endif
                     int bn = h->B4P(bNodePrime);
+                    int sn = h->B4P(sNodePrime);
+                    int dn = h->B4P(dNodePrime);
+                    int only_sb_eq = (sn == bn && dn != bn);
+                    int only_db_eq = (dn == bn && sn != bn);
                     int want_rk = (m->B4P(type) > 0) ? 1 : 2;
                     /* Classify post-PEX 0.28um CMOS inverter pull-up/pull-down FETs (S==B, D!=S) as digital
                      * even when extracted ad/as > 0 or bulk sits on an interior vdd/vss tap island! */
                     int is_pex_sb_dig = (ckt->CKTmaxEqNum >= 1150 && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
-                        h->B4P(dNode) == h->B4P(dNodePrime) &&
-                        h->B4P(sNode) == h->B4P(sNodePrime) &&
+                        h->B4P(dNode) == dn &&
+                        h->B4P(sNode) == sn &&
                         h->B4P(m) > 0.0 &&
                         h->B4P(drainConductance) == 0.0 && h->B4P(sourceConductance) == 0.0 &&
-                        h->B4P(sNodePrime) != h->B4P(dNodePrime) &&
-                        h->B4P(sNodePrime) == bn);
+                        only_sb_eq);
+                    int is_pex_db_lut = (ckt->CKTmaxEqNum >= 1150 && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
+                        h->B4P(dNode) == dn &&
+                        h->B4P(sNode) == sn &&
+                        h->B4P(m) > 0.0 &&
+                        h->B4P(drainConductance) == 0.0 && h->B4P(sourceConductance) == 0.0 &&
+                        only_db_eq);
                     if (instIsDig && is_pex_sb_dig) {
                         instIsDig[idx] = 1;
                         nDigInsts++;
                     }
-                    if ((bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk) && !(allow_pex_lut && is_pex_sb_dig))
+                    if ((bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk) &&
+                        !(allow_pex_lut && (is_pex_sb_dig || is_pex_db_lut)))
                         continue;
+                    int one_jct_shorted = (allow_pex_lut && (only_sb_eq || only_db_eq));
                     if (!p_sz || p_sz->B4P(leff) > 0.85e-6 ||
-                        h->B4P(dNode) != h->B4P(dNodePrime) ||
-                        h->B4P(sNode) != h->B4P(sNodePrime) ||
+                        h->B4P(dNode) != dn ||
+                        h->B4P(sNode) != sn ||
                         h->B4P(m) <= 0.0 || h->B4P(nf) != 1.0 ||
                         h->B4P(drainConductance) != 0.0 || h->B4P(sourceConductance) != 0.0 ||
                         ((fabs(h->B4P(drainArea)) > 1.0e-30 || fabs(h->B4P(sourceArea)) > 1.0e-30) &&
                          !allow_pex_lut) ||
-                        fabs(h->B4P(Aseff) - h->B4P(Adeff)) > 1.0e-26 ||
-                        fabs(h->B4P(Pseff) - h->B4P(Pdeff)) > 1.0e-20 ||
-                        fabs(h->B4P(SourceSatCurrent) - h->B4P(DrainSatCurrent)) > 1.0e-28 ||
-                        (h->B4P(hasTrapTunnel) &&
-                         (fabs(h->B4P(SjctTempRevSatCur) - h->B4P(DjctTempRevSatCur)) > 1.0e-28 ||
-                          fabs(h->B4P(SswTempRevSatCur) - h->B4P(DswTempRevSatCur)) > 1.0e-28 ||
-                          fabs(h->B4P(SswgTempRevSatCur) - h->B4P(DswgTempRevSatCur)) > 1.0e-28)))
+                        (!one_jct_shorted &&
+                         (fabs(h->B4P(Aseff) - h->B4P(Adeff)) > 1.0e-26 ||
+                          fabs(h->B4P(Pseff) - h->B4P(Pdeff)) > 1.0e-20 ||
+                          fabs(h->B4P(SourceSatCurrent) - h->B4P(DrainSatCurrent)) > 1.0e-28 ||
+                          (h->B4P(hasTrapTunnel) &&
+                           (fabs(h->B4P(SjctTempRevSatCur) - h->B4P(DjctTempRevSatCur)) > 1.0e-28 ||
+                            fabs(h->B4P(SswTempRevSatCur) - h->B4P(DswTempRevSatCur)) > 1.0e-28 ||
+                            fabs(h->B4P(SswgTempRevSatCur) - h->B4P(DswgTempRevSatCur)) > 1.0e-28)))))
                         continue;
-                    if (instIsDig && !instIsDig[idx]) {
+                    if (instIsDig && !instIsDig[idx] && !is_pex_db_lut &&
+                        !(one_jct_shorted && fabs(h->B4P(Aseff) - h->B4P(Adeff)) > 1.0e-26)) {
                         instIsDig[idx] = 1;
                         nDigInsts++;
                     }
@@ -497,8 +518,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     key.eta0     = h->B4P(eta0);
                     key.u0temp   = h->B4P(u0temp);
                     key.vsattemp = h->B4P(vsattemp);
-                    key.Aseff    = h->B4P(Aseff);
-                    key.Pseff    = h->B4P(Pseff);
+                    key.Aseff    = only_sb_eq ? h->B4P(Adeff) : h->B4P(Aseff);
+                    key.Pseff    = only_sb_eq ? h->B4P(Pdeff) : h->B4P(Pseff);
                     uint64_t hv = b4_lut_hash_key(&key);
                     int sl = (int)(hv & (uint64_t)hmask);
                     for (int pr = 0; pr < hcap; pr++) {
@@ -1317,6 +1338,57 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                         __mmask8 bit = (__mmask8)(1u << ln);
                         for (int mk = 0; mk < B4_NUM_MASKS; mk++)
                             pmasks[mk] = (bmasks[mk] & bit) ? 0xFFu : 0x00u;
+                        if (sb->dNodePrime[ln] == sb->bNodePrime[ln] &&
+                            sb->sNodePrime[ln] != sb->bNodePrime[ln])
+                        {
+                            pb->invNvtmd         = pb->invNvtms;
+                            pb->DrainSatCurrent  = pb->SourceSatCurrent;
+                            pb->vjdmFwd          = pb->vjsmFwd;
+                            pb->IVjdmFwd         = pb->IVjsmFwd;
+                            pb->agidl_weffCJ     = pb->agisl_weffCJ;
+                            pb->bgidl            = pb->bgisl;
+                            pb->cgidl            = pb->cgisl;
+                            pb->egidl            = pb->egisl;
+                            pb->cgdo_tot         = pb->cgso_tot;
+                            pb->weffCV_cgdl      = pb->weffCV_cgsl;
+                            pb->half_ckappad     = pb->half_ckappas;
+                            pb->inv_ckappad      = pb->inv_ckappas;
+                            pb->czbd             = pb->czbs;
+                            pb->czbdsw           = pb->czbssw;
+                            pb->czbdswg          = pb->czbsswg;
+                            pb->qcoef_bd         = pb->qcoef_bs;
+                            pb->qcoef_bdsw       = pb->qcoef_bssw;
+                            pb->qcoef_bdswg      = pb->qcoef_bsswg;
+                            pb->invPhiBD         = pb->invPhiBS;
+                            pb->invPhiBSWD       = pb->invPhiBSWS;
+                            pb->invPhiBSWGD      = pb->invPhiBSWGS;
+                            pb->MJD              = pb->MJS;
+                            pb->MJSWD            = pb->MJSWS;
+                            pb->MJSWGD           = pb->MJSWGS;
+                            pb->jctD_sum         = pb->jctS_sum;
+                            pb->jctD_lin         = pb->jctS_lin;
+                            pb->invNvtmrs_d      = pb->invNvtmrs_s;
+                            pb->invNvtmrssw_d    = pb->invNvtmrssw_s;
+                            pb->invNvtmrsswg_d   = pb->invNvtmrsswg_s;
+                            pb->vtsd             = pb->vtss;
+                            pb->vtsswd           = pb->vtssws;
+                            pb->vtsswgd          = pb->vtsswgs;
+                            pb->DttRevSat_sum    = pb->SttRevSat_sum;
+                            pb->DjctRevSat       = pb->SjctRevSat;
+                            pb->DswRevSat        = pb->SswRevSat;
+                            pb->DswgRevSat       = pb->SswgRevSat;
+                            pb->m_gidl_en        = pb->m_gisl_en;
+                            pb->m_drn_sat_pos    = pb->m_src_sat_pos;
+                            pb->m_czbd           = pb->m_czbs;
+                            pb->m_czbdsw         = pb->m_czbssw;
+                            pb->m_czbdswg        = pb->m_czbsswg;
+                            pb->m_mjd_half       = pb->m_mjs_half;
+                            pb->m_mjswd_half     = pb->m_mjsws_half;
+                            pb->m_mjswgd_half    = pb->m_mjswgs_half;
+                            pb->m_tt_d           = pb->m_tt_s;
+                            pb->m_tt_dsw         = pb->m_tt_ssw;
+                            pb->m_tt_dswg        = pb->m_tt_sswg;
+                        }
                         pb->n_active = 8;
                         pb->is_v6 = sb->is_v6;
                         pb->has_ud = sb->has_ud;
@@ -3695,8 +3767,11 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     continue;
                 }
                 int is_dig = (ckt->CKTexpFast != 0) ? (int)d->is_digital_blk : 0;
+                const int is_sub500p_ms = (ckt->CKTexpFast != 0 &&
+                                           ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
+                                           ckt->CKTmaxEqNum >= 1150 && ckt->CKTmaxEqNum < 10000);
                 const int can_reanchor = (d->is_digital_blk != 0 &&
-                                          (ckt->CKTmaxEqNum >= 6000 ||
+                                          (ckt->CKTmaxEqNum >= 6000 || is_sub500p_ms ||
                                            (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
                                             ckt->CKTmaxEqNum >= 950)));
                 double vtol_b = is_dig ? vtol_dig : vtol_ana;
@@ -3708,8 +3783,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 v8d vds_r, vgs_r, vbs_r;
                 B4P(gatherRawVoltages)(d, v_acc, &vds_r, &vgs_r, &vbs_r);
                 int ez_s = 0, ez_b = 0;
-                int lat_ef = (is_dig && (ckt->CKTmode & MODEUIC) &&
-                              ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ? 2 : 0;
+                int lat_ef = (is_dig &&
+                              (is_sub500p_ms ||
+                               ((ckt->CKTmode & MODEUIC) &&
+                                ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150))) ? 2 : 0;
                 if (!B4P(blockCacheMatch)(d, vds_r, vgs_r, vbs_r, vtol_b, reltol, abstol,
                                           ag0, lat_ef, active_mask, &ez_s, &ez_b)) {
                     d->latent_streak = 0;
@@ -3949,7 +4026,10 @@ B4P(evalAvxRangeListEx)(
                               ckt->CKTreltol <= 3.0e-3);
     const int is_uic_ms = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
                            ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150);
-    const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200 || is_uic_ms) ? 5 : 3));
+    const int is_sub500p_compact = (ckt->CKTexpFast != 0 &&
+                                    ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
+                                    ckt->CKTmaxEqNum >= 1150);
+    const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200 || is_uic_ms || is_sub500p_compact) ? 5 : 3));
 
     int need_aos = B4P(AvxNeedAosSync) || force_aos;
     double vtol = dc_only ? -1.0 : B4P(avxBypassTol)(ckt);

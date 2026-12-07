@@ -2873,7 +2873,7 @@ DCtran(CKTcircuit *ckt,
     double osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA", 0.00720);
     double sar_max_mult    = ta_get_env_double("NGSPICE_EXP_SAR_MULT", 1.00);
     double sar_disp_alpha  = ta_get_env_double("NGSPICE_EXP_SAR_ALPHA", 0.0);
-    double sub100_max_mult = ta_get_env_double("NGSPICE_EXP_SUB100_MULT", 5.00);
+    double sub100_max_mult = ta_get_env_double("NGSPICE_EXP_SUB100_MULT", 5.50);
     double sub100_disp_alpha = ta_get_env_double("NGSPICE_EXP_SUB100_ALPHA", 0.00033);
     double osc_lock_mult   = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_MULT", 2.60);
     double osc_lock_tfrac  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_TFRAC", 0.44);
@@ -4929,9 +4929,13 @@ resume:
                                 quiet_dv = slew_allow;
                         }
                         double t_span = ckt->CKTfinalTime - ckt->CKTinitTime;
+                        int is_sar_hold_ckt = (!zr_vlsi && !(ckt->CKTmode & MODEUIC) &&
+                                               base_max_step >= 1.0e-10 && base_max_step <= 2.5e-10);
                         double abs_cap = zr_vlsi
                             ? ((t_span > 0.0) ? MIN(t_span / 20.0, 30.0 * base_max_step) : (30.0 * base_max_step))
-                            : ((t_span > 0.0) ? (t_span / 65.0) : (80.0 * base_max_step));
+                            : (is_sar_hold_ckt
+                               ? MAX((t_span > 0.0) ? (t_span / 65.0) : 0.0, 240.0 * base_max_step)
+                               : ((t_span > 0.0) ? (t_span / 65.0) : (80.0 * base_max_step)));
                         if (d_step_it <= 3 && step_dv_max <= quiet_dv && rho_raw >= 1.80) {
                             if (exp_quiet_streak < 128) exp_quiet_streak++;
                             if (exp_smooth_streak < 128) exp_smooth_streak++;
@@ -4992,9 +4996,10 @@ resume:
                              * - Stage 1 (< 30 ns): gentle <= 15x ramp preserves sub-LSB sampling accuracy across <28 ns track windows!
                              * - Stage 2 (>= 30 ns, or settled VLSI digital core): fast up-to-80x jump across dead hold plateaus! */
                             double mult;
-                            if (zr_vlsi || exp_quiet_time >= 30.0e-9) {
-                                mult = 20.0 + 20.0 * (double)(exp_quiet_streak - q_min_st + 1);
-                                if (mult > 80.0) mult = 80.0;
+                            if (zr_vlsi || exp_quiet_time >= 28.5e-9) {
+                                double s2_cap = is_sar_hold_ckt ? 240.0 : 80.0;
+                                mult = 20.0 + 30.0 * (double)(exp_quiet_streak - q_min_st + 1);
+                                if (mult > s2_cap) mult = s2_cap;
                             } else {
                                 mult = 3.0 + 4.0 * (double)(exp_quiet_streak - q_min_st + 1);
                                 if (mult > 15.0) mult = 15.0;

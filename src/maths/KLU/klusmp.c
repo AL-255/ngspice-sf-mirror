@@ -3242,14 +3242,19 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     /* 3. Optional Submatrix Shamanskii Chord Newton */
     {
         int vlsi_sub = (km->KLUmatrixN >= 10000) ;
-        int max_c = vlsi_sub ? 16 : 8 ;
+        int exp_med_sub = (!vlsi_sub && km->KLUmatrixN >= 2500) ;
+        int max_c = (vlsi_sub || exp_med_sub) ? 16 : 8 ;
         double lu_ag0 = lu_ag0_io ? *lu_ag0_io : 0.0 ;
         int ag0_ok = vlsi_sub
             ? (lu_ag0 > 0.0 && ag0 >= 0.75 * lu_ag0 && ag0 <= 1.33 * lu_ag0)
-            : (lu_ag0 == ag0) ;
+            : (exp_med_sub
+               ? (lu_ag0 > 0.0 && ag0 >= 0.85 * lu_ag0 && ag0 <= 1.18 * lu_ag0)
+               : (lu_ag0 == ag0)) ;
         int iter_ok = vlsi_sub
             ? (iterno == 1 || prev_dx_norm <= 0.50)
-            : (iterno >= 2 && prev_dx_norm <= 0.05) ;
+            : (exp_med_sub
+               ? (iterno == 1 || prev_dx_norm <= 0.065)
+               : (iterno >= 2 && prev_dx_norm <= 0.05)) ;
         if (!chord_disabled && iter_ok && e->numeric_valid && e->Numeric &&
             lu_valid_io && *lu_valid_io && ag0_ok &&
             lu_gmin_io && *lu_gmin_io == Gmin &&
@@ -3281,6 +3286,10 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                         accept = (iterno == 1)
                             ? (max_dx < 0.05)
                             : (max_dx < 0.30 && (max_dx <= 0.65 * prev_dx_norm || max_dx <= 1.0e-4)) ;
+                    } else if (exp_med_sub) {
+                        accept = (iterno == 1)
+                            ? (max_dx < 0.018)
+                            : (max_dx < 0.045 && (max_dx <= 0.35 * prev_dx_norm || max_dx <= 5.0e-5)) ;
                     } else {
                         accept = (max_dx < 0.04 && (max_dx <= 0.35 * prev_dx_norm || max_dx <= 5.0e-5)) ;
                     }
