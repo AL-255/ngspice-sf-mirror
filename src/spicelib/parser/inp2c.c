@@ -48,6 +48,76 @@ void INP2C(CKTcircuit *ckt, INPtables * tab, struct card *current)
             return;
         }
     }
+
+    /* Zero-malloc fast path for plain numeric capacitors: Cname <n1> <n2> <val> [m=<mval>] */
+    if (!newcompat.lt) {
+        char *fline = current->line;
+        const char *t_name, *t_n1, *t_n2;
+        size_t l_name, l_n1, l_n2;
+        if (INPgetNetTokSlice(&fline, &t_name, &l_name, 1) == 0 && l_name > 0 && *fline != '\0' &&
+            INPgetNetTokSlice(&fline, &t_n1, &l_n1, 1) == 0 && l_n1 > 0 && *fline != '\0' &&
+            INPgetNetTokSlice(&fline, &t_n2, &l_n2, 1) == 0 && l_n2 > 0 && *fline != '\0')
+        {
+            while (*fline == ' ' || *fline == '\t')
+                fline++;
+            if ((*fline >= '0' && *fline <= '9') || *fline == '.' || *fline == '+' || *fline == '-') {
+                int ferr = 0;
+                double fval = INPevaluate(&fline, &ferr, 0);
+                if (ferr == 0) {
+                    while ((*fline >= 'a' && *fline <= 'z') || (*fline >= 'A' && *fline <= 'Z'))
+                        fline++;
+                    while (*fline == ' ' || *fline == '\t')
+                        fline++;
+                    int has_m = 0;
+                    double mval = 1.0;
+                    if ((*fline == 'm' || *fline == 'M') &&
+                        (fline[1] == '=' || fline[1] == ' ' || fline[1] == '\t'))
+                    {
+                        char *mp = fline + 1;
+                        while (*mp == ' ' || *mp == '\t') mp++;
+                        if (*mp == '=') {
+                            mp++;
+                            while (*mp == ' ' || *mp == '\t') mp++;
+                            int merr = 0;
+                            mval = INPevaluate(&mp, &merr, 0);
+                            if (merr == 0) {
+                                while ((*mp >= 'a' && *mp <= 'z') || (*mp >= 'A' && *mp <= 'Z'))
+                                    mp++;
+                                has_m = 1;
+                                fline = mp;
+                            }
+                        }
+                    }
+                    while (*fline == ' ' || *fline == '\t' || *fline == '\r' || *fline == '\n')
+                        fline++;
+                    if (*fline == '\0' || *fline == ';' || *fline == '$') {
+                        name = NULL;
+                        INPinsertSlice(t_name, l_name, tab, &name);
+                        INPtermInsertSlice(ckt, t_n1, l_n1, tab, &node1, NULL);
+                        INPtermInsertSlice(ckt, t_n2, l_n2, tab, &node2, NULL);
+                        type = mytype;
+                        if (!tab->defCmod) {
+                            IFnewUid(ckt, &uid, NULL, "C", UID_MODEL, NULL);
+                            IFC(newModel, (ckt, type, &(tab->defCmod), uid));
+                        }
+                        IFC(newInstance, (ckt, tab->defCmod, &fast, name));
+                        if (fast && fast->GENmodPtr) {
+                            ptemp.rValue = fval;
+                            (void)ft_sim->setInstanceParm(ckt, fast, 1 /* CAP_CAP */, &ptemp, NULL);
+                            if (has_m) {
+                                ptemp.rValue = mval;
+                                (void)ft_sim->setInstanceParm(ckt, fast, 11 /* CAP_M */, &ptemp, NULL);
+                            }
+                            IFC(bindNode, (ckt, fast, 1, node1));
+                            IFC(bindNode, (ckt, fast, 2, node2));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     line = current->line;
 
     INPgetNetTok(&line, &name, 1);			/* Cname */

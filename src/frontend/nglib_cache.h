@@ -292,7 +292,196 @@ nglib_expr_is_zero_prod(const char *s, const char *e,
     return 0;
 }
 
-/* Fold {expr * Z} -> 0 and {1 +- expr * Z} -> 1 inside a single card line */
+/* Check if [s, e) is a pure '*' / '/' term containing an unshadowed zero param in a numerator factor */
+static int
+nglib_term_has_zero_num_factor(const char *s, const char *e,
+                               char **zeros, int nzeros,
+                               char **shadow, int nshadow)
+{
+    while (s < e && isspace((unsigned char)*s)) s++;
+    while (e > s && isspace((unsigned char)e[-1])) e--;
+    if (s >= e) return 0;
+
+    int depth = 0;
+    int has_mul_or_div = 0;
+    for (const char *p = s; p < e; p++) {
+        char ch = *p;
+        if (ch == '(') {
+            depth++;
+        } else if (ch == ')') {
+            if (depth == 0) return 0;
+            depth--;
+        } else if (depth == 0) {
+            if (ch == '*' || ch == '/') {
+                has_mul_or_div = 1;
+            } else if (ch == '+' || ch == '-') {
+                if (p > s && p[-1] != 'e' && p[-1] != 'E' && p[-1] != '*' && p[-1] != '/')
+                    return 0;
+            } else if (ch == '?' || ch == ':' || ch == '<' || ch == '>' ||
+                       ch == '=' || ch == '!' || ch == '|' || ch == '&' || ch == ',' || ch == '^') {
+                return 0;
+            }
+        }
+    }
+    if (!has_mul_or_div || depth != 0)
+        return 0;
+
+    const char *fs = s;
+    char prev_op = '*';
+    depth = 0;
+    for (const char *p = s; p <= e; p++) {
+        if (p < e && *p == '(') depth++;
+        else if (p < e && *p == ')') { if (depth > 0) depth--; }
+        else if (p == e || (depth == 0 && (*p == '*' || *p == '/'))) {
+            if (prev_op == '*') {
+                const char *a = fs, *b = p;
+                while (a < b && isspace((unsigned char)*a)) a++;
+                while (b > a && isspace((unsigned char)b[-1])) b--;
+                if (a < b && (*a == '+' || *a == '-')) {
+                    a++;
+                    while (a < b && isspace((unsigned char)*a)) a++;
+                }
+                size_t flen = (size_t)(b - a);
+                if (flen > 0) {
+                    int is_z = 0;
+                    for (int zi = 0; zi < nzeros; zi++) {
+                        if (strlen(zeros[zi]) == flen && memcmp(zeros[zi], a, flen) == 0) {
+                            is_z = 1;
+                            break;
+                        }
+                    }
+                    if (is_z) {
+                        int is_sh = 0;
+                        for (int si = 0; si < nshadow; si++) {
+                            if (strlen(shadow[si]) == flen && memcmp(shadow[si], a, flen) == 0) {
+                                is_sh = 1;
+                                break;
+                            }
+                        }
+                        if (!is_sh)
+                            return 1;
+                    }
+                }
+            }
+            if (p < e)
+                prev_op = *p;
+            fs = p + 1;
+        }
+    }
+    return 0;
+}
+
+/* Recursively prune additive terms (+ term / - term) that have a known-zero numerator factor */
+static char *
+nglib_simplify_zero_subexpr(const char *s, const char *e,
+                            char **zeros, int nzeros,
+                            char **shadow, int nshadow,
+                            int *folded_count)
+{
+    while (s < e && isspace((unsigned char)*s)) s++;
+    while (e > s && isspace((unsigned char)e[-1])) e--;
+    size_t in_len = (size_t)(e - s);
+    if (in_len == 0)
+        return copy("");
+
+    if (nglib_expr_is_zero_prod(s, e, zeros, nzeros, shadow, nshadow) ||
+        nglib_term_has_zero_num_factor(s, e, zeros, nzeros, shadow, nshadow)) {
+        if (folded_count) (*folded_count)++;
+        return copy("0");
+    }
+
+    /* Check top-level operators: reject ternary/comparison/boolean at depth 0 from additive splitting */
+    int depth = 0;
+    int has_top_add = 0;
+    int unsafe_top = 0;
+    for (const char *p = s; p < e; p++) {
+        char ch = *p;
+        if (ch == '(') depth++;
+        else if (ch == ')') { if (depth > 0) depth--; }
+        else if (depth == 0) {
+            if ((ch == '+' || ch == '-') && p > s &&
+                p[-1] != 'e' && p[-1] != 'E' && p[-1] != '*' && p[-1] != '/' && p[-1] != '(') {
+                has_top_add = 1;
+            } else if (ch == '?' || ch == ':' || ch == '<' || ch == '>' ||
+                       ch == '=' || ch == '!' || ch == '|' || ch == '&' || ch == ',') {
+                unsafe_top = 1;
+            }
+        }
+    }
+
+    char *out = TMALLOC(char, in_len * 2 + 16);
+    size_t oi = 0;
+
+    if (!unsafe_top && has_top_add) {
+        /* Split into top-level additive terms and simplify each term */
+        const char *ts = s;
+        char lead_op = 0;
+        depth = 0;
+        for (const char *p = s; p <= e; p++) {
+            int is_split = 0;
+            if (p == e) {
+                is_split = 1;
+            } else if (*p == '(') {
+                depth++;
+            } else if (*p == ')') {
+                if (depth > 0) depth--;
+            } else if (depth == 0 && (*p == '+' || *p == '-') && p > ts &&
+                       p[-1] != 'e' && p[-1] != 'E' && p[-1] != '*' && p[-1] != '/') {
+                is_split = 1;
+            }
+            if (is_split) {
+                char *sub = nglib_simplify_zero_subexpr(ts, p, zeros, nzeros, shadow, nshadow, folded_count);
+                if (lead_op)
+                    out[oi++] = lead_op;
+                size_t slen = strlen(sub);
+                memcpy(out + oi, sub, slen);
+                oi += slen;
+                tfree(sub);
+                if (p < e) {
+                    lead_op = *p;
+                    ts = p + 1;
+                }
+            }
+        }
+        out[oi] = '\0';
+        return out;
+    }
+
+    /* No top-level additive split: recurse into any parenthesized (...) sub-expressions */
+    const char *p = s;
+    while (p < e) {
+        if (*p == '(') {
+            /* Check if preceded by identifier char (function call like abs(...) or sqrt(...)): still safe to simplify args if no comma, nglib_simplify_zero_subexpr checks unsafe_top for commas! */
+            const char *ps = p + 1;
+            const char *pe = ps;
+            int d = 0;
+            while (pe < e) {
+                if (*pe == '(') d++;
+                else if (*pe == ')') {
+                    if (d == 0) break;
+                    d--;
+                }
+                pe++;
+            }
+            if (pe < e && *pe == ')') {
+                char *inner = nglib_simplify_zero_subexpr(ps, pe, zeros, nzeros, shadow, nshadow, folded_count);
+                out[oi++] = '(';
+                size_t ilen = strlen(inner);
+                memcpy(out + oi, inner, ilen);
+                oi += ilen;
+                out[oi++] = ')';
+                tfree(inner);
+                p = pe + 1;
+                continue;
+            }
+        }
+        out[oi++] = *p++;
+    }
+    out[oi] = '\0';
+    return out;
+}
+
+/* Fold {expr * Z} -> 0, {1 +- expr * Z} -> 1, and prune +0*... sub-terms inside a single card line */
 static char *
 nglib_fold_zero_switches_line(const char *line,
                               char **zeros, int nzeros,
@@ -343,7 +532,8 @@ nglib_fold_zero_switches_line(const char *line,
                     while (q < te && isspace((unsigned char)*q)) q++;
                     if (q < te && (*q == '-' || *q == '+')) {
                         q++;
-                        if (nglib_expr_is_zero_prod(q, te, zeros, nzeros, shadow, nshadow)) {
+                        if (nglib_expr_is_zero_prod(q, te, zeros, nzeros, shadow, nshadow) ||
+                            nglib_term_has_zero_num_factor(q, te, zeros, nzeros, shadow, nshadow)) {
                             out[oi++] = '1';
                             if (folded_count) (*folded_count)++;
                             p = ee + 1;
@@ -351,6 +541,28 @@ nglib_fold_zero_switches_line(const char *line,
                         }
                     }
                 }
+                /* Prune additive zero sub-terms inside complex '...' or {...} expressions (e.g. r_vc1*abs(v(11,21))/r_n) */
+                int sub_folded = 0;
+                char *simp = nglib_simplify_zero_subexpr(ts, te, zeros, nzeros, shadow, nshadow, &sub_folded);
+                if (sub_folded > 0) {
+                    if (folded_count) *folded_count += sub_folded;
+                    size_t slen = strlen(simp);
+                    if (strcmp(simp, "0") == 0) {
+                        out[oi++] = '0';
+                    } else {
+                        /* Ensure output buffer is large enough */
+                        size_t rem = strlen(ee + 1);
+                        out = TREALLOC(char, out, oi + slen + rem + 24);
+                        out[oi++] = open;
+                        memcpy(out + oi, simp, slen);
+                        oi += slen;
+                        out[oi++] = close;
+                    }
+                    tfree(simp);
+                    p = ee + 1;
+                    continue;
+                }
+                tfree(simp);
             }
         }
         out[oi++] = *p++;
@@ -426,6 +638,7 @@ nglib_optimize_subckt_block(struct card *sub_head, struct card *sub_tail,
         if (ciprefix(".param", c->line))
             nglib_parse_param_line(c->line, &locals, &nlocals, &cap_locals);
     }
+    int n_hdr_shadow = nshadow;
     for (int i = 0; i < nlocals; i++) {
         if (nshadow == cap_shadow) {
             cap_shadow = cap_shadow ? cap_shadow * 2 : 32;
@@ -434,23 +647,54 @@ nglib_optimize_subckt_block(struct card *sub_head, struct card *sub_tail,
         shadow[nshadow++] = copy(locals[i].name);
     }
 
+    /* Build effective zero list for this subckt: unshadowed global zeros + non-header literal-0 local .params (e.g. r_vc1=0, r_vc2=0) */
+    char **eff_zeros = TMALLOC(char *, (size_t)(nzeros + nlocals + 1));
+    int n_eff_zeros = 0;
+    for (int zi = 0; zi < nzeros; zi++) {
+        int sh = 0;
+        for (int si = 0; si < nshadow; si++) {
+            if (strcmp(zeros[zi], shadow[si]) == 0) { sh = 1; break; }
+        }
+        if (!sh)
+            eff_zeros[n_eff_zeros++] = zeros[zi];
+    }
+    for (int i = 0; i < nlocals; i++) {
+        if (!nglib_is_literal_zero(locals[i].rhs))
+            continue;
+        int in_hdr = 0;
+        for (int si = 0; si < n_hdr_shadow; si++) {
+            if (strcmp(locals[i].name, shadow[si]) == 0) { in_hdr = 1; break; }
+        }
+        /* Also ensure not assigned multiple times with a non-zero value */
+        int multi = 0;
+        for (int j = 0; j < nlocals; j++) {
+            if (j != i && strcmp(locals[j].name, locals[i].name) == 0 && !nglib_is_literal_zero(locals[j].rhs)) {
+                multi = 1; break;
+            }
+        }
+        if (!in_hdr && !multi)
+            eff_zeros[n_eff_zeros++] = locals[i].name;
+    }
+
+    /* Fold zero-switch expressions inside local .param RHS first */
+    for (int i = 0; i < nlocals; i++) {
+        char *nr = nglib_fold_zero_switches_line(locals[i].rhs, eff_zeros, n_eff_zeros, NULL, 0, folded_exprs);
+        tfree(locals[i].rhs);
+        locals[i].rhs = nr;
+    }
+
     /* Fold zero-switch expressions on all body lines */
     for (struct card *c = sub_head->nextcard; c && c != sub_tail; c = c->nextcard) {
         if (!ciprefix(".param", c->line)) {
-            char *nl = nglib_fold_zero_switches_line(c->line, zeros, nzeros, shadow, nshadow, folded_exprs);
+            char *nl = nglib_fold_zero_switches_line(c->line, eff_zeros, n_eff_zeros, NULL, 0, folded_exprs);
             tfree(c->line);
             c->line = nl;
         }
     }
+    FREE(eff_zeros);
 
     /* Dead local .param elimination */
     if (nlocals > 0) {
-        /* Also fold zero-switches inside local .param RHS */
-        for (int i = 0; i < nlocals; i++) {
-            char *nr = nglib_fold_zero_switches_line(locals[i].rhs, zeros, nzeros, shadow, nshadow, folded_exprs);
-            tfree(locals[i].rhs);
-            locals[i].rhs = nr;
-        }
 
         /* Seed liveness from non-.param body lines */
         for (struct card *c = sub_head->nextcard; c && c != sub_tail; c = c->nextcard) {
@@ -1738,8 +1982,6 @@ inp_optimize_zero_switch_subckts(struct card *working)
 {
     if (!working || ft_ngdebug)
         return;
-    if (!ft_batchmode && cp_getvar("interactive", CP_BOOL, NULL, 0))
-        return;
 
     /* First scan: abort if any .control block uses alterparam/mc_source or any .if exists,
      * and collect top-level (sub_depth == 0) .param assignments in deck order. */
@@ -1800,7 +2042,7 @@ inp_optimize_zero_switch_subckts(struct card *working)
         }
     }
 
-    if (!has_subckt || ngparams == 0) {
+    if (!has_subckt) {
         for (int i = 0; i < ngparams; i++) {
             tfree(gparams[i].name);
             tfree(gparams[i].rhs);
@@ -1833,10 +2075,7 @@ inp_optimize_zero_switch_subckts(struct card *working)
     }
     FREE(gparams);
 
-    if (nzeros == 0)
-        return;
-
-    /* Optimize only top-level .subckt ... .ends blocks whose body references at least one zero param */
+    /* Optimize top-level .subckt ... .ends blocks whose body references a global zero param or defines a local =0 param */
     in_control = 0;
     for (struct card *c = working; c; ) {
         const char *s = c->line;
@@ -1876,6 +2115,9 @@ inp_optimize_zero_switch_subckts(struct card *working)
                             break;
                         continue;
                     }
+                    if (ciprefix(".param", bs) && (strstr(bs, "=0") != NULL || strstr(bs, "= 0") != NULL)) {
+                        mentions_zero = TRUE;
+                    }
                 }
                 if (!mentions_zero) {
                     for (int zi = 0; zi < nzeros; zi++) {
@@ -1899,6 +2141,437 @@ inp_optimize_zero_switch_subckts(struct card *working)
     for (int zi = 0; zi < nzeros; zi++)
         tfree(zeros[zi]);
     FREE(zeros);
+
+    /* Direct 1-MOSFET identity-wrapper pre-inliner (e.g. nfet_03v3, pfet_03v3, nfet_05v0,
+     * pfet_05v0, nfet_06v0, pfet_06v0, nfet_06v0_nvt -> compact single-card M instance):
+     * eliminates tens of thousands of leaf subckt expansions & numparam scopes and strips
+     * default =0 / nf=1 / m=1 / mulu0=1 tokens before INP2M. */
+    {
+        for (struct card *c = working; c; c = c->nextcard) {
+            const char *l = c->line;
+            if (!l || *l == '*' || *l == '\0')
+                continue;
+            if (strstr(l, "@m.") != NULL || strstr(l, "#branch") != NULL ||
+                strstr(l, "savecurrents") != NULL ||
+                strstr(l, "defad") != NULL || strstr(l, "defas") != NULL ||
+                strstr(l, "defpd") != NULL || strstr(l, "defps") != NULL ||
+                strstr(l, "defnrd") != NULL || strstr(l, "defnrs") != NULL)
+                return;
+        }
+
+        enum { MAX_MOS_WRAPPERS = 32, MAX_WRAP_FORMALS = 24 };
+        typedef struct {
+            char  name[64];
+            char  mid[32];
+            char  target_model[64];
+            char  ports[4][32];
+            int   port_map[4];
+            int   n_formals;
+            char  fname[MAX_WRAP_FORMALS][24];
+            char  fdef[MAX_WRAP_FORMALS][40];
+            uint8_t fused[MAX_WRAP_FORMALS];
+            uint8_t invalid;
+            struct card *blk_head;
+            struct card *blk_tail;
+        } MosWrapDef;
+
+        MosWrapDef *wraps = TMALLOC(MosWrapDef, MAX_MOS_WRAPPERS);
+        memset(wraps, 0, sizeof(MosWrapDef) * MAX_MOS_WRAPPERS);
+        int n_wraps = 0;
+
+        in_control = 0;
+        for (struct card *c = working; c; ) {
+            const char *s = c->line;
+            if (!s || *s != '.') { c = c->nextcard; continue; }
+            if (ciprefix(".control", s)) { in_control++; c = c->nextcard; continue; }
+            if (ciprefix(".endc", s)) { if (in_control > 0) in_control--; c = c->nextcard; continue; }
+            if (in_control > 0 || !ciprefix(".subckt", s) || !isspace((unsigned char)s[7])) {
+                c = c->nextcard;
+                continue;
+            }
+
+            struct card *bh = c, *bt = c, *only_card = NULL;
+            int d = 1, body_cnt = 0;
+            while (bt->nextcard && d > 0) {
+                bt = bt->nextcard;
+                const char *bs = bt->line;
+                if (!bs || *bs == '*' || *bs == '\0') continue;
+                if (ciprefix(".subckt", bs)) { d++; body_cnt = 99; continue; }
+                if (ciprefix(".ends", bs)) { d--; if (d == 0) break; continue; }
+                body_cnt++;
+                only_card = bt;
+            }
+            if (d != 0) { c = bt->nextcard; continue; }
+
+            /* Parse header subckt name to invalidate duplicate definitions */
+            const char *p = s + 7;
+            while (*p && isspace((unsigned char)*p)) p++;
+            const char *ns = p;
+            while (*p && !isspace((unsigned char)*p)) p++;
+            size_t nlen = (size_t)(p - ns);
+            if (nlen == 0 || nlen >= 64) { c = bt->nextcard; continue; }
+
+            int dup_idx = -1;
+            for (int wi = 0; wi < n_wraps; wi++) {
+                if (strlen(wraps[wi].name) == nlen && strncasecmp(wraps[wi].name, ns, nlen) == 0) {
+                    wraps[wi].invalid = 1;
+                    dup_idx = wi;
+                    break;
+                }
+            }
+            if (dup_idx >= 0 || body_cnt != 1 || !only_card ||
+                (only_card->line[0] != 'm' && only_card->line[0] != 'M') ||
+                n_wraps >= MAX_MOS_WRAPPERS)
+            {
+                c = bt->nextcard;
+                continue;
+            }
+
+            MosWrapDef cand;
+            memset(&cand, 0, sizeof(cand));
+            memcpy(cand.name, ns, nlen);
+            cand.name[nlen] = '\0';
+            cand.blk_head = bh;
+            cand.blk_tail = bt;
+
+            int hdr_ok = 1;
+            for (int pi = 0; pi < 4; pi++) {
+                while (*p && isspace((unsigned char)*p)) p++;
+                const char *ps = p;
+                while (*p && !isspace((unsigned char)*p)) p++;
+                size_t plen = (size_t)(p - ps);
+                if (plen == 0 || plen >= 32 || memchr(ps, '=', plen) != NULL ||
+                    (plen == 7 && strncasecmp(ps, "params:", 7) == 0))
+                {
+                    hdr_ok = 0;
+                    break;
+                }
+                memcpy(cand.ports[pi], ps, plen);
+                cand.ports[pi][plen] = '\0';
+            }
+
+            while (hdr_ok && *p) {
+                while (*p && isspace((unsigned char)*p)) p++;
+                if (!*p) break;
+                if (ciprefix("params:", p) && (p[7] == '\0' || isspace((unsigned char)p[7]))) {
+                    p += 7;
+                    continue;
+                }
+                const char *ks = p;
+                while (*p && nglib_is_ident_char((unsigned char)*p)) p++;
+                size_t klen = (size_t)(p - ks);
+                while (*p && (*p == ' ' || *p == '\t')) p++;
+                if (klen == 0 || klen >= 24 || *p != '=' || cand.n_formals >= MAX_WRAP_FORMALS) {
+                    hdr_ok = 0;
+                    break;
+                }
+                p++; /* skip '=' */
+                while (*p && (*p == ' ' || *p == '\t')) p++;
+                const char *vs = p;
+                while (*p && !isspace((unsigned char)*p)) p++;
+                size_t vlen = (size_t)(p - vs);
+                if (vlen == 0 || vlen >= 40) { hdr_ok = 0; break; }
+
+                /* Default must be a plain numeric literal */
+                char vtmp[40];
+                memcpy(vtmp, vs, vlen);
+                vtmp[vlen] = '\0';
+                char *endp = NULL;
+                (void)strtod(vtmp, &endp);
+                if (!endp || endp == vtmp) { hdr_ok = 0; break; }
+                for (const char *u = endp; *u; u++) {
+                    if (!isalpha((unsigned char)*u)) { hdr_ok = 0; break; }
+                }
+                if (!hdr_ok) break;
+
+                int fi = cand.n_formals++;
+                memcpy(cand.fname[fi], ks, klen); cand.fname[fi][klen] = '\0';
+                memcpy(cand.fdef[fi], vs, vlen);  cand.fdef[fi][vlen] = '\0';
+            }
+
+            if (!hdr_ok) { c = bt->nextcard; continue; }
+
+            /* Validate single M card inside body */
+            const char *mp = only_card->line;
+            while (*mp && isspace((unsigned char)*mp)) mp++;
+            const char *ms = mp;
+            while (*mp && !isspace((unsigned char)*mp)) mp++;
+            size_t mlen = (size_t)(mp - ms);
+            if (mlen < 1 || mlen >= 32) { c = bt->nextcard; continue; }
+            memcpy(cand.mid, ms, mlen);
+            cand.mid[mlen] = '\0';
+
+            int body_ok = 1;
+            for (int qi = 0; qi < 4; qi++) {
+                while (*mp && isspace((unsigned char)*mp)) mp++;
+                const char *qs = mp;
+                while (*mp && !isspace((unsigned char)*mp)) mp++;
+                size_t qlen = (size_t)(mp - qs);
+                int matched = -1;
+                for (int pi = 0; pi < 4; pi++) {
+                    if (strlen(cand.ports[pi]) == qlen && strncasecmp(cand.ports[pi], qs, qlen) == 0) {
+                        matched = pi;
+                        break;
+                    }
+                }
+                if (matched < 0) { body_ok = 0; break; }
+                cand.port_map[qi] = matched;
+            }
+            if (!body_ok) { c = bt->nextcard; continue; }
+
+            while (*mp && isspace((unsigned char)*mp)) mp++;
+            const char *tms = mp;
+            while (*mp && !isspace((unsigned char)*mp)) mp++;
+            size_t tmlen = (size_t)(mp - tms);
+            if (tmlen == 0 || tmlen >= 64 || memchr(tms, '=', tmlen) != NULL) {
+                c = bt->nextcard;
+                continue;
+            }
+            memcpy(cand.target_model, tms, tmlen);
+            cand.target_model[tmlen] = '\0';
+
+            while (body_ok && *mp) {
+                while (*mp && isspace((unsigned char)*mp)) mp++;
+                if (!*mp) break;
+                const char *ks = mp;
+                while (*mp && nglib_is_ident_char((unsigned char)*mp)) mp++;
+                size_t klen = (size_t)(mp - ks);
+                while (*mp && (*mp == ' ' || *mp == '\t')) mp++;
+                if (klen == 0 || *mp != '=') { body_ok = 0; break; }
+                mp++;
+                while (*mp && (*mp == ' ' || *mp == '\t')) mp++;
+                const char *vs = mp;
+                while (*mp && !isspace((unsigned char)*mp)) mp++;
+                size_t vlen = (size_t)(mp - vs);
+                if (vlen == 0) { body_ok = 0; break; }
+
+                if (klen == vlen && strncasecmp(ks, vs, klen) == 0) {
+                    int fmatch = -1;
+                    for (int fi = 0; fi < cand.n_formals; fi++) {
+                        if (strlen(cand.fname[fi]) == klen && strncasecmp(cand.fname[fi], ks, klen) == 0) {
+                            fmatch = fi;
+                            break;
+                        }
+                    }
+                    if (fmatch < 0) { body_ok = 0; break; }
+                    cand.fused[fmatch] = 1;
+                } else if (((klen == 6 && strncasecmp(ks, "delvto", 6) == 0) ||
+                            (klen == 5 && strncasecmp(ks, "dtemp", 5) == 0)) &&
+                           vlen == 1 && vs[0] == '0') {
+                    /* Exact folded BSIM4 zero default */
+                } else if (klen == 5 && strncasecmp(ks, "mulu0", 5) == 0 &&
+                           vlen == 1 && vs[0] == '1') {
+                    /* Exact folded BSIM4 unity default */
+                } else {
+                    body_ok = 0;
+                    break;
+                }
+            }
+
+            if (body_ok)
+                wraps[n_wraps++] = cand;
+
+            c = bt->nextcard;
+        }
+
+        if (n_wraps > 0) {
+            in_control = 0;
+            for (struct card *c = working; c; c = c->nextcard) {
+                const char *s = c->line;
+                if (!s || *s == '*' || *s == '\0') continue;
+                if (*s == '.') {
+                    if (ciprefix(".control", s)) { in_control++; continue; }
+                    if (ciprefix(".endc", s)) { if (in_control > 0) in_control--; continue; }
+                    /* Skip wrapper subckt definitions themselves */
+                    if (in_control == 0 && ciprefix(".subckt", s)) {
+                        for (int wi = 0; wi < n_wraps; wi++) {
+                            if (wraps[wi].blk_head == c) {
+                                c = wraps[wi].blk_tail;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (in_control > 0 || (*s != 'x' && *s != 'X'))
+                    continue;
+
+                /* Fast pre-parse 6 leading tokens: x<inst> n0 n1 n2 n3 <wname> */
+                const char *p = s;
+                const char *ts[6];
+                size_t tl[6];
+                int tok_ok = 1;
+                for (int ti = 0; ti < 6; ti++) {
+                    while (*p && (*p == ' ' || *p == '\t')) p++;
+                    if (!*p) { tok_ok = 0; break; }
+                    ts[ti] = p;
+                    while (*p && !isspace((unsigned char)*p)) p++;
+                    tl[ti] = (size_t)(p - ts[ti]);
+                    if (ti > 0 && memchr(ts[ti], '=', tl[ti]) != NULL) {
+                        tok_ok = 0;
+                        break;
+                    }
+                }
+                if (!tok_ok) continue;
+
+                const MosWrapDef *W = NULL;
+                for (int wi = 0; wi < n_wraps; wi++) {
+                    if (!wraps[wi].invalid &&
+                        strlen(wraps[wi].name) == tl[5] &&
+                        strncasecmp(wraps[wi].name, ts[5], tl[5]) == 0)
+                    {
+                        W = &wraps[wi];
+                        break;
+                    }
+                }
+                if (!W) continue;
+
+                const char *arg_vs[MAX_WRAP_FORMALS];
+                size_t arg_vl[MAX_WRAP_FORMALS];
+                memset(arg_vs, 0, sizeof(arg_vs));
+                memset(arg_vl, 0, sizeof(arg_vl));
+                const char *extra_m_vs = NULL;
+                size_t extra_m_vl = 0;
+
+                int args_ok = 1;
+                while (*p) {
+                    while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+                    if (!*p) break;
+                    const char *ks = p;
+                    while (*p && nglib_is_ident_char((unsigned char)*p)) p++;
+                    size_t klen = (size_t)(p - ks);
+                    while (*p && (*p == ' ' || *p == '\t')) p++;
+                    if (klen == 0 || *p != '=') { args_ok = 0; break; }
+                    p++;
+                    while (*p && (*p == ' ' || *p == '\t')) p++;
+                    if (!*p) { args_ok = 0; break; }
+
+                    const char *vs = p;
+                    int dp = 0, db = 0;
+                    char iq = 0;
+                    while (*p) {
+                        char ch = *p;
+                        if (iq) { if (ch == iq) iq = 0; p++; continue; }
+                        if (ch == '\'' || ch == '"') { iq = ch; p++; continue; }
+                        if (ch == '{') { db++; p++; continue; }
+                        if (ch == '}') { if (db > 0) db--; p++; continue; }
+                        if (ch == '(') { dp++; p++; continue; }
+                        if (ch == ')') { if (dp > 0) dp--; p++; continue; }
+                        if (dp == 0 && db == 0 && (isspace((unsigned char)ch) || ch == ','))
+                            break;
+                        p++;
+                    }
+                    size_t vlen = (size_t)(p - vs);
+                    if (vlen == 0) { args_ok = 0; break; }
+
+                    int fidx = -1;
+                    for (int fi = 0; fi < W->n_formals; fi++) {
+                        if (strlen(W->fname[fi]) == klen && strncasecmp(W->fname[fi], ks, klen) == 0) {
+                            fidx = fi;
+                            break;
+                        }
+                    }
+                    if (fidx >= 0) {
+                        arg_vs[fidx] = vs;
+                        arg_vl[fidx] = vlen;
+                    } else if (klen == 1 && (ks[0] == 'm' || ks[0] == 'M')) {
+                        extra_m_vs = vs;
+                        extra_m_vl = vlen;
+                    } else {
+                        args_ok = 0;
+                        break;
+                    }
+                }
+                if (!args_ok) continue;
+
+                /* Compute output M card buffer size & emit compact M card */
+                size_t cap_nl = strlen(s) + 128;
+                for (int fi = 0; fi < W->n_formals; fi++)
+                    if (W->fused[fi])
+                        cap_nl += strlen(W->fname[fi]) + strlen(W->fdef[fi]) + 4;
+                char *nl = TMALLOC(char, cap_nl);
+                size_t pos = 0;
+
+                /* m.<xname_without_x>.<mid> (preserves exact natcmp sort order vs subckt.c!) */
+                nl[pos++] = 'm';
+                nl[pos++] = '.';
+                if (tl[0] > 1) {
+                    memcpy(nl + pos, ts[0] + 1, tl[0] - 1);
+                    pos += tl[0] - 1;
+                }
+                nl[pos++] = '.';
+                size_t mid_len = strlen(W->mid);
+                memcpy(nl + pos, W->mid, mid_len);
+                pos += mid_len;
+
+                for (int qi = 0; qi < 4; qi++) {
+                    int pi = W->port_map[qi];
+                    nl[pos++] = ' ';
+                    memcpy(nl + pos, ts[1 + pi], tl[1 + pi]);
+                    pos += tl[1 + pi];
+                }
+                nl[pos++] = ' ';
+                size_t tml = strlen(W->target_model);
+                memcpy(nl + pos, W->target_model, tml);
+                pos += tml;
+
+                for (int fi = 0; fi < W->n_formals; fi++) {
+                    if (!W->fused[fi]) continue;
+                    const char *vs = arg_vs[fi] ? arg_vs[fi] : W->fdef[fi];
+                    size_t vl = arg_vs[fi] ? arg_vl[fi] : strlen(W->fdef[fi]);
+                    const char *fn = W->fname[fi];
+
+                    /* Check exact BSIM4 zero/unity default omission */
+                    int omit = 0;
+                    if (vl > 0 && vl < 32 && vs[0] != '{' && vs[0] != '\'' && vs[0] != '(') {
+                        char vbuf[32];
+                        memcpy(vbuf, vs, vl);
+                        vbuf[vl] = '\0';
+                        char *ep = NULL;
+                        double dv = strtod(vbuf, &ep);
+                        if (ep && ep > vbuf) {
+                            int unit_ok = 1;
+                            for (const char *u = ep; *u; u++)
+                                if (!isalpha((unsigned char)*u)) { unit_ok = 0; break; }
+                            if (unit_ok && dv == 0.0) {
+                                /* Note: as=0, ad=0, ps=0, pd=0, nrd=0, nrs=0, sd=0 MUST NOT be omitted
+                                 * because BSIM4 *Given==FALSE synthesizes geomod/rgeomod/2*dmcg defaults! */
+                                if (strcasecmp(fn, "sa") == 0 || strcasecmp(fn, "sb") == 0 ||
+                                    strcasecmp(fn, "sca") == 0 || strcasecmp(fn, "scb") == 0 ||
+                                    strcasecmp(fn, "scc") == 0 ||
+                                    strcasecmp(fn, "dtemp") == 0 || strcasecmp(fn, "delvto") == 0)
+                                    omit = 1;
+                            } else if (*ep == '\0' && dv == 1.0) {
+                                if (strcasecmp(fn, "nf") == 0 || strcasecmp(fn, "m") == 0 ||
+                                    strcasecmp(fn, "mulu0") == 0)
+                                    omit = 1;
+                            }
+                        }
+                    }
+                    if (omit) continue;
+
+                    size_t fnl = strlen(fn);
+                    nl[pos++] = ' ';
+                    memcpy(nl + pos, fn, fnl); pos += fnl;
+                    nl[pos++] = '=';
+                    memcpy(nl + pos, vs, vl); pos += vl;
+                }
+
+                if (extra_m_vs && extra_m_vl > 0 && !(extra_m_vl == 1 && extra_m_vs[0] == '1')) {
+                    nl[pos++] = ' ';
+                    nl[pos++] = 'm';
+                    nl[pos++] = '=';
+                    memcpy(nl + pos, extra_m_vs, extra_m_vl);
+                    pos += extra_m_vl;
+                }
+
+                nl[pos] = '\0';
+                tfree(c->line);
+                c->line = nl;
+            }
+        }
+        FREE(wraps);
+    }
 }
 
 #endif /* NGSPICE_NGLIB_CACHE_H */
