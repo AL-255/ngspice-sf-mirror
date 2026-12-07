@@ -36,6 +36,22 @@ struct control {
     unsigned char co_has_glob;
     unsigned char co_no_redirect;
     unsigned char co_vlink2_clean;
+    unsigned char co_peep_kind; /* 0=unchecked, 1=op, 2=ac, 3=tran, 255=ineligible */
+    unsigned char co_peep_nlets;
+    unsigned char co_peep_tkind[6];
+    unsigned char co_direct_job_ready;
+    int co_ac_step_type;
+    int co_ac_nsteps;
+    double co_ac_fstart;
+    double co_ac_fstop;
+    double co_tr_tstep;
+    double co_tr_tstop;
+    int co_peep_teq[6];
+    int co_peep_shared_eq;
+    double co_peep_tsign[6];
+    const void *co_peep_ckt;
+    unsigned int co_peep_topo_dirty;
+    struct control *co_peep_after_destroy;
     struct comm *co_fast_com;
 #endif
 };

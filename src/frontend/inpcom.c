@@ -1572,6 +1572,183 @@ void inp_get_w_l_x(struct card* card) {
 
 static int nglib_precompiling = 0;
 
+#if NGSPICE_OPT_GENERAL
+/*
+ * Fast conservative reachability pruning of unused PDK .subckt definitions
+ * at the start of inp_readall(), BEFORE the 30+ full-deck numparam/model/compat
+ * passes and BEFORE inp_rem_unused_models() (so unused binned BSIM4 .model cards
+ * referenced only by unused PDK .subckts are automatically pruned too!).
+ */
+static void
+inp_prune_unreachable_subckts(struct card *deck)
+{
+    if (!deck || !deck->nextcard)
+        return;
+    typedef struct {
+        char name[96];
+        struct card *prev_before;
+        struct card *sub_card;
+        struct card *ends_card;
+        unsigned char used;
+        unsigned char scanned;
+    } SubSpan;
+    SubSpan spans[256];
+    int n_spans = 0;
+    bool safe_to_prune = TRUE;
+    int depth = 0;
+
+    struct card *p_prev = deck;
+    for (struct card *c = deck->nextcard; c; c = c->nextcard) {
+        const char *ls = skip_ws(c->line);
+        if (!*ls || (*ls == '*' && (ls != c->line || ls[1] != '#'))) {
+            if (depth == 0)
+                p_prev = c;
+            continue;
+        }
+        if (prefix("*#", c->line) || ciprefix(".control", ls) ||
+            ciprefix(".if", ls) || ciprefix(".elseif", ls) ||
+            ciprefix(".else", ls) || ciprefix(".endif", ls) ||
+            ciprefix("pre_", ls))
+        {
+            safe_to_prune = FALSE;
+            break;
+        }
+        if (ciprefix(".subckt", ls)) {
+            if (depth != 0 || n_spans >= 256) {
+                safe_to_prune = FALSE;
+                break;
+            }
+            const char *ns = skip_ws(ls + 7);
+            const char *ne = skip_non_ws(ns);
+            size_t nlen = (size_t)(ne - ns);
+            if (nlen == 0 || nlen >= sizeof(spans[0].name)) {
+                safe_to_prune = FALSE;
+                break;
+            }
+            memcpy(spans[n_spans].name, ns, nlen);
+            spans[n_spans].name[nlen] = '\0';
+            spans[n_spans].prev_before = p_prev;
+            spans[n_spans].sub_card = c;
+            spans[n_spans].ends_card = NULL;
+            spans[n_spans].used = 0;
+            spans[n_spans].scanned = 0;
+            depth = 1;
+            continue;
+        }
+        if (ciprefix(".ends", ls)) {
+            if (depth != 1) {
+                safe_to_prune = FALSE;
+                break;
+            }
+            spans[n_spans].ends_card = c;
+            n_spans++;
+            depth = 0;
+            p_prev = c;
+            continue;
+        }
+        if (depth == 0)
+            p_prev = c;
+    }
+    if (depth != 0 || !safe_to_prune || n_spans <= 4)
+        return;
+
+    #define EXTRACT_X_SUBNAME_EARLY(line_ptr, out_buf, out_ok) do { \
+        (out_ok) = FALSE; \
+        const char *_p = skip_non_ws(line_ptr); \
+        const char *_last_tok = NULL; \
+        size_t _last_len = 0; \
+        while (*_p) { \
+            _p = skip_ws(_p); \
+            if (!*_p || *_p == '$') break; \
+            const char *_te = skip_non_ws(_p); \
+            size_t _tl = (size_t)(_te - _p); \
+            if ((_tl == 7 && strncasecmp(_p, "params:", 7) == 0) || \
+                memchr(_p, '=', _tl) != NULL) \
+                break; \
+            const char *_nw = skip_ws(_te); \
+            if (*_nw == '=') break; \
+            _last_tok = _p; \
+            _last_len = _tl; \
+            _p = _te; \
+        } \
+        if (_last_tok && _last_len > 0 && _last_len < 96) { \
+            memcpy((out_buf), _last_tok, _last_len); \
+            (out_buf)[_last_len] = '\0'; \
+            (out_ok) = TRUE; \
+        } \
+    } while (0)
+
+    int cur_sp = 0;
+    for (struct card *c = deck->nextcard; c && safe_to_prune; ) {
+        if (cur_sp < n_spans && c == spans[cur_sp].sub_card) {
+            c = spans[cur_sp].ends_card->nextcard;
+            cur_sp++;
+            continue;
+        }
+        const char *ls = skip_ws(c->line);
+        if (*ls == 'x' || *ls == 'X') {
+            char tname[96];
+            bool tok_ok = FALSE;
+            EXTRACT_X_SUBNAME_EARLY(ls, tname, tok_ok);
+            if (!tok_ok) { safe_to_prune = FALSE; break; }
+            int found = -1;
+            for (int si = 0; si < n_spans; si++) {
+                if (strcasecmp(spans[si].name, tname) == 0) {
+                    found = si;
+                    spans[si].used = 1;
+                }
+            }
+            if (found < 0) { safe_to_prune = FALSE; break; }
+        }
+        c = c->nextcard;
+    }
+
+    bool changed = TRUE;
+    while (safe_to_prune && changed) {
+        changed = FALSE;
+        for (int si = 0; si < n_spans && safe_to_prune; si++) {
+            if (!spans[si].used || spans[si].scanned)
+                continue;
+            spans[si].scanned = 1;
+            for (struct card *c = spans[si].sub_card->nextcard;
+                 c && c != spans[si].ends_card; c = c->nextcard)
+            {
+                const char *ls = skip_ws(c->line);
+                if (*ls == 'x' || *ls == 'X') {
+                    char tname[96];
+                    bool tok_ok = FALSE;
+                    EXTRACT_X_SUBNAME_EARLY(ls, tname, tok_ok);
+                    if (!tok_ok) { safe_to_prune = FALSE; break; }
+                    int found = -1;
+                    for (int ti = 0; ti < n_spans; ti++) {
+                        if (strcasecmp(spans[ti].name, tname) == 0) {
+                            found = ti;
+                            if (!spans[ti].used) {
+                                spans[ti].used = 1;
+                                changed = TRUE;
+                            }
+                        }
+                    }
+                    if (found < 0) { safe_to_prune = FALSE; break; }
+                }
+            }
+        }
+    }
+    #undef EXTRACT_X_SUBNAME_EARLY
+
+    if (safe_to_prune) {
+        for (int si = n_spans - 1; si >= 0; si--) {
+            if (!spans[si].used) {
+                struct card *after_ends = spans[si].ends_card->nextcard;
+                spans[si].prev_before->nextcard = after_ends;
+                spans[si].ends_card->nextcard = NULL;
+                line_free_x(spans[si].sub_card, TRUE);
+            }
+        }
+    }
+}
+#endif
+
 struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         bool comfile, bool intfile, bool *expr_w_temper_p)
 {
@@ -1621,6 +1798,62 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         print_compat_mode();
 
         delete_libs();
+
+#if NGSPICE_OPT_GENERAL
+        struct card *detached_ctrl_anchor = NULL;
+        struct card *detached_ctrl_head   = NULL;
+        struct card *detached_ctrl_tail   = NULL;
+        struct card *detached_ctrl_endc   = NULL;
+        if (!nglib_precompiling) {
+            has_if = FALSE;
+            if (!intfile) {
+                inp_prune_unreachable_subckts(cc);
+                working = cc->nextcard;
+
+                /* If the deck contains a single large meas-free .control ... .endc block
+                 * (e.g. multi-thousand-line batch control scripts), temporarily unlink its
+                 * interior before the 35 netlist-only numparam/model/compat passes! */
+                int n_ctrl = 0;
+                struct card *c_start = NULL, *c_endc = NULL, *c_prev_endc = NULL;
+                int c_lines = 0;
+                bool ctrl_safe = TRUE;
+                bool in_c = FALSE;
+                for (struct card *p = working; p; p = p->nextcard) {
+                    const char *ls = skip_ws(p->line);
+                    if (ciprefix(".control", ls)) {
+                        n_ctrl++;
+                        if (n_ctrl > 1 || in_c) { ctrl_safe = FALSE; break; }
+                        in_c = TRUE;
+                        c_start = p;
+                    } else if (ciprefix(".endc", ls)) {
+                        if (!in_c) { ctrl_safe = FALSE; break; }
+                        in_c = FALSE;
+                        c_endc = p;
+                    } else if (in_c) {
+                        c_lines++;
+                        c_prev_endc = p;
+                        if (ciprefix("meas", ls) || ciprefix(".if", ls) ||
+                            ciprefix(".elseif", ls) || ciprefix(".else", ls) ||
+                            ciprefix(".endif", ls))
+                        {
+                            ctrl_safe = FALSE;
+                            break;
+                        }
+                    }
+                }
+                if (ctrl_safe && !in_c && n_ctrl == 1 && c_lines >= 64 &&
+                    c_start && c_endc && c_prev_endc && c_start->nextcard != c_endc)
+                {
+                    detached_ctrl_anchor = c_start;
+                    detached_ctrl_head   = c_start->nextcard;
+                    detached_ctrl_tail   = c_prev_endc;
+                    detached_ctrl_endc   = c_endc;
+                    c_start->nextcard    = c_endc;
+                    c_prev_endc->nextcard = NULL;
+                }
+            }
+        }
+#endif
 
 #ifndef EXT_ASC
         utf8_syntax_check(working);
@@ -1753,6 +1986,14 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             *expr_w_temper_p = expr_w_temper;
 
         inp_add_series_resistor(working);
+
+#if NGSPICE_OPT_GENERAL
+        if (detached_ctrl_anchor && detached_ctrl_head && detached_ctrl_tail && detached_ctrl_endc) {
+            detached_ctrl_tail->nextcard = detached_ctrl_endc;
+            detached_ctrl_anchor->nextcard = detached_ctrl_head;
+            detached_ctrl_anchor = NULL;
+        }
+#endif
 
         /* get max. line length and number of lines in input deck,
            and renumber the lines,

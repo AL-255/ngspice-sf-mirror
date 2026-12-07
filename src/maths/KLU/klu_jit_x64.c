@@ -3494,6 +3494,7 @@ void klu_jit_post_std_refactor
     klu_jit_init_env () ;
     if (g_jit_disabled || !g_jit_cpu_ok) return ;
     if (!Ap || !Ai || !Az || !Symbolic || !Numeric || !Common) return ;
+    if (Symbolic->n < 200 && !klu_jit_is_submatrix (Numeric)) return ;
     if (Common->status != KLU_OK) return ;
     if (Common->scale > 0 && (!Numeric->ref_prev_valid || !Numeric->ref_inv_rs || !Numeric->ref_inv_rs_perm))
         return ;

@@ -1419,6 +1419,7 @@ void gr_iplot(struct plot *plot)
                             snprintf(new_name, sizeof new_name, "%s+%g",
                                      dc->db_nodename1, event_node_offset);
                             tfree(v->v_name);
+                            v->v_flags &= (short)~VF_POOLED_NAME;
                             v->v_name = copy(new_name);
 
                             dc->db_value2 = event_node_offset;

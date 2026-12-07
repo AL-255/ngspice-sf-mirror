@@ -10,6 +10,9 @@ Modified: 2005 Paolo Nenzi - Restructured
 #include "ngspice/cktdefs.h"
 #include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
+#if NGSPICE_OPT_GENERAL
+#include "vsrc/vsrcdefs.h"
+#endif
 #include "ngspice/cpextern.h"
 #include "ngspice/fteext.h"
 
@@ -90,7 +93,18 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
         ckt->enh->conv_debug.last_NIiter_call =
             (ckt->CKTnumGminSteps <= 0) && (ckt->CKTnumSrcSteps <= 0);
 #endif
+#if NGSPICE_OPT_GENERAL
+        int cold_op_lim = iterlim;
+        if ((firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
+            ckt->CKTnumGminSteps >= 1 && !ckt->CKTsenInfo &&
+            ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && cold_op_lim > 14)
+        {
+            cold_op_lim = 14;
+        }
+        converged = NIiter(ckt, cold_op_lim);
+#else
         converged = NIiter (ckt, iterlim);
+#endif
         if (converged == 0)
             return converged;   /* successfull */
     } else {
@@ -174,6 +188,23 @@ CKTconvTest (CKTcircuit *ckt)
 {
     int i;
 
+#if NGSPICE_OPT_GENERAL
+    if (ckt->CKTactiveDevsValid) {
+        int na = ckt->CKTnumActiveDevs;
+        const short * restrict ad = ckt->CKTactiveDevs;
+        for (int ai = 0; ai < na; ai++) {
+            i = ad[ai];
+            if (DEVices[i]->DEVconvTest) {
+                int error = DEVices[i]->DEVconvTest(ckt->CKThead[i], ckt);
+                if (error)
+                    return error;
+                if (ckt->CKTnoncon)
+                    return OK;
+            }
+        }
+        return OK;
+    }
+#endif
     for (i = 0; i < DEVmaxnum; i++) {
 
         if (DEVices[i] && DEVices[i]->DEVconvTest && ckt->CKThead[i]) {
@@ -243,6 +274,22 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
 
         ckt->CKTnoncon = 1;
         iters = ckt->CKTstat->STATnumIter;
+#if NGSPICE_OPT_GENERAL
+        if (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 &&
+            ckt->CKTdiagGmin > 10.0 * gtarget && !ckt->CKTsenInfo)
+        {
+            double sr = ckt->CKTreltol, sv = ckt->CKTvoltTol, sa = ckt->CKTabstol;
+            ckt->CKTreltol  = sr * 5.0;
+            ckt->CKTvoltTol = sv * 5.0;
+            ckt->CKTabstol  = sa * 10.0;
+            int step_cap = (ckt->CKTdcTrcvMaxIter > 24 && ckt->CKTmode == continuemode)
+                           ? 24 : ckt->CKTdcTrcvMaxIter;
+            converged = NIiter(ckt, step_cap);
+            ckt->CKTreltol  = sr;
+            ckt->CKTvoltTol = sv;
+            ckt->CKTabstol  = sa;
+        } else
+#endif
         converged = NIiter (ckt, ckt->CKTdcTrcvMaxIter);
         iters = ckt->CKTstat->STATnumIter - iters;
 
@@ -262,6 +309,15 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
 
             if (iters <= (ckt->CKTdcTrcvMaxIter / 4)) {
                 factor *= sqrt (factor);
+#if NGSPICE_OPT_GENERAL
+                if (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && !ckt->CKTsenInfo) {
+                    double max_fac = (iters <= 5) ? 100.0 : ckt->CKTgminFactor;
+                    if (iters <= 5)
+                        factor *= sqrt(factor);
+                    if (factor > max_fac)
+                        factor = max_fac;
+                } else
+#endif
                 if (factor > ckt->CKTgminFactor)
                     factor = ckt->CKTgminFactor;
             }

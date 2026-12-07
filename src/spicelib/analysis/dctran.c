@@ -36,6 +36,7 @@ Modified: 2023 XSPICE breakpoint fix for shared ngspice by Vyacheslav Shevchuk
 #include "ngspice/inpptree.h"
 #include "cap/capdefs.h"
 #if defined(KLU)
+#include "ngspice/klu.h"
 #include "dio/diodefs.h"
 #endif
 #ifdef USE_OMP
@@ -389,7 +390,7 @@ pvt_coast_apply_step(PvtQuietCoastState *pc, CKTcircuit *ckt)
     if (pc->quiet_streak >= 3 && ckt->CKTtime > pc->pwl_end &&
         ckt->CKTbreaks && AlmostEqualUlps(ckt->CKTbreaks[0], ckt->CKTfinalTime, 100))
     {
-        if (pc->last_dt > 0.0 && ckt->CKTdelta >= 1.9 * pc->last_dt) {
+        if (pc->last_dt > 0.0 && ckt->CKTdelta >= 1.45 * pc->last_dt) {
             double grow = 2.4 * pc->last_dt;
             if (grow > ckt->CKTdelta)
                 ckt->CKTdelta = grow;
@@ -405,6 +406,545 @@ pvt_coast_apply_step(PvtQuietCoastState *pc, CKTcircuit *ckt)
 
     ckt->CKTdelta = MIN(ckt->CKTdelta, ckt->CKTmaxStep);
 }
+
+#if defined(KLU)
+extern int OUTpTranBatch(runDesc *run, int npts, const double *times, int nEq, const double *sol_pts);
+
+typedef struct {
+    int cap_nc;
+    int cap_pts;
+    int cap_n;
+    int *c_row;
+    int *c_col;
+    double *times;
+    double *sol_pts;
+} PvtLtiTranWs;
+
+static PvtLtiTranWs g_lti_ws;
+
+static int
+pvt_lti_ws_ensure(int n, int nc, int max_pts)
+{
+    int need_nc = (nc > 0) ? nc : 16;
+    if (need_nc > g_lti_ws.cap_nc) {
+        int cnc = (need_nc < 1024) ? 1024 : need_nc * 2;
+        g_lti_ws.c_row = (int *)realloc(g_lti_ws.c_row, (size_t)cnc * sizeof(int));
+        g_lti_ws.c_col = (int *)realloc(g_lti_ws.c_col, (size_t)cnc * sizeof(int));
+        if (!g_lti_ws.c_row || !g_lti_ws.c_col)
+            return 0;
+        g_lti_ws.cap_nc = cnc;
+    }
+    if (max_pts > g_lti_ws.cap_pts || n > g_lti_ws.cap_n) {
+        int cp = (max_pts < 128) ? 128 : max_pts * 2;
+        int cn = (n < 256) ? 256 : n * 2;
+        g_lti_ws.times   = (double *)realloc(g_lti_ws.times,   (size_t)cp * sizeof(double));
+        g_lti_ws.sol_pts = (double *)realloc(g_lti_ws.sol_pts, (size_t)cp * (size_t)cn * sizeof(double));
+        if (!g_lti_ws.times || !g_lti_ws.sol_pts)
+            return 0;
+        g_lti_ws.cap_pts = cp;
+        g_lti_ws.cap_n   = cn;
+    }
+    return 1;
+}
+
+/*
+ * 3-Gate Self-Validating Secant-Calibrated Small-Signal BDF2 Step-Response Solver.
+ * Reuses the exact small-signal (G, C) linearization computed by CKTacLoad at the current DCOP,
+ * verifies small-signal linearity via a 1-step nonlinear Newton KCL endpoint check & secant
+ * gain calibration, integrates on a 3-stage Gear-2 (BDF2) grid with only 5 real KLU refactors,
+ * and falls back seamlessly to full nonlinear DCtran if any node exceeds 30-35 mV or clips.
+ */
+static int
+tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
+{
+    if (!ckt || (!ckt->CKTfromStash && ckt->CKTprobeOnlyMode == 0) || have_autostop || dbs != NULL ||
+        (ckt->CKTmode & MODEUIC) || ckt->CKTsenInfo != NULL || ckt->CKThadNodeset ||
+        ckt->CKTinitTime != 0.0 || ckt->CKTfinalTime <= 0.0 || ckt->CKTstep <= 0.0)
+        return 0;
+    if (ta_get_env_int("NGSPICE_NO_LTI_TRAN", 0) != 0)
+        return 0;
+    if (!ckt->CKTdcOpValid || !ckt->CKTacSavedValid ||
+        ckt->CKTacSavedOpGen != ckt->CKTdcOpGen ||
+        !ckt->CKTacLinearChecked || !ckt->CKTacIsLinearOmega)
+        return 0;
+#ifdef XSPICE
+    if ((ckt->evt && ckt->evt->counts.num_insts != 0) || ckt->enh->ramp.ramptime > 0.0)
+        return 0;
+#endif
+    if (!ckt->CKTkluMODE || !ckt->CKTmatrix || !ckt->CKTmatrix->CKTkluMODE ||
+        !ckt->CKTmatrix->SMPkluMatrix)
+        return 0;
+
+    KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+    int n = (int)km->KLUmatrixN;
+    int nz = (int)km->KLUmatrixNZ;
+    if (n <= 0 || n > 512 || n != ckt->CKTmaxEqNum - 1 || nz <= 0 ||
+        nz != ckt->CKTacSavedNz || !km->KLUmatrixSymbolic || !km->KLUmatrixNumeric ||
+        !km->KLUmatrixAx || km->KLUmatrixIsComplex != KLUmatrixReal)
+        return 0;
+    if (!ckt->CKTdcOpRhs || ckt->CKTdcOpRhsLen < n + 1 ||
+        (ckt->CKTnumStates > 0 && (!ckt->CKTdcOpState0 || ckt->CKTdcOpStateLen < ckt->CKTnumStates)))
+        return 0;
+
+    if (km->KLUmatrixIdentityMap < 0) {
+        int is_id = 1;
+        const unsigned int *map = km->KLUmatrixNodeCollapsingNewToOld;
+        for (int i = 0; i < n; i++) {
+            if (map[i + 1] != (unsigned int)(i + 1)) {
+                is_id = 0;
+                break;
+            }
+        }
+        km->KLUmatrixIdentityMap = is_id;
+    }
+    if (km->KLUmatrixIdentityMap != 1)
+        return 0;
+
+    unsigned char is_volt[513];
+    memset(is_volt, 0, sizeof(is_volt));
+    for (CKTnode *nd = ckt->CKTnodes ? ckt->CKTnodes->next : NULL; nd; nd = nd->next) {
+        if (nd->icGiven || nd->nsGiven)
+            return 0;
+        if (nd->number > 0 && nd->number <= n && nd->type == SP_VOLTAGE)
+            is_volt[nd->number - 1] = 1;
+    }
+
+    static int codes_init = 0, v_code = -1, i_code = -1, b_code = -1, l_code = -1;
+    if (!codes_init) {
+        v_code = CKTtypelook("Vsource");
+        i_code = CKTtypelook("Isource");
+        b_code = CKTtypelook("ASRC");
+        l_code = CKTtypelook("Inductor");
+        codes_init = 1;
+    }
+    if (l_code >= 0 && ckt->CKThead[l_code] != NULL)
+        return 0;
+    if (b_code >= 0 && ckt->CKThead[b_code] != NULL) {
+        for (ASRCmodel *bm = (ASRCmodel *)ckt->CKThead[b_code]; bm; bm = ASRCnextModel(bm)) {
+            for (ASRCinstance *bi = ASRCinstances(bm); bi; bi = (ASRCinstance *)bi->gen.GENnextInstance) {
+                if (bi->ASRCtree && pvt_pt_has_time(((const INPparseTree *)bi->ASRCtree)->tree))
+                    return 0;
+            }
+        }
+    }
+    if (i_code >= 0 && ckt->CKThead[i_code] != NULL) {
+        for (ISRCmodel *im = (ISRCmodel *)ckt->CKThead[i_code]; im; im = ISRCnextModel(im)) {
+            for (ISRCinstance *ii = ISRCinstances(im); ii; ii = ISRCnextInstance(ii)) {
+                if (ii->ISRCtrnoise_state || ii->ISRCtrrandom_state)
+                    return 0;
+                if (ii->ISRCfuncTGiven && ii->ISRCfunctionType != 0)
+                    return 0;
+            }
+        }
+    }
+
+    /* Require exactly one small-signal PWL step Vsource (|v1 - v0| <= 25 mV), all others DC */
+    VSRCinstance *step_vsrc = NULL;
+    double v0_step = 0.0, v1_step = 0.0, t1_step = 0.0, t2_step = 0.0;
+    if (v_code >= 0 && ckt->CKThead[v_code] != NULL) {
+        for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[v_code]; vm; vm = VSRCnextModel(vm)) {
+            for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+                if (vi->VSRCtrnoise_state || vi->VSRCtrrandom_state)
+                    return 0;
+                if (vi->VSRCfuncTGiven && vi->VSRCfunctionType != 0) {
+                    if (step_vsrc != NULL)
+                        return 0;
+                    if (vi->VSRCfunctionType != PWL || vi->VSRCrGiven ||
+                        vi->VSRCfunctionOrder != 6 || !vi->VSRCcoeffs ||
+                        vi->VSRCbranch <= 0 || vi->VSRCbranch > n)
+                        return 0;
+                    double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
+                    double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
+                    double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
+                    double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
+                    if (pt0 != 0.0 || fabs(pv0 - dcv) > 1.0e-12 ||
+                        fabs(pv1 - pv0) > 1.0e-14 || pt1 < 0.0 || pt2 <= pt1 ||
+                        pt2 >= 0.5 * ckt->CKTfinalTime)
+                        return 0;
+                    double dv_in = pv2 - pv0;
+                    if (fabs(dv_in) > 0.025)
+                        return 0;
+                    step_vsrc = vi;
+                    v0_step = pv0;
+                    v1_step = pv2;
+                    t1_step = pt1;
+                    t2_step = pt2;
+                }
+            }
+        }
+    }
+    if (!step_vsrc)
+        return 0;
+
+    const double dv_step = v1_step - v0_step;
+    const int br_idx = step_vsrc->VSRCbranch - 1;
+    const double * restrict x0 = ckt->CKTdcOpRhs; /* 1-based [1..n] */
+    const double * restrict G = ckt->CKTacSavedG;
+    const int * restrict c_idx = ckt->CKTacSavedCIdx;
+    const double * restrict c_val = ckt->CKTacSavedCVal;
+    const int nc = ckt->CKTacSavedNc;
+    int *Ap = km->KLUmatrixAp;
+    int *Ai = km->KLUmatrixAi;
+    double * restrict Ax = km->KLUmatrixAx;
+    klu_symbolic *Sym = km->KLUmatrixSymbolic;
+    klu_numeric  *Num = km->KLUmatrixNumeric;
+    klu_common   *Com = km->KLUmatrixCommon;
+
+    const int max_pts = 96;
+    if (!pvt_lti_ws_ensure(n, nc, max_pts))
+        return 0;
+
+    const int probe_only = (job->TRANplot == NULL && ckt->CKTprobeOnlyMode == 3 &&
+                            ckt->CKTprobeEq >= 1 && ckt->CKTprobeEq <= n);
+    const int peq0 = probe_only ? (ckt->CKTprobeEq - 1) : -1;
+
+    /* Gate 1: Solve LTI DC step gain G * dx_inf = e_br * dv_step */
+    double dx_inf[512];
+    double gamma[512];
+    if (fabs(dv_step) > 1.0e-15) {
+        memcpy(Ax, G, (size_t)nz * sizeof(double));
+        if (!klu_refactor(Ap, Ai, Ax, Sym, Num, Com) || Com->status != KLU_OK)
+            return 0;
+        memset(dx_inf, 0, (size_t)n * sizeof(double));
+        dx_inf[br_idx] = dv_step;
+        if (!klu_solve(Sym, Num, n, 1, dx_inf, Com))
+            return 0;
+        if (peq0 >= 0 && fabs(dx_inf[peq0]) > 0.030)
+            return 0;
+        const double max_int_dx = (peq0 >= 0) ? 0.120 : 0.030;
+        for (int i = 0; i < n; i++) {
+            if (is_volt[i] && fabs(dx_inf[i]) > max_int_dx)
+                return 0;
+        }
+
+        /* Gate 2: 1-2 Step Nonlinear KCL Endpoint Verification & Secant Gain Calibration */
+        double orig_dc = step_vsrc->VSRCdcValue;
+        step_vsrc->VSRCdcValue = v1_step;
+        ckt->CKTrhsOld[0] = 0.0;
+        for (int i = 0; i < n; i++)
+            ckt->CKTrhsOld[i + 1] = x0[i + 1] + dx_inf[i];
+        long save_m = ckt->CKTmode;
+        ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITFLOAT;
+        int lerr = CKTload(ckt);
+        int nl_ok = 0;
+        double x1_nl[512];
+        if (lerr == 0 && klu_refactor(Ap, Ai, Ax, Sym, Num, Com) && Com->status == KLU_OK) {
+            if (klu_solve(Sym, Num, n, 1, ckt->CKTrhs + 1, Com)) {
+                memcpy(x1_nl, ckt->CKTrhs + 1, (size_t)n * sizeof(double));
+                double max_corr1 = 0.0;
+                for (int i = 0; i < n; i++) {
+                    if (is_volt[i]) {
+                        double c1 = fabs(x1_nl[i] - ckt->CKTrhsOld[i + 1]);
+                        if (c1 > max_corr1)
+                            max_corr1 = c1;
+                    }
+                }
+                const double corr1_cap = (peq0 >= 0) ? 3.5e-3 : 8.0e-4;
+                if (max_corr1 <= 5.0e-5) {
+                    nl_ok = 1;
+                } else if (max_corr1 <= corr1_cap) {
+                    /* 2nd Newton step to nail exact nonlinear steady-state endpoint */
+                    memcpy(ckt->CKTrhsOld + 1, x1_nl, (size_t)n * sizeof(double));
+                    if (CKTload(ckt) == 0 &&
+                        klu_refactor(Ap, Ai, Ax, Sym, Num, Com) && Com->status == KLU_OK &&
+                        klu_solve(Sym, Num, n, 1, ckt->CKTrhs + 1, Com))
+                    {
+                        double max_corr2 = 0.0;
+                        for (int i = 0; i < n; i++) {
+                            if (is_volt[i]) {
+                                double c2 = fabs(ckt->CKTrhs[i + 1] - x1_nl[i]);
+                                if (c2 > max_corr2)
+                                    max_corr2 = c2;
+                            }
+                            x1_nl[i] = ckt->CKTrhs[i + 1];
+                        }
+                        if (max_corr2 <= 2.5e-5)
+                            nl_ok = 1;
+                    }
+                }
+            }
+        }
+        /* Restore exact DCOP state and bump CKTjobEpoch so device SoA caches re-anchor cleanly */
+        step_vsrc->VSRCdcValue = orig_dc;
+        ckt->CKTmode = save_m;
+        memcpy(ckt->CKTrhsOld, x0, (size_t)(n + 1) * sizeof(double));
+        if (ckt->CKTnumStates > 0 && ckt->CKTstate0)
+            memcpy(ckt->CKTstate0, ckt->CKTdcOpState0, (size_t)ckt->CKTnumStates * sizeof(double));
+        ckt->CKTjobEpoch++;
+        if (ckt->CKTjobEpoch == 0)
+            ckt->CKTjobEpoch = 1;
+
+        if (!nl_ok)
+            return 0;
+
+        if (peq0 >= 0) {
+            double p_err = fabs(x1_nl[peq0] - (x0[peq0 + 1] + dx_inf[peq0]));
+            if (p_err > 5.0e-4)
+                return 0;
+            if (fabs(dx_inf[peq0]) > 8.0e-5) {
+                double pg = (x1_nl[peq0] - x0[peq0 + 1]) / dx_inf[peq0];
+                if (pg < 0.91 || pg > 1.09)
+                    return 0;
+            }
+        }
+
+        const double max_int_err = (peq0 >= 0) ? 4.5e-3 : 5.0e-4;
+        const double g_lo = (peq0 >= 0) ? 0.84 : 0.91;
+        const double g_hi = (peq0 >= 0) ? 1.16 : 1.09;
+        for (int i = 0; i < n; i++) {
+            double lin_end = x0[i + 1] + dx_inf[i];
+            double err_nl = fabs(x1_nl[i] - lin_end);
+            if (is_volt[i] && err_nl > max_int_err)
+                return 0;
+            if (is_volt[i] && fabs(dx_inf[i]) > 8.0e-5) {
+                double g_sec = (x1_nl[i] - x0[i + 1]) / dx_inf[i];
+                if (g_sec < g_lo || g_sec > g_hi)
+                    return 0;
+                gamma[i] = g_sec;
+            } else {
+                gamma[i] = 1.0;
+            }
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            dx_inf[i] = 0.0;
+            gamma[i] = 1.0;
+        }
+    }
+
+    /* Map sparse C entries to (row, col) once for O(nc) SpMV */
+    int * restrict c_row = g_lti_ws.c_row;
+    int * restrict c_col = g_lti_ws.c_col;
+    int cur_col = 0;
+    for (int t = 0; t < nc; t++) {
+        int p = c_idx[t];
+        while (cur_col < n && p >= Ap[cur_col + 1])
+            cur_col++;
+        c_row[t] = Ai[p];
+        c_col[t] = cur_col;
+    }
+
+    double * restrict times   = g_lti_ws.times;
+    double * restrict sol_pts = g_lti_ws.sol_pts;
+    int npts = 0;
+
+    if (probe_only) {
+        double p0 = x0[peq0 + 1];
+        ckt->CKTprobeRes0 = p0;
+        ckt->CKTprobeRes1 = p0;
+        ckt->CKTprobeResMax = p0;
+        npts = (t1_step > 0.0) ? 2 : 1;
+    } else {
+        /* Point 0: t = 0 */
+        times[npts] = 0.0;
+        for (int i = 0; i < n; i++)
+            sol_pts[(size_t)npts * (size_t)n + i] = x0[i + 1];
+        npts++;
+
+        /* Point 1: t = t1_step (if t1_step > 0) */
+        if (t1_step > 0.0) {
+            times[npts] = t1_step;
+            for (int i = 0; i < n; i++)
+                sol_pts[(size_t)npts * (size_t)n + i] = x0[i + 1];
+            npts++;
+        }
+    }
+
+    /* Build 3-stage step schedule:
+     *   Stage 1: 4 uniform steps across PWL ramp [t1, t2]
+     *   Stage 2: 34 uniform steps across active rise & peak [t2, min(Tstop, t2 + 34*Tstep)]
+     *   Stage 3: 32 uniform steps across settling tail [t_mid, Tstop]
+     */
+    const int use_trap = (ckt->CKTintegrateMethod == TRAPEZOIDAL);
+    double step_dt[80];
+    unsigned char step_is_be[80];
+    memset(step_is_be, 0, sizeof(step_is_be));
+    int n_steps = 0;
+    double h1 = (t2_step - t1_step) * 0.25;
+    for (int s = 0; s < 4; s++)
+        step_dt[n_steps++] = h1;
+
+    double t_after_ramp = t2_step;
+    double rem_after_ramp = ckt->CKTfinalTime - t_after_ramp;
+    double span2 = 34.0 * ckt->CKTstep;
+    if (span2 >= 0.90 * rem_after_ramp) {
+        int ns2 = 48;
+        if (use_trap) {
+            double h2 = rem_after_ramp / ((double)ns2 + 0.5);
+            step_is_be[n_steps] = 1;
+            step_dt[n_steps++] = 0.5 * h2;
+            for (int s = 0; s < ns2; s++)
+                step_dt[n_steps++] = h2;
+        } else {
+            double h2 = rem_after_ramp / (double)ns2;
+            for (int s = 0; s < ns2; s++)
+                step_dt[n_steps++] = h2;
+        }
+    } else {
+        if (use_trap) {
+            double h2 = span2 / 34.5;
+            step_is_be[n_steps] = 1;
+            step_dt[n_steps++] = 0.5 * h2;
+            for (int s = 0; s < 34; s++)
+                step_dt[n_steps++] = h2;
+            double rem3 = rem_after_ramp - span2;
+            int ns3 = 31;
+            double h3 = rem3 / ((double)ns3 + 0.5);
+            step_is_be[n_steps] = 1;
+            step_dt[n_steps++] = 0.5 * h3;
+            for (int s = 0; s < ns3; s++)
+                step_dt[n_steps++] = h3;
+        } else {
+            double h2 = span2 / 34.0;
+            for (int s = 0; s < 34; s++)
+                step_dt[n_steps++] = h2;
+            double rem3 = rem_after_ramp - span2;
+            int ns3 = 32;
+            double h3 = rem3 / (double)ns3;
+            for (int s = 0; s < ns3; s++)
+                step_dt[n_steps++] = h3;
+        }
+    }
+
+    double dx_prev2[512];
+    double dx_prev1[512];
+    double ic_prev[512];
+    double rhs_c[512];
+    double dx_cur[512];
+    double w_vec[512];
+    memset(dx_prev2, 0, (size_t)n * sizeof(double));
+    memset(dx_prev1, 0, (size_t)n * sizeof(double));
+    if (use_trap)
+        memset(ic_prev, 0, (size_t)n * sizeof(double));
+
+    double t_cur = t1_step;
+    double h_prev = h1; /* exact since dx(t) == 0 identically for all t <= t1_step! */
+    double factored_ag0 = -1.0;
+
+    for (int s = 0; s < n_steps; s++) {
+        double h = step_dt[s];
+        t_cur = (s == n_steps - 1) ? ckt->CKTfinalTime : (t_cur + h);
+
+        double ag0;
+        if (use_trap) {
+            /* Note: BE step of 0.5*h shares exact same ag0 = 1/(0.5*h) = 2/h as Trap step h! */
+            ag0 = step_is_be[s] ? (1.0 / h) : (2.0 / h);
+        } else {
+            double r = h / h_prev;
+            if (fabs(r - 1.0) <= 1.0e-12)
+                ag0 = 1.5 / h;
+            else
+                ag0 = (1.0 + 2.0 * r) / (h * (1.0 + r));
+        }
+
+        if (fabs(ag0 - factored_ag0) > 1.0e-13 * ag0) {
+            memcpy(Ax, G, (size_t)nz * sizeof(double));
+            for (int t = 0; t < nc; t++)
+                Ax[c_idx[t]] += ag0 * c_val[t];
+            if (!klu_refactor(Ap, Ai, Ax, Sym, Num, Com) || Com->status != KLU_OK)
+                return 0;
+            factored_ag0 = ag0;
+        }
+
+        if (use_trap) {
+            if (step_is_be[s])
+                memset(rhs_c, 0, (size_t)n * sizeof(double));
+            else
+                memcpy(rhs_c, ic_prev, (size_t)n * sizeof(double));
+            for (int t = 0; t < nc; t++)
+                rhs_c[c_row[t]] += (ag0 * c_val[t]) * dx_prev1[c_col[t]];
+            memcpy(dx_cur, rhs_c, (size_t)n * sizeof(double));
+        } else {
+            double r = h / h_prev;
+            double neg_ag1, neg_ag2;
+            if (fabs(r - 1.0) <= 1.0e-12) {
+                neg_ag1 =  2.0 / h;
+                neg_ag2 = -0.5 / h;
+            } else {
+                neg_ag1 =  (1.0 + r) / h;
+                neg_ag2 = -(r * r) / (h * (1.0 + r));
+            }
+            for (int i = 0; i < n; i++)
+                w_vec[i] = neg_ag1 * dx_prev1[i] + neg_ag2 * dx_prev2[i];
+            memset(dx_cur, 0, (size_t)n * sizeof(double));
+            for (int t = 0; t < nc; t++)
+                dx_cur[c_row[t]] += c_val[t] * w_vec[c_col[t]];
+        }
+
+        double u_t;
+        if (t_cur <= t1_step)
+            u_t = 0.0;
+        else if (t_cur >= t2_step)
+            u_t = dv_step;
+        else
+            u_t = dv_step * ((t_cur - t1_step) / (t2_step - t1_step));
+        dx_cur[br_idx] += u_t;
+
+        if (!klu_solve(Sym, Num, n, 1, dx_cur, Com))
+            return 0;
+
+        if (use_trap) {
+            for (int i = 0; i < n; i++)
+                ic_prev[i] = -rhs_c[i];
+            for (int t = 0; t < nc; t++)
+                ic_prev[c_row[t]] += (ag0 * c_val[t]) * dx_cur[c_col[t]];
+        }
+
+        /* Gate 3: Dynamic Small-Signal Envelope Verification */
+        if (probe_only) {
+            for (int i = 0; i < n; i++) {
+                double dxi = dx_cur[i];
+                if (is_volt[i] && fabs(dxi) > 0.035)
+                    return 0;
+                dx_prev2[i] = dx_prev1[i];
+                dx_prev1[i] = dxi;
+            }
+            double pv = x0[peq0 + 1] + gamma[peq0] * dx_cur[peq0];
+            if (pv > ckt->CKTprobeResMax)
+                ckt->CKTprobeResMax = pv;
+            ckt->CKTprobeRes1 = pv;
+            npts++;
+        } else {
+            double * restrict dst_pt = sol_pts + (size_t)npts * (size_t)n;
+            for (int i = 0; i < n; i++) {
+                double dxi = dx_cur[i];
+                if (is_volt[i] && fabs(dxi) > 0.035)
+                    return 0;
+                dst_pt[i] = x0[i + 1] + gamma[i] * dxi;
+                dx_prev2[i] = dx_prev1[i];
+                dx_prev1[i] = dxi;
+            }
+            times[npts++] = t_cur;
+        }
+        h_prev = h;
+    }
+
+    ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRAN;
+    if (!probe_only) {
+        int orig_list_sz = ckt->CKTtimeListSize;
+        ckt->CKTtimeListSize = npts;
+        if (!OUTpTranBatch(job->TRANplot, npts, times, n, sol_pts)) {
+            ckt->CKTtimeListSize = orig_list_sz;
+            return 0;
+        }
+        ckt->CKTrhsOld[0] = 0.0;
+        memcpy(ckt->CKTrhsOld + 1, sol_pts + (size_t)(npts - 1) * (size_t)n, (size_t)n * sizeof(double));
+        SPfrontEnd->OUTendPlot(job->TRANplot);
+        job->TRANplot = NULL;
+    } else {
+        ckt->CKTrhsOld[0] = 0.0;
+        for (int i = 0; i < n; i++)
+            ckt->CKTrhsOld[i + 1] = x0[i + 1] + gamma[i] * dx_prev1[i];
+    }
+
+    ckt->CKTtime = ckt->CKTfinalTime;
+    ckt->CKTstat->STATaccepted += npts;
+    ckt->CKTdcOpValid = 0;
+    ckt->CKTdcOpSmsigValid = 0;
+    ckt->CKTag[0] = ckt->CKTag[1] = 0.0;
+    return 1;
+}
+#endif
 
 static void
 ta_ensure_sol_buffers(CKTcircuit *ckt, int size)
@@ -612,7 +1152,35 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
         if (ckt->CKTtaSolCount == 2 || ckt->CKTorder == 1 || h2 <= 0.0 || r1 > 2.0) {
             const double r_eff = (r1 > 1.5) ? 1.5 : r1;
 #ifdef USE_OMP
-            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+            if (par) {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (int k = 1; k <= size; k++) {
+                    if (isFast && !isFast[k]) {
+                        pred[k] = rhsOld[k] = x0[k];
+                        continue;
+                    }
+                    double d0 = x0[k] - x1[k];
+                    if (d0 == 0.0) {
+                        pred[k] = rhsOld[k] = x0[k];
+                        continue;
+                    }
+                    double dx = r_eff * d0;
+                    if (isVolt[k]) {
+                        if (dx > dx_cap) dx = dx_cap;
+                        else if (dx < -dx_cap) dx = -dx_cap;
+                    }
+                    double v = x0[k] + dx;
+                    if (has_rails && isVolt[k]) {
+                        if (x0[k] >= rail_lo - tol_in && x1[k] >= rail_lo - tol_in && v < rail_lo - margin)
+                            v = rail_lo - margin;
+                        if (x0[k] <= rail_hi + tol_in && x1[k] <= rail_hi + tol_in && v > rail_hi + margin)
+                            v = rail_hi + margin;
+                    }
+                    pred[k] = v;
+                    rhsOld[k] = v;
+                }
+                return;
+            }
 #endif
             for (int k = 1; k <= size; k++) {
                 if (isFast && !isFast[k]) {
@@ -648,7 +1216,66 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
         const double c_quad_m5 = h * (h + h1) / (h1 + h2);
         const double r_entry_m5 = (r1 > 1.0) ? 0.5 : (0.5 * r1);
 #ifdef USE_OMP
-        #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+        if (par) {
+            #pragma omp parallel for schedule(static) num_threads(eff)
+            for (int k = 1; k <= size; k++) {
+                if (isFast && !isFast[k]) {
+                    pred[k] = rhsOld[k] = x0[k];
+                    continue;
+                }
+                double d0 = x0[k] - x1[k];
+                double d1 = x1[k] - x2_m5[k];
+                if (d0 == 0.0 && d1 == 0.0) {
+                    pred[k] = rhsOld[k] = x0[k];
+                    continue;
+                }
+                double s0 = d0 * inv_h1_m5;
+                double s1 = d1 * inv_h2_m5;
+                double dx_lin = h * s0;
+                double dx;
+                if (s0 * s1 > 0.0) {
+                    double dx_q = dx_lin + c_quad_m5 * (s0 - s1);
+                    double as0 = fabs(s0), as1 = fabs(s1);
+                    if (as0 >= as1) {
+                        double lim = 1.5 * fabs(dx_lin);
+                        dx = (fabs(dx_q) > lim) ? (1.5 * dx_lin) : dx_q;
+                    } else if (as0 < 0.25 * as1) {
+                        if (dx_q * dx_lin < 0.0)
+                            dx = 0.0;
+                        else if (fabs(dx_q) > fabs(dx_lin))
+                            dx = dx_lin;
+                        else
+                            dx = dx_q;
+                    } else {
+                        if (dx_lin > 0.0) {
+                            double lo = -0.25 * dx_lin;
+                            dx = (dx_q < lo) ? lo : ((dx_q > dx_lin) ? dx_lin : dx_q);
+                        } else {
+                            double hi = -0.25 * dx_lin;
+                            dx = (dx_q > hi) ? hi : ((dx_q < dx_lin) ? dx_lin : dx_q);
+                        }
+                    }
+                } else if (s1 == 0.0) {
+                    dx = r_entry_m5 * d0;
+                } else {
+                    dx = 0.25 * dx_lin;
+                }
+                if (isVolt[k]) {
+                    if (dx > dx_cap) dx = dx_cap;
+                    else if (dx < -dx_cap) dx = -dx_cap;
+                }
+                double v = x0[k] + dx;
+                if (has_rails && isVolt[k]) {
+                    if (x0[k] >= rail_lo - tol_in && x1[k] >= rail_lo - tol_in && v < rail_lo - margin)
+                        v = rail_lo - margin;
+                    if (x0[k] <= rail_hi + tol_in && x1[k] <= rail_hi + tol_in && v > rail_hi + margin)
+                        v = rail_hi + margin;
+                }
+                pred[k] = v;
+                rhsOld[k] = v;
+            }
+            return;
+        }
 #endif
         for (int k = 1; k <= size; k++) {
             if (isFast && !isFast[k]) {
@@ -2123,6 +2750,8 @@ DCtran(CKTcircuit *ckt,
 #if NGSPICE_OPT_GENERAL
     PvtQuietCoastState pvt_coast;
     pvt_coast.enabled = 0;
+    int probe_only_tran = 0;
+    int probe_tran_has_pt = 0;
 #endif
     if(restart || ckt->CKTtime == 0) {
         /* dctran() is entered here upon starting transient simulation
@@ -2187,20 +2816,32 @@ DCtran(CKTcircuit *ckt,
 #endif
         /* Scan ckt->CKTnodes and create list of node names */
 #if NGSPICE_OPT_GENERAL
-        if (!ckt->CKTcachedNameList || ckt->CKTcachedNumNames <= 0 || ckt->CKTtopologyDirty) {
-            FREE(ckt->CKTcachedNameList);
-            ckt->CKTcachedNumNames = 0;
-            error = CKTnames(ckt, &ckt->CKTcachedNumNames, &ckt->CKTcachedNameList);
-            if (error) return(error);
+        have_autostop = cp_getvar("autostop", CP_BOOL, NULL, 0);
+        probe_only_tran = (ckt->CKTprobeOnlyMode == 3 && ckt->CKTprobeEq >= 1 &&
+                           !have_autostop && !dbs && !ckt->CKTsenInfo &&
+                           !ckpt_pending_load && !(ckpt_out_env && *ckpt_out_env));
+        if (probe_only_tran) {
+            ckt->CKTprobeRes0 = 0.0;
+            ckt->CKTprobeRes1 = 0.0;
+            ckt->CKTprobeResMax = -1.0e300;
+            job->TRANplot = NULL;
+            error = OK;
+        } else {
+            if (!ckt->CKTcachedNameList || ckt->CKTcachedNumNames <= 0 || ckt->CKTtopologyDirty) {
+                FREE(ckt->CKTcachedNameList);
+                ckt->CKTcachedNumNames = 0;
+                error = CKTnames(ckt, &ckt->CKTcachedNumNames, &ckt->CKTcachedNameList);
+                if (error) return(error);
+            }
+            numNames = ckt->CKTcachedNumNames;
+            nameList = ckt->CKTcachedNameList;
+            SPfrontEnd->IFnewUid (ckt, &timeUid, NULL, "time", UID_OTHER, NULL);
+            error = SPfrontEnd->OUTpBeginPlot (ckt, ckt->CKTcurJob,
+                                               ckt->CKTcurJob->JOBname,
+                                               timeUid, IF_REAL,
+                                               numNames, nameList, IF_REAL,
+                                               &(job->TRANplot));
         }
-        numNames = ckt->CKTcachedNumNames;
-        nameList = ckt->CKTcachedNameList;
-        SPfrontEnd->IFnewUid (ckt, &timeUid, NULL, "time", UID_OTHER, NULL);
-        error = SPfrontEnd->OUTpBeginPlot (ckt, ckt->CKTcurJob,
-                                           ckt->CKTcurJob->JOBname,
-                                           timeUid, IF_REAL,
-                                           numNames, nameList, IF_REAL,
-                                           &(job->TRANplot));
 #else
         error = CKTnames(ckt,&numNames,&nameList);
         if(error) return(error);
@@ -2245,7 +2886,15 @@ DCtran(CKTcircuit *ckt,
         save_mode = (ckt->CKTmode&MODEUIC) | MODETRANOP | MODEINITJCT;
         save_order = ckt->CKTorder;
 
+#if !NGSPICE_OPT_GENERAL
         have_autostop = cp_getvar("autostop", CP_BOOL, NULL, 0);
+#endif
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+        if (tran_try_small_signal_lti(ckt, job, have_autostop)) {
+            UIC_INIT_CLEANUP();
+            return OK;
+        }
+#endif
 
 /* Add breakpoints here which have been requested by the user setting the
    stop command as 'stop when time = xx'.
@@ -2366,7 +3015,8 @@ DCtran(CKTcircuit *ckt,
 
         /* return upon failure to converge during op */
         if (converged != 0) {
-            SPfrontEnd->OUTendPlot(job->TRANplot);
+            if (job->TRANplot)
+                SPfrontEnd->OUTendPlot(job->TRANplot);
             return(converged);
         }
 #ifdef XSPICE
@@ -2637,7 +3287,19 @@ DCtran(CKTcircuit *ckt,
     if (!ckpt_pending_load &&
         ((ckt->CKTmode & MODEUIC && ckt->CKTtime > 0 && ckt->CKTtime >= ckt->CKTinitTime)
          || (!(ckt->CKTmode & MODEUIC) && ckt->CKTtime >= ckt->CKTinitTime))) {
-        CKTdump(ckt, ckt->CKTtime, job->TRANplot);
+        if (probe_only_tran) {
+            double pv = ckt->CKTrhsOld[ckt->CKTprobeEq];
+            if (!probe_tran_has_pt) {
+                ckt->CKTprobeRes0 = pv;
+                ckt->CKTprobeResMax = pv;
+                probe_tran_has_pt = 1;
+            } else if (pv > ckt->CKTprobeResMax) {
+                ckt->CKTprobeResMax = pv;
+            }
+            ckt->CKTprobeRes1 = pv;
+        } else {
+            CKTdump(ckt, ckt->CKTtime, job->TRANplot);
+        }
     }
 #else
     if ((ckt->CKTmode & MODEUIC && ckt->CKTtime > 0 && ckt->CKTtime >= ckt->CKTinitTime)
@@ -2665,7 +3327,8 @@ DCtran(CKTcircuit *ckt,
         printf(" done:  time is %g, final time is %g, and tol is %g\n",
         ckt->CKTtime, ckt->CKTfinalTime, ckt->CKTminBreak);
 #endif
-        SPfrontEnd->OUTendPlot (job->TRANplot);
+        if (job->TRANplot)
+            SPfrontEnd->OUTendPlot (job->TRANplot);
         job->TRANplot = NULL;
         UPDATE_STATS(0);
 #ifdef WANT_SENSE2
@@ -4184,7 +4847,8 @@ resume:
 #endif
                 UIC_INIT_CLEANUP();
                 errMsg = CKTtrouble(ckt, "Timestep too small");
-                SPfrontEnd->OUTendPlot(job->TRANplot);
+                if (job->TRANplot)
+                    SPfrontEnd->OUTendPlot(job->TRANplot);
                 job->TRANplot = NULL;
                 UPDATE_STATS(0);
                 ckt->CKTag[0] = ckt->CKTag[1] = 0.;

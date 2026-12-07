@@ -22,6 +22,9 @@ typedef struct dataDesc {
     GENinstance *specFast;
     int refIndex;               /* The index of our ref vector. */
     struct dvec *vec;
+#if NGSPICE_OPT_GENERAL
+    bool nameBorrowed;
+#endif
 } dataDesc;
 
 

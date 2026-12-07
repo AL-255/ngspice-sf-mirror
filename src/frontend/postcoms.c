@@ -671,6 +671,7 @@ com_write(wordlist *wl)
                  * we don't want to vec_new this one...
                  */
                 txfree(vv->v_name);
+                vv->v_flags &= (short)~VF_POOLED_NAME;
                 vv->v_name = basename;
 
                 if (end)
@@ -836,6 +837,7 @@ com_write_sparam(wordlist *wl)
                  * we don't want to vec_new this one...
                  */
                 tfree(vv->v_name);
+                vv->v_flags &= (short)~VF_POOLED_NAME;
                 vv->v_name = basename;
 
                 if (end)

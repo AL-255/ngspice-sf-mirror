@@ -80,6 +80,7 @@ ft_evaluate(struct pnode *node)
     if (node->pn_name && !ft_evdb && d && !d->v_link2) {
         if (d->v_name)
             tfree(d->v_name); /* patch by Stefan Jones */
+        d->v_flags &= (short)~VF_POOLED_NAME;
         d->v_name = copy(node->pn_name);
     }
 
