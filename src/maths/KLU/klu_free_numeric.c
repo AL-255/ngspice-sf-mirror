@@ -5,6 +5,7 @@
 /* Free the KLU Numeric object. */
 
 #include "klu_internal.h"
+#include "klu_jit_x64.h"
 
 Int KLU_free_numeric
 (
@@ -77,6 +78,10 @@ Int KLU_free_numeric
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
     klu_par_refactor_free (Numeric) ;
     klu_solve_sched_free (Numeric) ;
+#endif
+
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_free (Numeric) ;
 #endif
 
     KLU_free (Numeric, 1, sizeof (KLU_numeric), Common) ;

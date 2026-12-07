@@ -11,6 +11,7 @@
 #include "../sparse/spdefs.h"
 #include "ngspice/smpdefs.h"
 #include "ngspice/fteext.h"
+#include "klu_jit_x64.h"
 
 #if defined (_MSC_VER)
 extern double scalbn(double, int);
@@ -1203,6 +1204,14 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
                     memset (RHS + n + 1, 0, (size_t)(km->KLUmatrixNrhs - (n + 1)) * sizeof (double)) ;
                 return ;
             }
+#if defined(KLU_JIT_X64_AVAILABLE)
+            if (klu_jit_try_smp_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric,
+                                       km->KLUmatrixCommon, km->KLUmatrixNodeCollapsingNewToOld,
+                                       n, km->KLUmatrixNrhs, RHS))
+            {
+                return ;
+            }
+#endif
         }
 #endif
         {
@@ -1935,7 +1944,7 @@ SMPkluChordCommit (SMPmatrix *Matrix, double RHS[], const double Xold[])
  * factorizations (LRU) and supporting submatrix Shamanskii Chord Newton.
  * ========================================================================== */
 
-#define KLU_SUB_CACHE_SIZE 16
+#define KLU_SUB_CACHE_SIZE 128
 #define KLU_SUB_MAX_RAILS  8
 
 typedef struct sKLUsubEntry {
@@ -1980,6 +1989,8 @@ typedef struct sKLUsubEntry {
     klu_common Common ;
     klu_symbolic *Symbolic ;
     klu_numeric *Numeric ;
+    int sax_factored_valid ;
+    double sax_factored_gmin ;
 } KLUsubEntry ;
 
 typedef struct sKLUsubCache {
@@ -2348,6 +2359,39 @@ SMPkluSubPrepare (SMPmatrix *Matrix, const unsigned char *is_fast, int n_rhs,
                 } else {
                     sub_idx [j] = -1 ;
                 }
+            }
+            /* Re-check cache for the union set before allocating a duplicate! */
+            int union_sup_lim = (int) (1.25 * (double) nF) + 32 ;
+            if (union_sup_lim > max_nF) union_sup_lim = max_nF ;
+            for (int s = 0 ; s < KLU_SUB_CACHE_SIZE ; s++) {
+                KLUsubEntry *eu = &sc->entries [s] ;
+                if (!eu->valid) continue ;
+                if (eu->hash == h && eu->nF == nF &&
+                    memcmp (eu->SubToRhs, tmp_fast, (size_t) nF * sizeof (int)) == 0)
+                {
+                    best_sup = eu ;
+                    break ;
+                }
+                if (eu->nF >= nF && eu->nF <= union_sup_lim && eu->InSub && eu->in_sub_len >= n_rhs &&
+                    (!best_sup || eu->nF < best_sup->nF))
+                {
+                    int is_sup = 1 ;
+                    const unsigned char * restrict ins = eu->InSub ;
+                    for (int k = 0 ; k < nF ; k++) {
+                        if (!ins [tmp_fast [k]]) { is_sup = 0 ; break ; }
+                    }
+                    if (is_sup) best_sup = eu ;
+                }
+            }
+            if (best_sup) {
+                if (cache_misses_out) (*cache_misses_out)-- ;
+                if (cache_hits_out) (*cache_hits_out)++ ;
+                best_sup->last_tick = sc->tick ;
+                sc->active = best_sup ;
+                if (n_fast_out) *n_fast_out = best_sup->nF ;
+                if (fast_rhs_out) *fast_rhs_out = best_sup->SubToRhs ;
+                if (same_as_prev_out) *same_as_prev_out = (best_sup == prev_active) ? 1 : 0 ;
+                return 1 ;
             }
         }
     }
@@ -2775,9 +2819,17 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     for (int r = 0 ; r < e->n_rails ; r++)
         e->rail_saved_rhs [r] = RHS [e->rail_node [r]] ;
 
-    /* 1. Gather A_FF into SubAx (+ Gmin on diagonal if active) */
-    for (int k = 0 ; k < snz ; k++)
-        sax [k] = ax_main [smap [k]] ;
+    /* 1. Gather A_FF into SubAx (+ Gmin on diagonal if active) & check bit-exact reuse */
+    uint64_t sax_diff = 0ULL ;
+    {
+        const uint64_t * restrict ax_u64 = (const uint64_t *) ax_main ;
+        uint64_t * restrict sax_u64      = (uint64_t *) sax ;
+        for (int k = 0 ; k < snz ; k++) {
+            uint64_t nv = ax_u64 [smap [k]] ;
+            sax_diff |= (nv ^ sax_u64 [k]) ;
+            sax_u64 [k] = nv ;
+        }
+    }
     if (Gmin != 0.0) {
         const int * restrict sdiag = e->SubDiag ;
         for (int sf = 0 ; sf < nF ; sf++) {
@@ -2785,6 +2837,8 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
             if (d >= 0) sax [d] += Gmin ;
         }
     }
+    if (sax_diff != 0ULL || Gmin != 0.0 || e->sax_factored_gmin != 0.0)
+        e->sax_factored_valid = 0 ;
 
     /* 2. Build effective RHS: b_eff = b_F - A_FS * x_S */
     for (int sf = 0 ; sf < nF ; sf++)
@@ -2868,15 +2922,26 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
     /* 4. Refactor or Factor the small nF x nF submatrix */
     double t0 = sec_fn ? sec_fn () : 0.0 ;
     int fac_ok = 0 ;
-    if (e->numeric_valid && e->Numeric) {
+    if (e->numeric_valid && e->Numeric &&
+        e->sax_factored_valid && Gmin == 0.0 && e->sax_factored_gmin == 0.0 &&
+        sax_diff == 0ULL)
+    {
+        fac_ok = 1 ;
+    }
+    else if (e->numeric_valid && e->Numeric) {
+        e->sax_factored_valid = 0 ;
         fac_ok = klu_refactor (e->SubAp, e->SubAi, sax, e->Symbolic, e->Numeric, &e->Common) ;
         if (!fac_ok || e->Common.status == KLU_SINGULAR) {
             klu_free_numeric (&e->Numeric, &e->Common) ;
             e->numeric_valid = 0 ;
             fac_ok = 0 ;
+        } else {
+            e->sax_factored_valid = (Gmin == 0.0) ? 1 : 0 ;
+            e->sax_factored_gmin  = Gmin ;
         }
     }
     if (!fac_ok) {
+        e->sax_factored_valid = 0 ;
         e->Numeric = klu_factor (e->SubAp, e->SubAi, sax, e->Symbolic, &e->Common) ;
         if (!e->Numeric || e->Common.status == KLU_SINGULAR || e->Common.status < KLU_OK) {
             if (e->Numeric)
@@ -2887,6 +2952,11 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
             return E_SINGULAR ;
         }
         e->numeric_valid = 1 ;
+        e->sax_factored_valid = (Gmin == 0.0) ? 1 : 0 ;
+        e->sax_factored_gmin  = Gmin ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+        klu_jit_mark_submatrix (e->Numeric) ;
+#endif
     }
     double t1 = sec_fn ? sec_fn () : 0.0 ;
     if (decomp_time_out) *decomp_time_out = t1 - t0 ;

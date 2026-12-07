@@ -10,7 +10,8 @@ noinst_HEADERS = \
     klu_internal.h \
     klu_version.h \
     klu_sptrsv.h \
-    klu_sptrsv.c
+    klu_sptrsv.c \
+    klu_jit_x64.h
 
 
 libKLU_real_la_SOURCES = 	\
@@ -77,6 +78,7 @@ libKLU_la_SOURCES =		\
 	klu_defaults.c		\
 	klu_free_symbolic.c	\
 	klu_memory.c		\
+	klu_jit_x64.c		\
 	klusmp.c
 
 libKLU_la_LIBADD =		\

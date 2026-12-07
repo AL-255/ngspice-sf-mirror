@@ -11,6 +11,7 @@
 
 #include "klu_internal.h"
 #include "klu_sptrsv.h"
+#include "klu_jit_x64.h"
 #if !defined(COMPLEX) && !defined(DLONG)
 #include "klu_sptrsv.c"
 #endif
@@ -56,6 +57,13 @@ Int KLU_solve
         return (FALSE) ;
     }
     Common->status = KLU_OK ;
+
+#if defined(KLU_JIT_X64_AVAILABLE)
+    if (klu_jit_try_solve (Symbolic, Numeric, d, nrhs, B, Common))
+    {
+        return (TRUE) ;
+    }
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* get the contents of the Symbolic object */

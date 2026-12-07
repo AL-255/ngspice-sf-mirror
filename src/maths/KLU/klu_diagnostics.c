@@ -12,6 +12,7 @@
  */
 
 #include "klu_internal.h"
+#include "klu_jit_x64.h"
 
 /* ========================================================================== */
 /* === KLU_rgrowth ========================================================== */
@@ -63,6 +64,9 @@ Int KLU_rgrowth         /* return TRUE if successful, FALSE otherwise */
         return (TRUE) ;
     }
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* compute the reciprocal pivot growth */
@@ -206,6 +210,9 @@ Int KLU_condest         /* return TRUE if successful, FALSE otherwise */
         return (TRUE) ;
     }
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* get inputs */
@@ -439,6 +446,9 @@ Int KLU_flops           /* return TRUE if successful, FALSE otherwise */
         return (FALSE) ;
     }
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* get the contents of the Symbolic object */
@@ -527,6 +537,9 @@ Int KLU_rcond           /* return TRUE if successful, FALSE otherwise */
         return (TRUE) ;
     }
     Common->status = KLU_OK ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    klu_jit_sync_numeric (Numeric) ;
+#endif
 
     /* ---------------------------------------------------------------------- */
     /* compute rcond */
