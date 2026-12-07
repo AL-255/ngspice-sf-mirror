@@ -2718,5 +2718,57 @@ bsim4_avx512_eval_pair16_f32(
     }
 }
 
+/* Evaluate a pair of 8-lane blocks (16 MOSFETs) in 16-wide fp32 + fp64 RHS-only NIintegrate */
+static inline void
+bsim4_avx512_eval_pair16_f32_rhs_only(
+    const BSIM4Avx512Block * restrict b0,
+    const BSIM4Avx512Block * restrict b1,
+    const BSIM4Avx512BlockHalfF32 * restrict hf0,
+    const BSIM4Avx512BlockHalfF32 * restrict hf1,
+    BSIM4Avx512Dyn * restrict dyn0,
+    BSIM4Avx512Dyn * restrict dyn1,
+    v8d vds0_d, v8d vgs0_d, v8d vbs0_d,
+    v8d vds1_d, v8d vgs1_d, v8d vbs1_d,
+    double ckt_gmin,
+    int reuse_hist0, int reuse_hist1,
+    double ag0, double ag1, double ag2, double ag3,
+    int is_gear3, int is_gear2, int is_trap2,
+    double * restrict s0,
+    const double * restrict s1,
+    const double * restrict s2,
+    const double * restrict s3)
+{
+    v16f vds_f = v16_from_v8d_pair(vds0_d, vds1_d);
+    v16f vgs_f = v16_from_v8d_pair(vgs0_d, vgs1_d);
+    v16f vbs_f = v16_from_v8d_pair(vbs0_d, vbs1_d);
+
+    BSIM4Avx512IvCvBridge16F32 br16;
+    bsim4_avx512_eval_dc_f32(
+        hf0, hf1,
+        b0->type, b0->m, b0->drainCond, b0->sourceCond,
+        b1->type, b1->m, b1->drainCond, b1->sourceCond,
+        dyn0, dyn1, &br16,
+        vds_f, vgs_f, vbs_f,
+        vds0_d, vgs0_d, vbs0_d,
+        vds1_d, vgs1_d, vbs1_d,
+        (float)ckt_gmin);
+
+    bsim4_avx512_eval_cv_f32(
+        hf0, hf1, dyn0, dyn1, &br16,
+        vds_f, vgs_f, vbs_f,
+        vds0_d, vgs0_d, vbs0_d,
+        vds1_d, vgs1_d, vbs1_d);
+
+    bsim4_avx512_integrate_rhs_only(
+        b0, dyn0, vds0_d, vgs0_d, vbs0_d, reuse_hist0,
+        ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+
+    if (dyn1 != dyn0) {
+        bsim4_avx512_integrate_rhs_only(
+            b1, dyn1, vds1_d, vgs1_d, vbs1_d, reuse_hist1,
+            ag0, ag1, ag2, ag3, is_gear3, is_gear2, is_trap2, s0, s1, s2, s3);
+    }
+}
+
 #endif /* NGSPICE_OPT_ZEN4 */
 #endif /* NGSPICE_BSIM4_AVX512_FP32_H */
