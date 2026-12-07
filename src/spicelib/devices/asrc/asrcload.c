@@ -359,4 +359,45 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
     }
     return (OK);
 }
+
+int
+ASRCcollectAxIndices(GENmodel *inModel, const double *ax_base, int nz,
+                     const double *trash_ptr, int *out_idx, int *inout_cnt, int max_cnt)
+{
+    ASRCmodel *model = (ASRCmodel *)inModel;
+    uintptr_t base_u = (uintptr_t)ax_base;
+    size_t max_b = (size_t)nz * sizeof(double);
+    int cnt = *inout_cnt;
+
+    for (; model != NULL; model = ASRCnextModel(model)) {
+        for (ASRCinstance *here = ASRCinstances(model); here != NULL;
+             here = ASRCnextInstance(here))
+        {
+            if (!here->ASRCtree || !here->ASRCposPtr)
+                return 0;
+            int nvars = here->ASRCtree->numVars;
+            int np = (here->ASRCtype == ASRC_VOLTAGE) ? (4 + nvars) : (2 * nvars);
+            for (int j = 0; j < np; j++) {
+                const double *p = here->ASRCposPtr[j];
+                if (!p || p == trash_ptr)
+                    continue;
+                uintptr_t off_b = (uintptr_t)p - base_u;
+                if (off_b >= max_b || (off_b & (sizeof(double) - 1u)) != 0)
+                    return 0;
+                int idx = (int)(off_b / sizeof(double));
+                int dup = 0;
+                for (int k = 0; k < cnt; k++) {
+                    if (out_idx[k] == idx) { dup = 1; break; }
+                }
+                if (!dup) {
+                    if (cnt >= max_cnt)
+                        return 0;
+                    out_idx[cnt++] = idx;
+                }
+            }
+        }
+    }
+    *inout_cnt = cnt;
+    return 1;
+}
 #endif

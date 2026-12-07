@@ -21,4 +21,5 @@ extern int ASRCbindCSC (GENmodel *, CKTcircuit *) ;
 extern int ASRCbindCSCComplex (GENmodel *, CKTcircuit *) ;
 extern int ASRCbindCSCComplexToReal (GENmodel *, CKTcircuit *) ;
 extern int ASRCloadKluPar (GENmodel *, CKTcircuit *, double *, double *) ;
+extern int ASRCcollectAxIndices (GENmodel *, const double *, int, const double *, int *, int *, int) ;
 #endif

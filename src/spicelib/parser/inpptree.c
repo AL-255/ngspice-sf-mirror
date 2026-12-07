@@ -1926,6 +1926,8 @@ void INPfreeTree(IFparseTree *ptree)
 
     dec_usage(pt->tree);
 
+    if (pt->compiledProg && pt->compiledProg != (void *)(uintptr_t)1)
+        txfree(pt->compiledProg);
     txfree(pt->derivs);
     txfree(pt->p.varTypes);
     txfree(pt->p.vars);

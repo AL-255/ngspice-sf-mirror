@@ -42,6 +42,55 @@ extern void BSIM4v5restampAvxStep0(GENmodel *, CKTcircuit *, double *, double *)
 extern int  BSIM4v6canStep0Delta(GENmodel *, CKTcircuit *);
 extern int  BSIM4v6loadKluParStep0Delta(GENmodel *, CKTcircuit *, double *, double *, int *);
 extern void BSIM4v6restampAvxStep0(GENmodel *, CKTcircuit *, double *, double *);
+extern int  ASRCcollectAxIndices(GENmodel *, const double *, int, const double *, int *, int *, int);
+extern int  DIOcollectAxIndices(GENmodel *, const double *, int, const double *, int *, int *, int);
+
+#define STEP0_MAX_PATCH 512
+typedef struct {
+    const KLUmatrix *km;
+    const double *ax_ptr;
+    int nz;
+    unsigned int job_epoch;
+    unsigned long long rem_sig;
+    int idx_ready; /* 0=unbuilt, 1=valid, -1=overflow/unsupported */
+    int cnt;
+    int persist_steps;
+    int idx[STEP0_MAX_PATCH];
+    double val[STEP0_MAX_PATCH];
+} Step0PatchSlot;
+
+static Step0PatchSlot s_step0_patch[4];
+
+static Step0PatchSlot *
+step0_get_patch_slot(const KLUmatrix *km, const double *ax_ptr, int nz,
+                     unsigned int job_epoch, unsigned long long rem_sig)
+{
+    int victim = 0;
+    for (int s = 0; s < 4; s++) {
+        if (s_step0_patch[s].km == km &&
+            s_step0_patch[s].ax_ptr == ax_ptr &&
+            s_step0_patch[s].nz == nz &&
+            s_step0_patch[s].job_epoch == job_epoch &&
+            s_step0_patch[s].rem_sig == rem_sig)
+            return &s_step0_patch[s];
+        if (s_step0_patch[s].km == NULL)
+            victim = s;
+    }
+    if (s_step0_patch[victim].km != NULL) {
+        static unsigned int rr = 0;
+        victim = (int)((rr++) & 3u);
+    }
+    Step0PatchSlot *ps = &s_step0_patch[victim];
+    ps->km = km;
+    ps->ax_ptr = ax_ptr;
+    ps->nz = nz;
+    ps->job_epoch = job_epoch;
+    ps->rem_sig = rem_sig;
+    ps->idx_ready = 0;
+    ps->cnt = 0;
+    ps->persist_steps = 0;
+    return ps;
+}
 #endif
 #endif
 
@@ -374,12 +423,20 @@ CKTload(CKTcircuit *ckt)
 #if NGSPICE_OPT_ZEN4
             static int s_dev_init = 0;
             static int s_step0_dis = 0;
+            static int s_step0_pred_dis = 0;
             static int s_idx_b4v5 = -2;
             static int s_idx_b4v6 = -2;
             static int s_idx_vsrc = -2;
             static int s_idx_isrc = -2;
+            static int s_idx_vcvs = -2;
+            static int s_idx_vccs = -2;
+            static int s_idx_cccs = -2;
+            static int s_idx_ccvs = -2;
+            static int s_idx_asrc = -2;
+            static int s_idx_dio  = -2;
             if (!s_dev_init) {
                 s_step0_dis = (getenv("NGSPICE_NO_STEP0") != NULL) ? 1 : 0;
+                s_step0_pred_dis = (getenv("NGSPICE_NO_STEP0_PRED") != NULL) ? 1 : 0;
                 for (int k = 0; k < DEVmaxnum; k++) {
                     if (!DEVices[k] || !DEVices[k]->DEVpublic.name)
                         continue;
@@ -388,6 +445,12 @@ CKTload(CKTcircuit *ckt)
                     else if (strcmp(nm, "BSIM4v6") == 0) s_idx_b4v6 = k;
                     else if (strcmp(nm, "Vsource") == 0) s_idx_vsrc = k;
                     else if (strcmp(nm, "Isource") == 0) s_idx_isrc = k;
+                    else if (strcmp(nm, "VCVS") == 0)    s_idx_vcvs = k;
+                    else if (strcmp(nm, "VCCS") == 0)    s_idx_vccs = k;
+                    else if (strcmp(nm, "CCCS") == 0)    s_idx_cccs = k;
+                    else if (strcmp(nm, "CCVS") == 0)    s_idx_ccvs = k;
+                    else if (strcmp(nm, "ASRC") == 0)    s_idx_asrc = k;
+                    else if (strcmp(nm, "Diode") == 0)   s_idx_dio  = k;
                 }
                 s_dev_init = 1;
             }
@@ -419,11 +482,14 @@ CKTload(CKTcircuit *ckt)
             int lin_src_devs[16], lin_src_count = 0;
             int rem_nl_devs[64], rem_nl_count = 0;
             int did_delta_eval = 0;
+            Step0PatchSlot *patch_slot = NULL;
             if (step0_elig) {
                 for (int ai = 0; ai < n_active; ai++) {
                     int di = active_devs[ai];
                     if (handled[di] || !DEVices[di]->DEVload) continue;
-                    if ((di == s_idx_vsrc || di == s_idx_isrc) && lin_src_count < 16)
+                    if ((di == s_idx_vsrc || di == s_idx_isrc ||
+                         di == s_idx_vcvs || di == s_idx_vccs ||
+                         di == s_idx_cccs || di == s_idx_ccvs) && lin_src_count < 16)
                         lin_src_devs[lin_src_count++] = di;
                     else if (rem_nl_count < 64)
                         rem_nl_devs[rem_nl_count++] = di;
@@ -433,6 +499,49 @@ CKTload(CKTcircuit *ckt)
                     }
                 }
             }
+            if (step0_elig && state_count == 0) {
+                unsigned long long rsig = 1469598103934665603ULL;
+                int all_patchable = 1;
+                for (int k = 0; k < rem_nl_count; k++) {
+                    int di = rem_nl_devs[k];
+                    rsig = (rsig ^ (unsigned long long)(unsigned int)(di + 1)) * 1099511628211ULL;
+                    if (di != s_idx_asrc && di != s_idx_dio)
+                        all_patchable = 0;
+                }
+                if (rem_nl_count == 0) {
+                    patch_slot = step0_get_patch_slot(km, ax_main, nz, ckt->CKTjobEpoch, 0ULL);
+                    patch_slot->idx_ready = 1;
+                    patch_slot->cnt = 0;
+                } else if (all_patchable) {
+                    patch_slot = step0_get_patch_slot(km, ax_main, nz, ckt->CKTjobEpoch, rsig);
+                    if (patch_slot->idx_ready == 0) {
+                        int cnt = 0;
+                        int ok_p = 1;
+                        for (int k = 0; k < rem_nl_count && ok_p; k++) {
+                            int di = rem_nl_devs[k];
+                            if (di == s_idx_asrc)
+                                ok_p = ASRCcollectAxIndices(ckt->CKThead[di], ax_main, nz,
+                                                            km->KLUmatrixTrashCOO, patch_slot->idx,
+                                                            &cnt, STEP0_MAX_PATCH);
+                            else
+                                ok_p = DIOcollectAxIndices(ckt->CKThead[di], ax_main, nz,
+                                                           km->KLUmatrixTrashCOO, patch_slot->idx,
+                                                           &cnt, STEP0_MAX_PATCH);
+                        }
+                        if (ok_p) {
+                            patch_slot->cnt = cnt;
+                            patch_slot->idx_ready = 1;
+                        } else {
+                            patch_slot->idx_ready = -1;
+                        }
+                    }
+                    if (patch_slot->idx_ready != 1)
+                        patch_slot = NULL;
+                }
+            }
+            int want_has_ax = (rem_nl_count == 0) ? 0 : (patch_slot != NULL ? 2 : 1);
+
+            /* 1. Intra-timestep (MODEINITFLOAT, iter >= 1) delta bypass */
             if (step0_elig && !(ckt->CKTmode & MODEINITPRED) &&
                 km->KLUmatrixStep0Valid &&
                 km->KLUmatrixStep0JobEpoch == ckt->CKTjobEpoch &&
@@ -440,12 +549,19 @@ CKTload(CKTcircuit *ckt)
                 km->KLUmatrixStep0Ag0 == cap_ag0 &&
                 km->KLUmatrixStep0Ag1 == ckt->CKTag[1] &&
                 km->KLUmatrixStep0Gmin == ckt->CKTgmin &&
-                km->KLUmatrixStep0HasAx == (rem_nl_count > 0 ? 1 : 0) &&
+                km->KLUmatrixStep0HasAx == want_has_ax &&
                 km->KLUmatrixRhsStep0 != NULL && km->KLUmatrixRhsStep0Len >= rhs_len &&
-                (!km->KLUmatrixStep0HasAx || km->KLUmatrixAxStep0 != NULL) &&
+                (want_has_ax != 1 || km->KLUmatrixAxStep0 != NULL) &&
                 (!(cap_unit != NULL || want_latent) || km->KLUmatrixResCapValid))
             {
-                double * restrict ax_s0 = km->KLUmatrixStep0HasAx ? km->KLUmatrixAxStep0 : ax_main;
+                if (want_has_ax == 2) {
+                    const int pcnt = patch_slot->cnt;
+                    const int * restrict pidx = patch_slot->idx;
+                    const double * restrict pval = patch_slot->val;
+                    for (int p = 0; p < pcnt; p++)
+                        ax_main[pidx[p]] = pval[p];
+                }
+                double * restrict ax_s0 = (want_has_ax == 1) ? km->KLUmatrixAxStep0 : ax_main;
                 double * restrict rhs_s0 = km->KLUmatrixRhsStep0;
                 int cancel_risk = 0;
                 for (int k = 0; k < tls_count; k++) {
@@ -459,10 +575,17 @@ CKTload(CKTcircuit *ckt)
                     if (error) return(error);
                 }
                 if (__builtin_expect(!cancel_risk, 1)) {
-                    if (km->KLUmatrixStep0HasAx) {
+                    if (want_has_ax == 1) {
                         memcpy(ax_main, ax_s0, (size_t)nz * sizeof(double));
                         ax_main[nz] = 0.0;
                     } else {
+                        if (want_has_ax == 2) {
+                            const int pcnt = patch_slot->cnt;
+                            const int * restrict pidx = patch_slot->idx;
+                            double * restrict pval = patch_slot->val;
+                            for (int p = 0; p < pcnt; p++)
+                                pval[p] = ax_main[pidx[p]];
+                        }
                         ax_main[nz] = 0.0;
                     }
                     memcpy(rhs_main, rhs_s0, (size_t)rhs_len * sizeof(double));
@@ -618,7 +741,6 @@ CKTload(CKTcircuit *ckt)
                     rshunt_done = 1;
                 }
 #endif
-                int need_ax_s0 = (rem_nl_count > 0) ? 1 : 0;
                 if (!km->KLUmatrixRhsStep0 || km->KLUmatrixRhsStep0Len < rhs_len) {
                     free(km->KLUmatrixRhsStep0);
                     km->KLUmatrixRhsStep0 = NULL;
@@ -626,18 +748,26 @@ CKTload(CKTcircuit *ckt)
                     if (posix_memalign((void **)&km->KLUmatrixRhsStep0, 128, (size_t)rhs_len * sizeof(double)) == 0)
                         km->KLUmatrixRhsStep0Len = rhs_len;
                 }
-                if (need_ax_s0 && !km->KLUmatrixAxStep0) {
+                if (want_has_ax == 1 && !km->KLUmatrixAxStep0) {
                     if (posix_memalign((void **)&km->KLUmatrixAxStep0, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
                         km->KLUmatrixAxStep0 = NULL;
                 }
-                if (km->KLUmatrixRhsStep0 && (!need_ax_s0 || km->KLUmatrixAxStep0)) {
+                if (km->KLUmatrixRhsStep0 && (want_has_ax != 1 || km->KLUmatrixAxStep0)) {
                     memcpy(km->KLUmatrixRhsStep0, rhs_main, (size_t)rhs_len * sizeof(double));
-                    if (need_ax_s0) {
+                    if (want_has_ax == 1) {
                         memcpy(km->KLUmatrixAxStep0, ax_main, (size_t)nz * sizeof(double));
                         km->KLUmatrixAxStep0[nz] = 0.0;
+                    } else if (want_has_ax == 2) {
+                        const int pcnt = patch_slot->cnt;
+                        const int * restrict pidx = patch_slot->idx;
+                        double * restrict pval = patch_slot->val;
+                        for (int p = 0; p < pcnt; p++)
+                            pval[p] = ax_main[pidx[p]];
                     }
+                    if (patch_slot)
+                        patch_slot->persist_steps = 0;
                     km->KLUmatrixStep0Valid = 1;
-                    km->KLUmatrixStep0HasAx = need_ax_s0;
+                    km->KLUmatrixStep0HasAx = want_has_ax;
                     km->KLUmatrixStep0JobEpoch = ckt->CKTjobEpoch;
                     km->KLUmatrixStep0Time  = ckt->CKTtime;
                     km->KLUmatrixStep0Ag0   = cap_ag0;

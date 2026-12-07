@@ -32,4 +32,5 @@ extern int DIObindCSC (GENmodel*, CKTcircuit*) ;
 extern int DIObindCSCComplex (GENmodel*, CKTcircuit*) ;
 extern int DIObindCSCComplexToReal (GENmodel*, CKTcircuit*) ;
 extern int DIOloadKluPar (GENmodel*, CKTcircuit*, double*, double*) ;
+extern int DIOcollectAxIndices (GENmodel*, const double*, int, const double*, int*, int*, int) ;
 #endif

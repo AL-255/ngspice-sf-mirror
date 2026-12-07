@@ -913,4 +913,69 @@ DIOloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs)
         return DIOload(inModel, ckt);
     return dio_load_impl(inModel, ckt, 1, my_rhs ? my_rhs : ckt->CKTrhs);
 }
+
+int
+DIOcollectAxIndices(GENmodel *inModel, const double *ax_base, int nz,
+                    const double *trash_ptr, int *out_idx, int *inout_cnt, int max_cnt)
+{
+    DIOmodel *model = (DIOmodel *)inModel;
+    uintptr_t base_u = (uintptr_t)ax_base;
+    size_t max_b = (size_t)nz * sizeof(double);
+    int cnt = *inout_cnt;
+
+    for (; model != NULL; model = DIOnextModel(model)) {
+        for (DIOinstance *here = DIOinstances(model); here != NULL;
+             here = DIOnextInstance(here))
+        {
+            const double *ptrs[26] = {
+                here->DIOposPosPrimePtr,
+                here->DIOnegPosPrimePtr,
+                here->DIOposPrimePosPtr,
+                here->DIOposPrimeNegPtr,
+                here->DIOposPosPtr,
+                here->DIOnegNegPtr,
+                here->DIOposPrimePosPrimePtr,
+                here->DIOposPosSwPrimePtr,
+                here->DIOnegPosSwPrimePtr,
+                here->DIOposSwPrimePosPtr,
+                here->DIOposSwPrimeNegPtr,
+                here->DIOposSwPrimePosSwPrimePtr,
+                here->DIOtempPosPtr,
+                here->DIOtempPosPrimePtr,
+                here->DIOtempNegPtr,
+                here->DIOtempTempPtr,
+                here->DIOposTempPtr,
+                here->DIOposPrimeTempPtr,
+                here->DIOnegTempPtr,
+                here->DIOtempPosSwPrimePtr,
+                here->DIOposSwPrimeTempPtr,
+                here->DIOqpQpPtr,
+                here->DIOqpPosPrimePtr,
+                here->DIOqpNegPtr,
+                here->DIOposPrimeQpPtr,
+                here->DIOnegQpPtr
+            };
+            for (int j = 0; j < 26; j++) {
+                const double *p = ptrs[j];
+                if (!p || p == trash_ptr)
+                    continue;
+                uintptr_t off_b = (uintptr_t)p - base_u;
+                if (off_b >= max_b || (off_b & (sizeof(double) - 1u)) != 0)
+                    return 0;
+                int idx = (int)(off_b / sizeof(double));
+                int dup = 0;
+                for (int k = 0; k < cnt; k++) {
+                    if (out_idx[k] == idx) { dup = 1; break; }
+                }
+                if (!dup) {
+                    if (cnt >= max_cnt)
+                        return 0;
+                    out_idx[cnt++] = idx;
+                }
+            }
+        }
+    }
+    *inout_cnt = cnt;
+    return 1;
+}
 #endif

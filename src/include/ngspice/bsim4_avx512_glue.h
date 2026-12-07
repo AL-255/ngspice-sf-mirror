@@ -135,7 +135,7 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
     if (has_ov) return req;
     if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
-        return 1;
+        return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
     if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 && ckt->CKTmaxEqNum >= 1100)
         return 2;
     return 3;
@@ -500,8 +500,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 int *slot_gid = (int *)malloc((size_t)hcap * sizeof(int));
                 if (slot_gid) {
                     for (int s = 0; s < hcap; s++) {
-                        int min_hcnt = htt[s] ? 32 : 8;
-                        double min_hm = htt[s] ? 32.0 : 12.0;
+                        int min_hcnt = htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12 : 32) : 8;
+                        double min_hm = htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12.0 : 32.0) : 12.0;
                         int ok_geom = (hcnt[s] >= min_hcnt) ||
                                       ((count < 8192 || !htt[s]) && hcnt[s] >= 4 && hm_sum[s] >= min_hm);
                         if (ok_geom && nDigGeoms < 32000)
@@ -1732,6 +1732,92 @@ B4P(stampAvxStampsCore)(
 }
 
 static inline void
+B4P(stampAvxLaneDelta)(
+    const BSIM4Avx512Dyn * restrict dyn,
+    int lane,
+    const BSIM4Avx512Dyn * restrict sdyn,
+    int sl,
+    double * restrict my_ax,
+    double * restrict my_rhs)
+{
+    const int *off = dyn->kluOff16[lane];
+    int dn = dyn->dNodePrime[lane];
+    int gn = dyn->gNodePrime[lane];
+    int sn = dyn->sNodePrime[lane];
+    int bn = dyn->bNodePrime[lane];
+
+    double drd = sdyn->st_rhsd[sl] - dyn->st_rhsd[lane];
+    double drg = sdyn->st_rhsg[sl] - dyn->st_rhsg[lane];
+    double v34 = sdyn->st_v34[sl]  - dyn->st_v34[lane];
+    double v35 = sdyn->st_v35[sl]  - dyn->st_v35[lane];
+    double v44 = sdyn->st_v44[sl]  - dyn->st_v44[lane];
+    double v46 = sdyn->st_v46[sl]  - dyn->st_v46[lane];
+
+    if (dn) my_rhs[dn] += drd;
+    if (gn) my_rhs[gn] -= drg;
+    my_ax[off[0]] += v34;
+    my_ax[off[1]] += v35;
+    my_ax[off[4]] += v44;
+    my_ax[off[5]] += v46;
+
+    if (sn == 0 && bn == 0)
+        return;
+
+    double drb = sdyn->st_rhsb[sl] - dyn->st_rhsb[lane];
+    double drs = sdyn->st_rhss[sl] - dyn->st_rhss[lane];
+    double v36 = sdyn->st_v36[sl]  - dyn->st_v36[lane];
+    double v37 = sdyn->st_v37[sl]  - dyn->st_v37[lane];
+    double v47 = sdyn->st_v47[sl]  - dyn->st_v47[lane];
+    double v48 = sdyn->st_v48[sl]  - dyn->st_v48[lane];
+    double v51 = sdyn->st_v51[sl]  - dyn->st_v51[lane];
+    double v52 = sdyn->st_v52[sl]  - dyn->st_v52[lane];
+    double v53 = sdyn->st_v53[sl]  - dyn->st_v53[lane];
+    double v55 = sdyn->st_v55[sl]  - dyn->st_v55[lane];
+    double v58 = sdyn->st_v58[sl]  - dyn->st_v58[lane];
+    double v59 = sdyn->st_v59[sl]  - dyn->st_v59[lane];
+    double v60 = sdyn->st_v60[sl]  - dyn->st_v60[lane];
+    double v61 = sdyn->st_v61[sl]  - dyn->st_v61[lane];
+
+    if (sn == bn && dyn->topo_class == B4_TOPO_SB_SAME) {
+        my_rhs[sn]     += drs + drb;
+        my_ax[off[2]]  += v36 + v37;
+        my_ax[off[6]]  -= (v47 + v48);
+        my_ax[off[8]]  += (v58 - v51);
+        my_ax[off[9]]  += (v52 + v59);
+        my_ax[off[10]] += (v53 - v55) + (v60 + v61);
+    } else {
+        if (bn) my_rhs[bn] += drb;
+        if (sn) my_rhs[sn] += drs;
+        if (sn != 0 && bn != 0) {
+            my_ax[off[2]]  += v36;
+            my_ax[off[3]]  += v37;
+            my_ax[off[6]]  -= v47;
+            my_ax[off[7]]  -= v48;
+            my_ax[off[8]]  -= v51;
+            my_ax[off[9]]  += v52;
+            my_ax[off[10]] += v53;
+            my_ax[off[11]] -= v55;
+            my_ax[off[12]] += v58;
+            my_ax[off[13]] += v59;
+            my_ax[off[14]] += v60;
+            my_ax[off[15]] += v61;
+        } else if (sn != 0) {
+            my_ax[off[2]]  += v36;
+            my_ax[off[6]]  -= v47;
+            my_ax[off[8]]  -= v51;
+            my_ax[off[9]]  += v52;
+            my_ax[off[10]] += v53;
+        } else {
+            my_ax[off[3]]  += v37;
+            my_ax[off[7]]  -= v48;
+            my_ax[off[12]] += v58;
+            my_ax[off[13]] += v59;
+            my_ax[off[15]] += v61;
+        }
+    }
+}
+
+static inline void
 B4P(stampAvxDynDelta)(
     const BSIM4Avx512Dyn * restrict dyn,
     const BSIM4Avx512Stamps * restrict old_st,
@@ -1745,20 +1831,6 @@ B4P(stampAvxDynDelta)(
     for (int f = 0; f < 20; f++)
         dv[f] = nv[f] - ov[f];
     B4P(stampAvxStampsCore)(dyn, &del, my_ax, my_rhs);
-}
-
-static inline void
-B4P(stampAvxDynUnstamp)(
-    const BSIM4Avx512Dyn * restrict dyn,
-    double * restrict my_ax,
-    double * restrict my_rhs)
-{
-    BSIM4Avx512Stamps neg;
-    const v8d * restrict cv = (const v8d *)&dyn->st_rhsd;
-    v8d * restrict nv = (v8d *)&neg;
-    for (int f = 0; f < 20; f++)
-        nv[f] = -cv[f];
-    B4P(stampAvxStampsCore)(dyn, &neg, my_ax, my_rhs);
 }
 
 static inline int
@@ -1809,8 +1881,8 @@ B4P(stampAvxDyn)(
                 }
             }
         }
-    } else if (stamp_mode == 3) {
-        /* Constant series conductances off[16..21] are already present in AxStep0 */
+    } else if (stamp_mode == 3 || stamp_mode == 4) {
+        /* Constant series conductances off[16..21] are already present in AxStep0 / persistent Ax */
         B4P(stampAvxStampsCore)(dyn, (const BSIM4Avx512Stamps *)&dyn->st_rhsd, my_ax, my_rhs);
     } else if (stamp_mode == 1) {
         for (int lane = 0; lane < nact; lane++) {
@@ -2260,6 +2332,7 @@ typedef struct {
     int     src_bi[8];
     uint8_t src_lane[8];
     uint8_t hist_mask;
+    uint8_t delta_mask;
     double  vds[8];
     double  vgs[8];
     double  vbs[8];
@@ -2273,6 +2346,7 @@ typedef struct {
     int     src_bi[8];
     uint8_t src_lane[8];
     uint8_t hist_mask;
+    uint8_t delta_mask;
     int16_t gid[8];
     double  vds[8];
     double  vgs[8];
@@ -2361,6 +2435,12 @@ B4P(flushLut2dQueue)(
         while (k_end < qlen && q->src_bi[k_end] == bi)
             k_end++;
         int cnt = k_end - k;
+        if (stamp_mode == 3) {
+            for (int j = k; j < k_end; j++) {
+                if (q->delta_mask & (uint8_t)(1u << j))
+                    B4P(stampAvxLaneDelta)(d, (int)q->src_lane[j], sdyn, j, my_ax, my_rhs);
+            }
+        }
         for (int f = 0; f < B4_DYN_R1_VECS; f++) {
             for (int j = k; j < k_end; j++)
                 dst1[f][q->src_lane[j]] = src1[f][j];
@@ -2379,13 +2459,14 @@ B4P(flushLut2dQueue)(
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
             d->stamp_valid = 1;
-            if (stamp_mode == 0 || stamp_mode == 3)
+            if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi], d, InstArray, my_ax, my_rhs, stamp_mode);
         }
         k = k_end;
     }
     q->len = 0;
     q->hist_mask = 0;
+    q->delta_mask = 0;
 }
 
 static inline void
@@ -2512,6 +2593,12 @@ B4P(flushCompactQueue)(
         while (k_end < qlen && q->src_bi[k_end] == bi)
             k_end++;
         int cnt = k_end - k;
+        if (stamp_mode == 3) {
+            for (int j = k; j < k_end; j++) {
+                if (q->delta_mask & (uint8_t)(1u << j))
+                    B4P(stampAvxLaneDelta)(d, (int)q->src_lane[j], sdyn, j, my_ax, my_rhs);
+            }
+        }
         if (cnt == 1) {
             int dl0 = (int)q->src_lane[k];
             for (int f = 0; f < B4_DYN_R1_VECS; f++)
@@ -2548,13 +2635,14 @@ B4P(flushCompactQueue)(
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
             d->stamp_valid = 1;
-            if (stamp_mode == 0 || stamp_mode == 3)
+            if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi], d, InstArray, my_ax, my_rhs, stamp_mode);
         }
         k = k_end;
     }
     q->len = 0;
     q->hist_mask = 0;
+    q->delta_mask = 0;
 }
 
 /*
@@ -2569,6 +2657,7 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t  src_lane[16];
     uint8_t  is_last[16];
     uint16_t hist_mask;
+    uint16_t delta_mask;
     double   vds[16];
     double   vgs[16];
     double   vbs[16];
@@ -2707,6 +2796,12 @@ B4P(scatterCompactHalfDyn)(
         while (k_end < nhalf && q->src_bi[off + k_end] == bi)
             k_end++;
         int cnt = k_end - k;
+        if (stamp_mode == 3) {
+            for (int j = k; j < k_end; j++) {
+                if (q->delta_mask & (uint16_t)(1u << (off + j)))
+                    B4P(stampAvxLaneDelta)(d, (int)q->src_lane[off + j], sdyn, j, my_ax, my_rhs);
+            }
+        }
         if (cnt == 1) {
             int dl0 = (int)q->src_lane[off + k];
             for (int f = 0; f < B4_DYN_R1_VECS; f++)
@@ -2743,7 +2838,7 @@ B4P(scatterCompactHalfDyn)(
             d->last_active_step = ckt->CKTstat->STATaccepted;
             d->phys_valid = 1;
             d->stamp_valid = 1;
-            if (stamp_mode == 0 || stamp_mode == 3)
+            if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi], d, InstArray, my_ax, my_rhs, stamp_mode);
         }
         k = k_end;
@@ -2848,6 +2943,7 @@ B4P(flushCompactQueue16)(
 
     q->len = 0;
     q->hist_mask = 0;
+    q->delta_mask = 0;
 }
 
 #ifdef KLU
@@ -3477,6 +3573,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
         if (!cf_active && acc > lat->lastAccepted && acc >= 3 && is_pred) {
             const double * restrict v_acc =
                 (ckt->CKTtaPredActive && ckt->CKTtaSol[0]) ? ckt->CKTtaSol[0] : rhsOld;
+            const double * restrict v_prev =
+                (ckt->CKTtaPredActive && ckt->CKTtaSol[0] && ckt->CKTtaSol[1]) ? ckt->CKTtaSol[1] : NULL;
             int prev_acc = lat->lastAccepted;
             int delta_acc = (prev_acc >= 0) ? (acc - prev_acc) : 1;
             if (delta_acc < 1) delta_acc = 1;
@@ -3515,16 +3613,41 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     continue;
                 }
                 int is_dig = (ckt->CKTexpFast != 0) ? (int)d->is_digital_blk : 0;
+                const int can_reanchor = (d->is_digital_blk != 0 && ckt->CKTmaxEqNum >= 6000);
                 double vtol_b = is_dig ? vtol_dig : vtol_ana;
                 int streak_req = is_dig ? streak_req_dig : streak_req_ana;
                 double icap_floor = is_dig ? icap_floor_dig : icap_floor_ana;
                 int nact = d->n_active;
                 __mmask8 active_mask = (__mmask8)((1u << nact) - 1u);
-                double id_arr[8];
+
+                v8d vds_r, vgs_r, vbs_r;
+                B4P(gatherRawVoltages)(d, v_acc, &vds_r, &vgs_r, &vbs_r);
+                int ez_s = 0, ez_b = 0;
+                if (!B4P(blockCacheMatch)(d, vds_r, vgs_r, vbs_r, vtol_b, reltol, abstol,
+                                          ag0, 0, active_mask, &ez_s, &ez_b)) {
+                    d->latent_streak = 0;
+                    lat->statFailCache++;
+                    continue;
+                }
+
+                /* On large mixed-signal digital subtrees (N >= 3000, e.g. ti_cal_mux_m3 / picorv32),
+                 * re-anchor linear charge at v_acc so quiescent blocks inside an L1/L2 cache window freeze! */
+                v8d qb_now = d->qb_st, qg_now = d->qg_st, qd_now = d->qd_st;
+                if (can_reanchor && !ez_b) {
+                    v8d dvds_c = vds_r - d->base_vds;
+                    v8d dvgs_c = vgs_r - d->base_vgs;
+                    v8d dvbs_c = vbs_r - d->base_vbs;
+                    v8d dvgb_c = dvgs_c - dvbs_c;
+                    v8d dvbd_c = dvbs_c - dvds_c;
+                    qb_now = qb_now + (d->Cbgb * dvgb_c - d->Cbdb * dvbd_c - d->Cbsb * dvbs_c);
+                    qg_now = qg_now + (d->Cggb * dvgb_c - d->Cgdb * dvbd_c - d->Cgsb * dvbs_c);
+                    qd_now = qd_now + (d->Cdgb * dvgb_c - d->Cddb * dvbd_c - d->Cdsb * dvbs_c);
+                }
+                double id_arr[8], pqb[8], pqg[8], pqd[8];
                 v8_store(id_arr, d->Idtot);
-                const double *pqb = (const double *)&d->qb_st;
-                const double *pqg = (const double *)&d->qg_st;
-                const double *pqd = (const double *)&d->qd_st;
+                v8_store(pqb, qb_now);
+                v8_store(pqg, qg_now);
+                v8_store(pqd, qd_now);
                 int icap_ok = 1;
                 for (int lane = 0; lane < nact; lane++) {
                     int st = d->stateBase[lane];
@@ -3570,15 +3693,6 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     lat->statFailIcap++;
                     continue;
                 }
-                v8d vds_r, vgs_r, vbs_r;
-                B4P(gatherRawVoltages)(d, v_acc, &vds_r, &vgs_r, &vbs_r);
-                int ez_s = 0, ez_b = 0;
-                if (!B4P(blockCacheMatch)(d, vds_r, vgs_r, vbs_r, vtol_b, reltol, abstol,
-                                          ag0, 0, active_mask, &ez_s, &ez_b)) {
-                    d->latent_streak = 0;
-                    lat->statFailCache++;
-                    continue;
-                }
                 int inc = (d->last_active_step <= prev_acc) ? delta_acc : 1;
                 int ns = (int)d->latent_streak + inc;
                 d->latent_streak = (uint8_t)(ns > 255 ? 255 : ns);
@@ -3586,18 +3700,62 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     continue;
 
                 int nu = B4P(collectUniqueNodes)(d, N, uniq);
-                int snap_ok = 1;
+                int slew_ok = 1, snap_ok = 1;
+                const int check_slew = can_reanchor;
                 for (int k = 0; k < nu; k++) {
                     int u = uniq[k];
-                    double q_snap_u = 0.4 * (lat->isAnalogNode[u] ? vtol_ana : vtol_dig);
-                    if (lat->nodeFrozenCnt[u] > 0 && fabs(v_acc[u] - lat->vSnap[u]) > q_snap_u) {
-                        snap_ok = 0;
-                        break;
+                    double vtol_u = lat->isAnalogNode[u] ? vtol_ana : vtol_dig;
+                    double vu = v_acc[u];
+                    if (check_slew) {
+                        if (v_prev != NULL && fabs(vu - v_prev[u]) > 0.20 * vtol_u) {
+                            slew_ok = 0;
+                            break;
+                        }
+                        if (fabs(rhsOld[u] - vu) > 0.20 * vtol_u) {
+                            slew_ok = 0;
+                            break;
+                        }
                     }
+                    if (lat->nodeFrozenCnt[u] > 0) {
+                        double vs = lat->vSnap[u];
+                        if (fabs(vu - vs) > 0.40 * vtol_u ||
+                            (check_slew && fabs(rhsOld[u] - vs) > 0.35 * vtol_u))
+                        {
+                            snap_ok = 0;
+                        }
+                    }
+                }
+                if (!slew_ok) {
+                    d->latent_streak = 0;
+                    lat->statFailCache++;
+                    continue;
                 }
                 if (!snap_ok) {
                     lat->statFailSnap++;
                     continue;
+                }
+
+                if (can_reanchor) {
+                    if (!ez_b) {
+                        v8d vgb_r = vgs_r - vbs_r;
+                        v8d vbd_r = vbs_r - vds_r;
+                        bsim4_avx512_update_conv_lin_mask(d, vds_r, vgs_r, vbs_r, active_mask);
+                        d->base_vds = vds_r;
+                        d->base_vgs = vgs_r;
+                        d->base_vbs = vbs_r;
+                        d->base_Idtot = d->Idtot;
+                        d->base_Ibtot = d->Ibtot;
+                        d->qb_st = qb_now;
+                        d->qg_st = qg_now;
+                        d->qd_st = qd_now;
+                        d->q_lin_g = -d->Cggb * vgb_r + d->Cgdb * vbd_r + d->Cgsb * vbs_r;
+                        d->q_lin_d = -d->Cdgb * vgb_r + d->Cddb * vbd_r + d->Cdsb * vbs_r;
+                        d->q_lin_b = -d->Cbgb * vgb_r + d->Cbdb * vbd_r + d->Cbsb * vbs_r;
+                    } else {
+                        d->last_vds = vds_r;
+                        d->last_vgs = vgs_r;
+                        d->last_vbs = vbs_r;
+                    }
                 }
 
                 for (int k = 0; k < nu; k++) {
@@ -3735,8 +3893,8 @@ B4P(evalAvxRangeListEx)(
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_step_iter < eff_f32_it && ckt->CKTag[0] <= 1.5e12);
     const double eff_vtol = (use_f32x16 && vtol > 0.0 && vtol < 1.0e-5) ? 1.0e-5 : vtol;
-    if (dc_only || need_aos || (stamp_mode != 3 && !use_f32x16 && (nBlocks <= 4 || vtol < 0.0 || compact_max <= 0))) {
-        if (stamp_mode == 3) {
+    if (dc_only || need_aos || (stamp_mode < 3 && !use_f32x16 && (nBlocks <= 4 || vtol < 0.0 || compact_max <= 0))) {
+        if (stamp_mode >= 3) {
             if (cancel_risk_out) *cancel_risk_out = 1;
             return;
         }
@@ -3775,19 +3933,21 @@ B4P(evalAvxRangeListEx)(
     const double one_p_xf = 1.0 + xfact;
 
     B4P(CompactQueue) q[2];
-    q[0].len = 0; q[0].hist_mask = 0;
-    q[1].len = 0; q[1].hist_mask = 0;
+    q[0].len = 0; q[0].hist_mask = 0; q[0].delta_mask = 0;
+    q[1].len = 0; q[1].hist_mask = 0; q[1].delta_mask = 0;
     B4P(Lut2dQueue) qlut;
-    qlut.len = 0; qlut.hist_mask = 0;
+    qlut.len = 0; qlut.hist_mask = 0; qlut.delta_mask = 0;
     BSIM4AvxLutSet *lut_set = (ckt->CKTexpFast && nBlocks > 0)
                             ? (BSIM4AvxLutSet *)blocks[0].lutSet : NULL;
     B4P(CompactQueue16) q16[2];
-    q16[0].len = 0; q16[0].hist_mask = 0;
-    q16[1].len = 0; q16[1].hist_mask = 0;
+    q16[0].len = 0; q16[0].hist_mask = 0; q16[0].delta_mask = 0;
+    q16[1].len = 0; q16[1].hist_mask = 0; q16[1].delta_mask = 0;
     struct {
         int bi;
         int same_step;
+        int do_delta;
         v8d vds, vgs, vbs;
+        BSIM4Avx512Stamps old_st;
     } pend[2];
     pend[0].bi = -1;
     pend[1].bi = -1;
@@ -4053,7 +4213,8 @@ B4P(evalAvxRangeListEx)(
         if ((hit_mask && n_miss <= eff_compact) ||
             (nBlocks > 4 && lut_m && __builtin_popcount((unsigned int)lut_m) >= 4)) {
             /* Service any stationary lanes in-place, then route moving z=0 digital lanes
-             * to zero-gather qlut (~14 cyc/lane) and stacked/analog lanes to BSIM4 q16/q! */
+             * to zero-gather qlut (~14 cyc/lane) and stacked/analog lanes to BSIM4 q16/q!
+             * In stamp_mode == 3, moving lanes apply per-lane (new - old) delta stamps on flush! */
             if (hit_mask) {
                 if (same_step) {
                     __mmask8 sync_m = hit_mask & ~ez_step_mask;
@@ -4066,8 +4227,6 @@ B4P(evalAvxRangeListEx)(
                                                              s0, s1, s2, s3, hit_mask);
                 }
             }
-            if (do_delta)
-                B4P(stampAvxDynUnstamp)(d, my_ax, my_rhs);
 
             d->pending_lanes = (uint8_t)n_miss;
             double lvds[8], lvgs[8], lvbs[8];
@@ -4089,6 +4248,8 @@ B4P(evalAvxRangeListEx)(
                 qlut.vds[pos]      = lvds[lane];
                 qlut.vgs[pos]      = lvgs[lane];
                 qlut.vbs[pos]      = lvbs[lane];
+                if (do_delta)
+                    qlut.delta_mask |= (uint8_t)(1u << pos);
                 if (same_step) {
                     qlut.hist_mask |= (uint8_t)(1u << pos);
                     qlut.hb[pos] = phb[lane];
@@ -4119,6 +4280,8 @@ B4P(evalAvxRangeListEx)(
                         qt16->vds[pos]      = lvds[lane];
                         qt16->vgs[pos]      = lvgs[lane];
                         qt16->vbs[pos]      = lvbs[lane];
+                        if (do_delta)
+                            qt16->delta_mask |= (uint16_t)(1u << pos);
                         if (same_step) {
                             qt16->hist_mask |= (uint16_t)(1u << pos);
                             qt16->hb[pos] = phb[lane];
@@ -4144,6 +4307,8 @@ B4P(evalAvxRangeListEx)(
                         qt->vds[pos]      = lvds[lane];
                         qt->vgs[pos]      = lvgs[lane];
                         qt->vbs[pos]      = lvbs[lane];
+                        if (do_delta)
+                            qt->delta_mask |= (uint8_t)(1u << pos);
                         if (same_step) {
                             qt->hist_mask |= (uint8_t)(1u << pos);
                             qt->hb[pos] = phb[lane];
@@ -4165,17 +4330,22 @@ B4P(evalAvxRangeListEx)(
 
         /* Full or heavy non-LUT miss: evaluate block in-place directly (16-lane paired in exp_fast!) */
         if (use_f32x16) {
-            if (do_delta)
-                B4P(stampAvxDynUnstamp)(d, my_ax, my_rhs);
             int t = blk->has_trap_tunnel ? 1 : 0;
             if (pend[t].bi < 0) {
                 pend[t].bi        = bi;
                 pend[t].same_step = same_step;
+                pend[t].do_delta  = do_delta;
+                if (do_delta)
+                    pend[t].old_st = *(const BSIM4Avx512Stamps *)&d->st_rhsd;
                 pend[t].vds       = vds;
                 pend[t].vgs       = vgs;
                 pend[t].vbs       = vbs;
             } else {
                 int bi0 = pend[t].bi;
+                int delta0 = pend[t].do_delta;
+                BSIM4Avx512Stamps old_st1;
+                if (do_delta)
+                    old_st1 = *(const BSIM4Avx512Stamps *)&d->st_rhsd;
                 pend[t].bi = -1;
                 BSIM4Avx512Dyn * restrict d0 = &dyn[bi0];
                 bsim4_avx512_eval_pair16_f32(
@@ -4191,19 +4361,23 @@ B4P(evalAvxRangeListEx)(
                 d0->last_active_step = ckt->CKTstat->STATaccepted;
                 d0->phys_valid = 1;
                 d0->stamp_valid = 1;
-                if (stamp_mode == 0 || (stamp_mode == 3 && pend[t].same_step))
+                if (stamp_mode == 0)
                     B4P(stampAvxDyn)(&blocks[bi0], d0, InstArray, my_ax, my_rhs, stamp_mode);
+                else if (delta0)
+                    B4P(stampAvxDynDelta)(d0, &pend[t].old_st, my_ax, my_rhs);
 
                 d->last_time = ckt->CKTtime;
                 d->last_ag0 = ag0; d->last_ag1 = ag1; d->last_ag2 = ag2; d->last_ag3 = ag3;
                 d->last_gmin = ckt->CKTgmin;
                 d->last_int_mode = int_mode;
-                d->last_s0 = s0; d->last_s1 = s1; d->last_s2 = s2; d->last_s3 = s3;
+                d->last_s0 = s0; d->last_s1 = s1; d0->last_s2 = s2; d->last_s3 = s3;
                 d->last_active_step = ckt->CKTstat->STATaccepted;
                 d->phys_valid = 1;
                 d->stamp_valid = 1;
-                if (stamp_mode == 0 || do_delta)
+                if (stamp_mode == 0)
                     B4P(stampAvxDyn)(blk, d, InstArray, my_ax, my_rhs, stamp_mode);
+                else if (do_delta)
+                    B4P(stampAvxDynDelta)(d, &old_st1, my_ax, my_rhs);
             }
             continue;
         }
@@ -4255,8 +4429,10 @@ B4P(evalAvxRangeListEx)(
             d0->last_active_step = ckt->CKTstat->STATaccepted;
             d0->phys_valid = 1;
             d0->stamp_valid = 1;
-            if (stamp_mode == 0 || (stamp_mode == 3 && pend[0].same_step))
+            if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi0], d0, InstArray, my_ax, my_rhs, stamp_mode);
+            else if (pend[0].do_delta)
+                B4P(stampAvxDynDelta)(d0, &pend[0].old_st, my_ax, my_rhs);
 
             d1->last_time = ckt->CKTtime;
             d1->last_ag0 = ag0; d1->last_ag1 = ag1; d1->last_ag2 = ag2; d1->last_ag3 = ag3;
@@ -4266,8 +4442,10 @@ B4P(evalAvxRangeListEx)(
             d1->last_active_step = ckt->CKTstat->STATaccepted;
             d1->phys_valid = 1;
             d1->stamp_valid = 1;
-            if (stamp_mode == 0 || (stamp_mode == 3 && pend[1].same_step))
+            if (stamp_mode == 0)
                 B4P(stampAvxDyn)(&blocks[bi1], d1, InstArray, my_ax, my_rhs, stamp_mode);
+            else if (pend[1].do_delta)
+                B4P(stampAvxDynDelta)(d1, &pend[1].old_st, my_ax, my_rhs);
         } else {
             for (int t = 0; t < 2; t++) {
                 if (pend[t].bi >= 0) {
@@ -4287,8 +4465,10 @@ B4P(evalAvxRangeListEx)(
                     d0->last_active_step = ckt->CKTstat->STATaccepted;
                     d0->phys_valid = 1;
                     d0->stamp_valid = 1;
-                    if (stamp_mode == 0 || (stamp_mode == 3 && pend[t].same_step))
+                    if (stamp_mode == 0)
                         B4P(stampAvxDyn)(&blocks[bi0], d0, InstArray, my_ax, my_rhs, stamp_mode);
+                    else if (pend[t].do_delta)
+                        B4P(stampAvxDynDelta)(d0, &pend[t].old_st, my_ax, my_rhs);
                 }
             }
         }
