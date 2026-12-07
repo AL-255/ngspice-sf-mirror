@@ -16,6 +16,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #include <stdint.h>
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpdefs.h"
 #include "ngspice/wordlist.h"
 #include "../misc/tilde.h"
@@ -165,6 +166,38 @@ static wordlist *bracexpand(const wordlist *w_exp)
 
     /* Test for '{' and glob if there is one */
     if (offset_ocurl != ~(size_t) 0) {
+#if NGSPICE_OPT_GENERAL
+        /* Zero-allocation in-place fast-path for single unnested brace without comma,
+         * e.g. "{const}.vout_dc[const.k_i]" -> "const.vout_dc[const.k_i]". */
+        char *s_mut = w_exp->wl_word;
+        char *open_p = s_mut + offset_ocurl;
+        char *close_p = NULL;
+        bool simple_single = TRUE;
+        for (char *q = open_p + 1; *q != '\0'; q++) {
+            char c = *q;
+            if (c == cp_comma || c == cp_ocurl) {
+                simple_single = FALSE;
+                break;
+            }
+            if (c == cp_ccurl) {
+                close_p = q;
+                for (char *r = q + 1; *r != '\0'; r++) {
+                    if (*r == cp_ocurl) {
+                        simple_single = FALSE;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (simple_single && close_p != NULL) {
+            size_t inner_len = (size_t)(close_p - (open_p + 1));
+            size_t tail_len = strlen(close_p + 1);
+            memmove(open_p, open_p + 1, inner_len);
+            memmove(open_p + inner_len, close_p + 1, tail_len + 1);
+            return (wordlist *)w_exp;
+        }
+#endif
         /* Found a brace, so glob */
         wordlist_l *wll_glob = brac1(offset_ocurl, wl_word);
 

@@ -295,7 +295,8 @@ static bool inexpansionS = 0;   /* flag subckt expansion phase */
 static bool incontrolS = 0;     /* flag control code sections */
 static bool firstsignalS = 1;
 static dico_t *dicoS = NULL;
-static dico_t *dicos_list[100];
+static dico_t **dicos_list = NULL;
+static int dicos_cap = 0;
 
 
 static void
@@ -846,13 +847,19 @@ int
 nupa_add_dicoslist(void)
 {
     int i;
-    for (i = 0; i < 100; i++)
+    for (i = 0; i < dicos_cap; i++)
         if (dicos_list[i] == NULL) {
             dicos_list[i] = dicoS;
-            break;
+            return i;
         }
-
-    return (i);
+    int new_cap = (dicos_cap == 0) ? 256 : (dicos_cap * 2);
+    dicos_list = TREALLOC(dico_t *, dicos_list, new_cap);
+    for (i = dicos_cap; i < new_cap; i++)
+        dicos_list[i] = NULL;
+    i = dicos_cap;
+    dicos_cap = new_cap;
+    dicos_list[i] = dicoS;
+    return i;
 }
 
 
@@ -860,7 +867,8 @@ nupa_add_dicoslist(void)
 void
 nupa_rem_dicoslist(int ir)
 {
-    dicos_list[ir] = NULL;
+    if (ir >= 0 && ir < dicos_cap)
+        dicos_list[ir] = NULL;
 }
 
 
@@ -868,5 +876,6 @@ nupa_rem_dicoslist(int ir)
 void
 nupa_set_dicoslist(int ir)
 {
-    dicoS = dicos_list[ir];
+    if (ir >= 0 && ir < dicos_cap)
+        dicoS = dicos_list[ir];
 }

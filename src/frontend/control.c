@@ -6,6 +6,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 /* The front-end command loop.  */
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpdefs.h"
 
 #include "control.h"
@@ -111,24 +112,185 @@ pwlist_echo(wordlist *wlist, char *name)   /*CDHW used to perform function of se
 static void
 ctl_free(struct control *ctrl)
 {
-    if (!ctrl) {
+    while (ctrl) {
+        struct control *next = ctrl->co_next;
+        wl_free(ctrl->co_cond);
+        ctrl->co_cond = NULL;
+        txfree(ctrl->co_foreachvar);
+        ctrl->co_foreachvar = NULL;
+        wl_free(ctrl->co_text);
+        ctrl->co_text = NULL;
+        ctl_free(ctrl->co_children);
+        ctrl->co_children = NULL;
+        ctl_free(ctrl->co_elseblock);
+        ctrl->co_elseblock = NULL;
+        ctrl->co_next = NULL;
+        txfree(ctrl);
+        ctrl = next;
+    }
+}
+
+#if NGSPICE_OPT_GENERAL
+extern int ng_skip_vlink2_gc;
+int ng_cmd_fast_clean = 0;
+
+static void
+control_prepare_fast_stmt(struct control *bl)
+{
+    bl->co_fast_checked = 1;
+    wordlist *wt = bl->co_text;
+    if (!wt || !wt->wl_word || !*wt->wl_word)
         return;
+
+    const char *cmd0 = wt->wl_word;
+    if (strchr(cmd0, '$') || strchr(cmd0, '`') || strchr(cmd0, '{') || cmd0[0] == '~')
+        return;
+
+    for (wordlist *w = wt; w; w = w->wl_next) {
+        const char *s = w->wl_word;
+        if (!s)
+            return;
+        if (eq(s, ";"))
+            return;
+        if (strchr(s, '$'))
+            bl->co_has_dollar = 1;
+        if (strchr(s, '`'))
+            bl->co_has_bquote = 1;
+        if (strchr(s, '{') || s[0] == '~')
+            bl->co_has_glob = 1;
     }
 
-    wl_free(ctrl->co_cond);
-    ctrl->co_cond = NULL;
-    txfree(ctrl->co_foreachvar);
-    ctrl->co_foreachvar = NULL;
-    wl_free(ctrl->co_text);
-    ctrl->co_text = NULL;
-    ctl_free(ctrl->co_children);
-    ctrl->co_children = NULL;
-    ctl_free(ctrl->co_elseblock);
-    ctrl->co_elseblock = NULL;
-    ctl_free(ctrl->co_next);
-    ctrl->co_next = NULL;
-    txfree(ctrl);
+    int i;
+    for (i = 0; cp_coms[i].co_comname; i++) {
+        if (strcasecmp(cp_coms[i].co_comname, cmd0) == 0)
+            break;
+    }
+    struct comm *command = &cp_coms[i];
+    if (!command->co_comname || !command->co_func || (ft_nutmeg && command->co_spiceonly))
+        return;
+
+    bool is_noredir = FALSE;
+    for (i = 0; noredirect[i]; i++) {
+        if (strcasecmp(cmd0, noredirect[i]) == 0) {
+            is_noredir = TRUE;
+            break;
+        }
+    }
+    if (!is_noredir) {
+        for (wordlist *w = wt->wl_next; w; w = w->wl_next) {
+            const char *s = w->wl_word;
+            if (strchr(s, '>') || strchr(s, '<'))
+                return;
+        }
+    }
+    bl->co_no_redirect = 1;
+    bl->co_fast_com = command;
+
+    if (strcasecmp(cmd0, "source") == 0 ||
+        strcasecmp(cmd0, "option") == 0 ||
+        strcasecmp(cmd0, "options") == 0 ||
+        strcasecmp(cmd0, "op") == 0 ||
+        strcasecmp(cmd0, "ac") == 0 ||
+        strcasecmp(cmd0, "tran") == 0 ||
+        strcasecmp(cmd0, "destroy") == 0 ||
+        strcasecmp(cmd0, "remcirc") == 0)
+    {
+        bl->co_vlink2_clean = 1;
+    }
 }
+
+static bool
+docommand_try_fast(struct control *bl)
+{
+    if (cp_debug || cp_echo || !cp_csep || cp_csep[0] != ';' || cp_csep[1] != '\0')
+        return FALSE;
+
+    if (!bl->co_fast_checked)
+        control_prepare_fast_stmt(bl);
+
+    struct comm *command = bl->co_fast_com;
+    if (!command || bl->co_has_bquote || !bl->co_no_redirect)
+        return FALSE;
+
+    /* Zero-arg pure commands (e.g. 'op', 'remcirc'): zero wordlist allocation! */
+    if (!bl->co_has_dollar && !bl->co_has_glob && bl->co_text->wl_next == NULL) {
+        if (0 < command->co_minargs)
+            return FALSE;
+        ng_cmd_fast_clean = 0;
+        command->co_func(NULL);
+        if (bl->co_vlink2_clean || ng_cmd_fast_clean)
+            ng_skip_vlink2_gc = 1;
+        cp_periodic();
+        return TRUE;
+    }
+
+    wordlist *wlist = wl_copy(bl->co_text);
+    if (bl->co_has_dollar) {
+        wlist = cp_variablesubst(wlist);
+        if (!wlist || !wlist->wl_word) {
+            wl_free(wlist);
+            return TRUE;
+        }
+    }
+
+    bool need_bquote = FALSE;
+    bool need_glob = (bl->co_has_glob != 0);
+    bool has_semi_or_redir = FALSE;
+    int nargs = 0;
+    for (wordlist *w = wlist->wl_next; w; w = w->wl_next) {
+        const char *s = w->wl_word;
+        if (!s) {
+            has_semi_or_redir = TRUE;
+            break;
+        }
+        if (s[0] == ';' && s[1] == '\0') {
+            has_semi_or_redir = TRUE;
+            break;
+        }
+        if (bl->co_has_dollar) {
+            if (strchr(s, '`'))
+                need_bquote = TRUE;
+            if (!need_glob && (strchr(s, '{') || s[0] == '~'))
+                need_glob = TRUE;
+            if (strcasecmp(command->co_comname, "let") != 0 &&
+                (strchr(s, '>') || strchr(s, '<')))
+            {
+                has_semi_or_redir = TRUE;
+                break;
+            }
+        }
+        nargs++;
+    }
+
+    if (need_bquote || has_semi_or_redir) {
+        wl_free(wlist);
+        return FALSE;
+    }
+
+    if (need_glob && !eq(wlist->wl_word, "circbyline")) {
+        wlist = cp_doglob(wlist);
+        if (!wlist || !wlist->wl_word) {
+            wl_free(wlist);
+            return TRUE;
+        }
+        nargs = wl_length(wlist->wl_next);
+    }
+
+    if (nargs < command->co_minargs || nargs > command->co_maxargs) {
+        wl_free(wlist);
+        return FALSE;
+    }
+
+    ng_cmd_fast_clean = 0;
+    command->co_func(wlist->wl_next);
+    wl_free(wlist);
+
+    if (bl->co_vlink2_clean || ng_cmd_fast_clean)
+        ng_skip_vlink2_gc = 1;
+    cp_periodic();
+    return TRUE;
+}
+#endif
 
 
 /* Note that we only do io redirection when we get to here - we also
@@ -536,6 +698,10 @@ doblock(struct control *bl, int *num)
         break;
 
     case CO_STATEMENT:
+#if NGSPICE_OPT_GENERAL
+        if (docommand_try_fast(bl))
+            break;
+#endif
         docommand(wl_copy(bl->co_text));
         break;
 

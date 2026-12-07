@@ -68,7 +68,11 @@ CKTload(CKTcircuit *ckt)
     ckt->CKTstat->devCounts[DEVmaxnum]++;
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    startTime = ckt->CKTfromStash ? 0.0 : SPfrontEnd->IFseconds();
+#else
     startTime = SPfrontEnd->IFseconds();
+#endif
     size = SMPmatSize(ckt->CKTmatrix);
 #ifdef STEPDEBUG
     noncon = ckt->CKTnoncon;
@@ -634,7 +638,12 @@ after_device_loads:
     /* SMPprint(ckt->CKTmatrix, stdout); if you want to debug, this is a
     good place to start ... */
 
+#if NGSPICE_OPT_GENERAL
+    if (!ckt->CKTfromStash)
+        ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+#else
     ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds()-startTime;
+#endif
     return(OK);
 }
 

@@ -3427,6 +3427,22 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                         }
                     }
                     else
+#elif defined(COMPLEX) && NGSPICE_OPT_GENERAL
+                    if (!IS_ZERO (ukk) && llen > 1)
+                    {
+                        Entry inv_ukk, one_c, xi_tmp ;
+                        one_c.Real = 1.0 ;
+                        one_c.Imag = 0.0 ;
+                        DIV (inv_ukk, one_c, ukk) ;
+                        for (p = 0 ; p < llen ; p++)
+                        {
+                            i = Li [p] ;
+                            xi_tmp = X [i] ;
+                            CLEAR (X [i]) ;
+                            MULT (Lx [p], xi_tmp, inv_ukk) ;
+                        }
+                    }
+                    else
 #endif
                     for (p = 0 ; p < llen ; p++)
                     {
@@ -3795,6 +3811,22 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                                 Lxr [p] = Xr [i] * inv_ukk ;
                                 Xr [i] = 0.0 ;
                             }
+                        }
+                    }
+                    else
+#elif defined(COMPLEX) && NGSPICE_OPT_GENERAL
+                    if (!IS_ZERO (ukk) && llen > 1)
+                    {
+                        Entry inv_ukk, one_c, xi_tmp ;
+                        one_c.Real = 1.0 ;
+                        one_c.Imag = 0.0 ;
+                        DIV (inv_ukk, one_c, ukk) ;
+                        for (p = 0 ; p < llen ; p++)
+                        {
+                            i = Li [p] ;
+                            xi_tmp = X [i] ;
+                            CLEAR (X [i]) ;
+                            MULT (Lx [p], xi_tmp, inv_ukk) ;
                         }
                     }
                     else

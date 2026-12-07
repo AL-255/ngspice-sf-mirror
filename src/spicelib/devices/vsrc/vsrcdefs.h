@@ -51,6 +51,9 @@ typedef struct sVSRCinstance {
     int VSRCfunctionOrder;  /* order of the function for the source */
     int VSRCrBreakpt;       /* pwl repeat breakpoint index */
     double  VSRCbreak_time; /* time of most-recent breakpoint */
+#if NGSPICE_OPT_GENERAL
+    unsigned int VSRCjobEpoch;
+#endif
     double *VSRCcoeffs; /* pointer to array of coefficients */
 
     double VSRCdcValue; /* DC and TRANSIENT value of source */

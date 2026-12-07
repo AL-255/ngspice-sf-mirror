@@ -4,6 +4,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/bool.h"
 #include "ngspice/wordlist.h"
 #include "ngspice/defines.h"
@@ -858,6 +859,18 @@ wordlist *cp_variablesubst(wordlist *wlist)
             if (ciprefix("a$poly$", wl->wl_word))
                 break;
 
+#if NGSPICE_OPT_GENERAL
+            /* Fast-path '$&{...}': span_var_expr stops at '{', which previously evaluated
+             * invalid variable "&", printed "Error: &: no such variable." to stderr,
+             * and stripped "$&". Strip "$&" in-place with zero allocations and zero stderr I/O. */
+            if (s_dollar[1] == '&' && s_dollar[2] == '{') {
+                int prefix_len_fast = (int)(s_dollar - wl->wl_word);
+                memmove(s_dollar, s_dollar + 2, strlen(s_dollar + 2) + 1);
+                i = prefix_len_fast;
+                continue;
+            }
+#endif
+
             int prefix_len = (int) (s_dollar - wl->wl_word);
 
             char *tail = span_var_expr(s_dollar + 1);
@@ -974,7 +987,10 @@ wordlist *vareval(/* NOT const */ char *string)
             }
         }
         if (!v) {
-            fprintf(cp_err, "Error: %s: no such variable.\n", string);
+#if NGSPICE_OPT_GENERAL
+            if (!(string[0] == '&' && string[1] == '\0'))
+#endif
+                fprintf(cp_err, "Error: %s: no such variable.\n", string);
             txfree(oldstring);
             return NULL;
         }

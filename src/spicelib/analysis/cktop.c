@@ -6,6 +6,7 @@ Modified: 2005 Paolo Nenzi - Restructured
 **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/smpdefs.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
@@ -33,6 +34,52 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
     /* If this is called from dc simulation, don't set "op" */
     if (ckt->CKTcurJob->JOBtype != 2 && (!ckt->CKTnoOpIter || ckt->CKTnumGminSteps >= 1 || ckt->CKTnumSrcSteps >= 1))
         SetAnalyse("op", 0);
+#endif
+
+#if NGSPICE_OPT_GENERAL
+    if (ckt->CKThasWarmDcOp && !ckt->CKTnoOpIter &&
+        (firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
+        !ckt->CKThadNodeset && !ckt->CKTsenInfo && ckt->CKTmatrix)
+    {
+        int mat_sz = SMPmatSize(ckt->CKTmatrix);
+        int has_ic = 0;
+        for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+            if (nd->icGiven || nd->nsGiven) {
+                has_ic = 1;
+                break;
+            }
+        }
+        if (!has_ic && ckt->CKTwarmDcOpRhs && ckt->CKTwarmDcOpRhsLen >= mat_sz + 1 &&
+            (ckt->CKTnumStates <= 0 ||
+             (ckt->CKTwarmDcOpState0 && ckt->CKTwarmDcOpStateLen >= ckt->CKTnumStates)))
+        {
+            memcpy(ckt->CKTrhsOld, ckt->CKTwarmDcOpRhs, (size_t)(mat_sz + 1) * sizeof(double));
+            if (ckt->CKTnumStates > 0 && ckt->CKTstate0) {
+                memcpy(ckt->CKTstate0, ckt->CKTwarmDcOpState0,
+                       (size_t)ckt->CKTnumStates * sizeof(double));
+            }
+            double saved_reltol = ckt->CKTreltol;
+            double saved_vntol  = ckt->CKTvoltTol;
+            double saved_abstol = ckt->CKTabstol;
+            ckt->CKTreltol  = saved_reltol * 0.05;
+            ckt->CKTvoltTol = saved_vntol  * 0.05;
+            ckt->CKTabstol  = saved_abstol * 0.1;
+            ckt->CKTmode = continuemode;
+            converged = NIiter(ckt, 28);
+            ckt->CKTreltol  = saved_reltol;
+            ckt->CKTvoltTol = saved_vntol;
+            ckt->CKTabstol  = saved_abstol;
+            if (converged == 0)
+                return 0;
+            /* Fall back cleanly to cold MODEINITJCT */
+            ckt->CKTjobEpoch++;
+            if (ckt->CKTjobEpoch == 0)
+                ckt->CKTjobEpoch = 1;
+            memset(ckt->CKTrhsOld, 0, (size_t)(mat_sz + 1) * sizeof(double));
+            if (ckt->CKTnumStates > 0 && ckt->CKTstate0)
+                memset(ckt->CKTstate0, 0, (size_t)ckt->CKTnumStates * sizeof(double));
+        }
+    }
 #endif
 
     ckt->CKTmode = firstmode;

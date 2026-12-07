@@ -44,10 +44,651 @@ Author: 1985 Wayne A. Christopher
 #include "ngspice/stringskip.h"
 #include "ngspice/randnumb.h"
 #include "ngspice/compatmode.h"
+#if NGSPICE_OPT_GENERAL
+#include <sys/stat.h>
+#include <stdint.h>
+#include "ngspice/tskdefs.h"
+#ifdef XSPICE
+#include "ngspice/evt.h"
+#endif
+#include "../spicelib/devices/vsrc/vsrcdefs.h"
+#include "../spicelib/devices/isrc/isrcdefs.h"
+#endif
 
 static struct card *com_options = NULL;
 static struct card *mc_deck = NULL;
 static struct card *recent_deck = NULL;
+
+#if NGSPICE_OPT_GENERAL
+extern wordlist *sourceinfo;
+extern unsigned long long ng_rng_draw_gen;
+extern INPmodel *modtab;
+extern NGHASHPTR modtabhash;
+extern unsigned long modtab_gen;
+extern int DCtran_step_quit(CKTcircuit *ckt);
+extern void dbfree(struct dbcomm *db);
+extern void rem_tlist(struct pt_temper *p);
+extern char *inp_pathresolve(const char *name);
+
+int ng_remcirc_no_stash = 0;
+
+typedef struct {
+    int is_isrc;
+    void *inst;
+    int functionType;
+    int functionOrder;
+    double *coeffs;
+    double dcValue;
+    double mValue;
+    double acPhase;
+    double acMag;
+    double acReal;
+    double acImag;
+    double r;
+    double rdelay;
+    unsigned dcGiven : 1;
+    unsigned mGiven : 1;
+    unsigned acGiven : 1;
+    unsigned acMGiven : 1;
+    unsigned acPGiven : 1;
+    unsigned funcTGiven : 1;
+    unsigned coeffsGiven : 1;
+    unsigned rGiven : 1;
+} NgSrcSnapEntry;
+
+#define NG_CIRC_STASH_CAP     2048
+#define NG_CIRC_STASH_BUCKETS 4096
+
+typedef struct NgCircStashNode {
+    char *key;
+    uint32_t compat_mask;
+    dev_t st_dev;
+    ino_t st_ino;
+    off_t st_size;
+    time_t mtime_sec;
+    long mtime_nsec;
+    struct circ *ct;
+    struct NgCircStashNode *hnext;
+    struct NgCircStashNode *lru_prev;
+    struct NgCircStashNode *lru_next;
+} NgCircStashNode;
+
+static NgCircStashNode *ng_stash_buckets[NG_CIRC_STASH_BUCKETS];
+static NgCircStashNode *ng_stash_lru_head = NULL;
+static NgCircStashNode *ng_stash_lru_tail = NULL;
+static int ng_stash_count = 0;
+
+static uint32_t
+ng_get_compat_mask(void)
+{
+    uint32_t m = 0;
+    if (newcompat.isset) m |= (1u << 0);
+    if (newcompat.hs)    m |= (1u << 1);
+    if (newcompat.s3)    m |= (1u << 2);
+    if (newcompat.ll)    m |= (1u << 3);
+    if (newcompat.ps)    m |= (1u << 4);
+    if (newcompat.lt)    m |= (1u << 5);
+    if (newcompat.ki)    m |= (1u << 6);
+    if (newcompat.a)     m |= (1u << 7);
+    if (newcompat.spe)   m |= (1u << 8);
+    if (newcompat.eg)    m |= (1u << 9);
+    if (newcompat.mc)    m |= (1u << 10);
+    if (newcompat.xs)    m |= (1u << 11);
+    return m;
+}
+
+static void
+ng_stat_get_mtime(const struct stat *st, time_t *sec, long *nsec)
+{
+    *sec = st->st_mtime;
+#if defined(__linux__) || defined(__GLIBC__)
+    *nsec = (long)st->st_mtim.tv_nsec;
+#elif defined(__APPLE__)
+    *nsec = (long)st->st_mtimespec.tv_nsec;
+#else
+    *nsec = 0;
+#endif
+}
+
+static uint32_t
+ng_stash_hash(const char *s, uint32_t mask)
+{
+    uint32_t h = 2166136261u ^ mask;
+    for (; *s; s++) {
+        h ^= (unsigned char)(*s);
+        h *= 16777619u;
+    }
+    return h & (NG_CIRC_STASH_BUCKETS - 1);
+}
+
+static int
+ng_find_dev_typecode(const char *devname)
+{
+    if (!ft_sim || !ft_sim->devices)
+        return -1;
+    for (int i = 0; i < ft_sim->numDevices; i++) {
+        if (ft_sim->devices[i] && ft_sim->devices[i]->name &&
+            strcmp(ft_sim->devices[i]->name, devname) == 0)
+            return i;
+    }
+    return -1;
+}
+
+void
+ng_circ_free_stash_meta(struct circ *ct)
+{
+    if (!ct)
+        return;
+    tfree(ct->ci_stash_key);
+    tfree(ct->ci_stash_dir);
+    if (ct->ci_src_snap) {
+        NgSrcSnapEntry *arr = (NgSrcSnapEntry *)ct->ci_src_snap;
+        for (int i = 0; i < ct->ci_src_snap_count; i++)
+            tfree(arr[i].coeffs);
+        tfree(arr);
+        ct->ci_src_snap = NULL;
+        ct->ci_src_snap_count = 0;
+    }
+    if (ct->ci_def_task_snap) {
+        tfree(ct->ci_def_task_snap);
+    }
+}
+
+static int
+ng_circ_capture_snapshots(struct circ *ct)
+{
+    if (!ct || !ct->ci_ckt || !ct->ci_defTask)
+        return 0;
+    CKTcircuit *ckt = ct->ci_ckt;
+    for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+        if (nd->icGiven || nd->nsGiven)
+            return 0;
+    }
+#ifdef XSPICE
+    if (ckt->evt && ckt->evt->counts.num_insts != 0)
+        return 0;
+#endif
+    if (ckt->CKTsenInfo != NULL || ct->ci_defTask->jobs != NULL)
+        return 0;
+
+    int v_code = ng_find_dev_typecode("Vsource");
+    int i_code = ng_find_dev_typecode("Isource");
+    int count = 0;
+    if (v_code >= 0 && ckt->CKThead[v_code]) {
+        for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[v_code]; m; m = VSRCnextModel(m)) {
+            for (VSRCinstance *h = VSRCinstances(m); h; h = VSRCnextInstance(h)) {
+                if (h->VSRCtrnoise_state || h->VSRCtrrandom_state)
+                    return 0;
+                count++;
+            }
+        }
+    }
+    if (i_code >= 0 && ckt->CKThead[i_code]) {
+        for (ISRCmodel *m = (ISRCmodel *)ckt->CKThead[i_code]; m; m = ISRCnextModel(m)) {
+            for (ISRCinstance *h = ISRCinstances(m); h; h = ISRCnextInstance(h)) {
+                if (h->ISRCtrnoise_state || h->ISRCtrrandom_state)
+                    return 0;
+                count++;
+            }
+        }
+    }
+
+    NgSrcSnapEntry *arr = (count > 0) ? TMALLOC(NgSrcSnapEntry, count) : NULL;
+    int k = 0;
+    if (v_code >= 0 && ckt->CKThead[v_code]) {
+        for (VSRCmodel *m = (VSRCmodel *)ckt->CKThead[v_code]; m; m = VSRCnextModel(m)) {
+            for (VSRCinstance *h = VSRCinstances(m); h; h = VSRCnextInstance(h)) {
+                NgSrcSnapEntry *e = &arr[k++];
+                memset(e, 0, sizeof(*e));
+                e->is_isrc = 0;
+                e->inst = h;
+                e->functionType = h->VSRCfunctionType;
+                e->functionOrder = h->VSRCfunctionOrder;
+                if (h->VSRCcoeffs && h->VSRCfunctionOrder > 0) {
+                    e->coeffs = TMALLOC(double, h->VSRCfunctionOrder);
+                    memcpy(e->coeffs, h->VSRCcoeffs,
+                           (size_t)h->VSRCfunctionOrder * sizeof(double));
+                }
+                e->dcValue = h->VSRCdcValue;
+                e->acPhase = h->VSRCacPhase;
+                e->acMag   = h->VSRCacMag;
+                e->acReal  = h->VSRCacReal;
+                e->acImag  = h->VSRCacImag;
+                e->r       = h->VSRCr;
+                e->rdelay  = h->VSRCrdelay;
+                e->dcGiven     = h->VSRCdcGiven;
+                e->acGiven     = h->VSRCacGiven;
+                e->acMGiven    = h->VSRCacMGiven;
+                e->acPGiven    = h->VSRCacPGiven;
+                e->funcTGiven  = h->VSRCfuncTGiven;
+                e->coeffsGiven = h->VSRCcoeffsGiven;
+                e->rGiven      = h->VSRCrGiven;
+            }
+        }
+    }
+    if (i_code >= 0 && ckt->CKThead[i_code]) {
+        for (ISRCmodel *m = (ISRCmodel *)ckt->CKThead[i_code]; m; m = ISRCnextModel(m)) {
+            for (ISRCinstance *h = ISRCinstances(m); h; h = ISRCnextInstance(h)) {
+                NgSrcSnapEntry *e = &arr[k++];
+                memset(e, 0, sizeof(*e));
+                e->is_isrc = 1;
+                e->inst = h;
+                e->functionType = h->ISRCfunctionType;
+                e->functionOrder = h->ISRCfunctionOrder;
+                if (h->ISRCcoeffs && h->ISRCfunctionOrder > 0) {
+                    e->coeffs = TMALLOC(double, h->ISRCfunctionOrder);
+                    memcpy(e->coeffs, h->ISRCcoeffs,
+                           (size_t)h->ISRCfunctionOrder * sizeof(double));
+                }
+                e->dcValue = h->ISRCdcValue;
+                e->mValue  = h->ISRCmValue;
+                e->acPhase = h->ISRCacPhase;
+                e->acMag   = h->ISRCacMag;
+                e->acReal  = h->ISRCacReal;
+                e->acImag  = h->ISRCacImag;
+                e->r       = h->ISRCr;
+                e->rdelay  = h->ISRCrdelay;
+                e->dcGiven     = h->ISRCdcGiven;
+                e->mGiven      = h->ISRCmGiven;
+                e->acGiven     = h->ISRCacGiven;
+                e->acMGiven    = h->ISRCacMGiven;
+                e->acPGiven    = h->ISRCacPGiven;
+                e->funcTGiven  = h->ISRCfuncTGiven;
+                e->coeffsGiven = h->ISRCcoeffsGiven;
+                e->rGiven      = h->ISRCrGiven;
+            }
+        }
+    }
+
+    ct->ci_src_snap = arr;
+    ct->ci_src_snap_count = count;
+
+    TSKtask *tsnap = TMALLOC(TSKtask, 1);
+    memcpy(tsnap, ct->ci_defTask, sizeof(TSKtask));
+    ct->ci_def_task_snap = tsnap;
+    return 1;
+}
+
+static void
+ng_circ_restore_snapshots(struct circ *ct)
+{
+    if (!ct)
+        return;
+    if (ct->ci_def_task_snap && ct->ci_defTask) {
+        const TSKtask *src = (const TSKtask *)ct->ci_def_task_snap;
+        TSKtask *dst = ct->ci_defTask;
+        size_t off = offsetof(TSKtask, TSKtemp);
+        memcpy((char *)dst + off, (const char *)src + off, sizeof(TSKtask) - off);
+    }
+    if (ct->ci_src_snap && ct->ci_src_snap_count > 0) {
+        const NgSrcSnapEntry *arr = (const NgSrcSnapEntry *)ct->ci_src_snap;
+        for (int i = 0; i < ct->ci_src_snap_count; i++) {
+            const NgSrcSnapEntry *e = &arr[i];
+            if (!e->is_isrc) {
+                VSRCinstance *h = (VSRCinstance *)e->inst;
+                tfree(h->VSRCcoeffs);
+                if (e->coeffs && e->functionOrder > 0) {
+                    h->VSRCcoeffs = TMALLOC(double, e->functionOrder);
+                    memcpy(h->VSRCcoeffs, e->coeffs,
+                           (size_t)e->functionOrder * sizeof(double));
+                } else {
+                    h->VSRCcoeffs = NULL;
+                }
+                h->VSRCfunctionType  = e->functionType;
+                h->VSRCfunctionOrder = e->functionOrder;
+                h->VSRCrBreakpt      = 0;
+                h->VSRCbreak_time    = -1.0;
+                h->VSRCdcValue       = e->dcValue;
+                h->VSRCacPhase       = e->acPhase;
+                h->VSRCacMag         = e->acMag;
+                h->VSRCacReal        = e->acReal;
+                h->VSRCacImag        = e->acImag;
+                h->VSRCr             = e->r;
+                h->VSRCrdelay        = e->rdelay;
+                h->VSRCdcGiven       = e->dcGiven;
+                h->VSRCacGiven       = e->acGiven;
+                h->VSRCacMGiven      = e->acMGiven;
+                h->VSRCacPGiven      = e->acPGiven;
+                h->VSRCfuncTGiven    = e->funcTGiven;
+                h->VSRCcoeffsGiven   = e->coeffsGiven;
+                h->VSRCrGiven        = e->rGiven;
+            } else {
+                ISRCinstance *h = (ISRCinstance *)e->inst;
+                tfree(h->ISRCcoeffs);
+                if (e->coeffs && e->functionOrder > 0) {
+                    h->ISRCcoeffs = TMALLOC(double, e->functionOrder);
+                    memcpy(h->ISRCcoeffs, e->coeffs,
+                           (size_t)e->functionOrder * sizeof(double));
+                } else {
+                    h->ISRCcoeffs = NULL;
+                }
+                h->ISRCfunctionType  = e->functionType;
+                h->ISRCfunctionOrder = e->functionOrder;
+                h->ISRCrBreakpt      = 0;
+                h->ISRCbreak_time    = -1.0;
+                h->ISRCdcValue       = e->dcValue;
+                h->ISRCmValue        = e->mValue;
+                h->ISRCacPhase       = e->acPhase;
+                h->ISRCacMag         = e->acMag;
+                h->ISRCacReal        = e->acReal;
+                h->ISRCacImag        = e->acImag;
+                h->ISRCr             = e->r;
+                h->ISRCrdelay        = e->rdelay;
+                h->ISRCdcGiven       = e->dcGiven;
+                h->ISRCmGiven        = e->mGiven;
+                h->ISRCacGiven       = e->acGiven;
+                h->ISRCacMGiven      = e->acMGiven;
+                h->ISRCacPGiven      = e->acPGiven;
+                h->ISRCfuncTGiven    = e->funcTGiven;
+                h->ISRCcoeffsGiven   = e->coeffsGiven;
+                h->ISRCrGiven        = e->rGiven;
+            }
+        }
+    }
+}
+
+static void
+ng_stash_lru_remove(NgCircStashNode *n)
+{
+    if (n->lru_prev) n->lru_prev->lru_next = n->lru_next;
+    else             ng_stash_lru_head = n->lru_next;
+    if (n->lru_next) n->lru_next->lru_prev = n->lru_prev;
+    else             ng_stash_lru_tail = n->lru_prev;
+    n->lru_prev = n->lru_next = NULL;
+}
+
+static void
+ng_stash_lru_push_front(NgCircStashNode *n)
+{
+    n->lru_prev = NULL;
+    n->lru_next = ng_stash_lru_head;
+    if (ng_stash_lru_head) ng_stash_lru_head->lru_prev = n;
+    else                   ng_stash_lru_tail = n;
+    ng_stash_lru_head = n;
+}
+
+static void
+ng_stash_destroy_detached_circ(struct circ *ct)
+{
+    if (!ct)
+        return;
+    struct circ *saved_cur = ft_curckt;
+    INPmodel *saved_modtab = modtab;
+    NGHASHPTR saved_modhash = modtabhash;
+
+    ft_curckt = ct;
+    modtab = ct->ci_modtab;
+    modtabhash = ct->ci_modtabhash;
+    nupa_set_dicoslist(ct->ci_dicos);
+
+    nupa_del_dicoS();
+    nupa_rem_dicoslist(ct->ci_dicos);
+    dbfree(ct->ci_dbs);
+    INPkillMods();
+    if (ct->ci_ckt)
+        DCtran_step_quit(ct->ci_ckt);
+    if_cktfree(ct->ci_ckt, ct->ci_symtab);
+    if (ct->ci_deck) line_free(ct->ci_deck, TRUE);
+    if (ct->ci_param) line_free(ct->ci_param, TRUE);
+    if (ct->ci_options) line_free(ct->ci_options, TRUE);
+    if (ct->ci_meas) line_free(ct->ci_meas, TRUE);
+    if (ct->ci_auto) line_free(ct->ci_auto, TRUE);
+    wl_free(ct->ci_commands);
+    wl_free(ct->ci_sourceinfo);
+    tfree(ct->FTEstats);
+    ft_sim->deleteTask(ct->ci_ckt, ct->ci_defTask);
+    if (ct->ci_specTask)
+        ft_sim->deleteTask(ct->ci_ckt, ct->ci_specTask);
+    tfree(ct->ci_name);
+    tfree(ct->ci_filename);
+    rem_tlist(ct->devtlist);
+    rem_tlist(ct->modtlist);
+    ng_circ_free_stash_meta(ct);
+    tfree(ct);
+
+    ft_curckt = saved_cur;
+    modtab = saved_modtab;
+    modtabhash = saved_modhash;
+    modtab_gen++;
+    if (ft_curckt)
+        nupa_set_dicoslist(ft_curckt->ci_dicos);
+}
+
+void
+ng_circ_stash_clear(void)
+{
+    NgCircStashNode *n = ng_stash_lru_head;
+    while (n) {
+        NgCircStashNode *next = n->lru_next;
+        ng_stash_destroy_detached_circ(n->ct);
+        tfree(n->key);
+        tfree(n);
+        n = next;
+    }
+    memset(ng_stash_buckets, 0, sizeof(ng_stash_buckets));
+    ng_stash_lru_head = ng_stash_lru_tail = NULL;
+    ng_stash_count = 0;
+}
+
+int
+ng_circ_stash_try_push(struct circ *ct)
+{
+    static int env_checked = 0, stash_disabled = 0;
+    if (!env_checked) {
+        stash_disabled = (getenv("NGSPICE_NO_CIRC_STASH") != NULL) ? 1 : 0;
+        env_checked = 1;
+    }
+    if (stash_disabled || ng_remcirc_no_stash || !ct || ct->ci_stash_ineligible ||
+        !ct->ci_stash_key || !ct->ci_ckt || !ct->ci_def_task_snap)
+        return 0;
+
+    struct stat st;
+    if (stat(ct->ci_stash_key, &st) != 0)
+        return 0;
+
+    uint32_t cmask = ng_get_compat_mask();
+    uint32_t b = ng_stash_hash(ct->ci_stash_key, cmask);
+
+    /* If an older entry for the exact same key already sits in stash, evict it first */
+    for (NgCircStashNode **pp = &ng_stash_buckets[b]; *pp; pp = &(*pp)->hnext) {
+        NgCircStashNode *cur = *pp;
+        if (cur->compat_mask == cmask && strcmp(cur->key, ct->ci_stash_key) == 0) {
+            *pp = cur->hnext;
+            ng_stash_lru_remove(cur);
+            ng_stash_count--;
+            ng_stash_destroy_detached_circ(cur->ct);
+            tfree(cur->key);
+            tfree(cur);
+            break;
+        }
+    }
+
+    while (ng_stash_count >= NG_CIRC_STASH_CAP && ng_stash_lru_tail) {
+        NgCircStashNode *victim = ng_stash_lru_tail;
+        uint32_t vb = ng_stash_hash(victim->key, victim->compat_mask);
+        for (NgCircStashNode **pp = &ng_stash_buckets[vb]; *pp; pp = &(*pp)->hnext) {
+            if (*pp == victim) {
+                *pp = victim->hnext;
+                break;
+            }
+        }
+        ng_stash_lru_remove(victim);
+        ng_stash_count--;
+        ng_stash_destroy_detached_circ(victim->ct);
+        tfree(victim->key);
+        tfree(victim);
+    }
+
+    /* Strip dead card lists & restore source/task snapshots on ct */
+    for (struct variable *v = ct->ci_vars, *vn; v; v = vn) {
+        vn = v->va_next;
+        tfree(v->va_name);
+        if (v->va_type == CP_STRING)
+            tfree(v->va_string);
+        tfree(v);
+    }
+    ct->ci_vars = NULL;
+    if (ct->ci_deck)    { line_free(ct->ci_deck, TRUE);    ct->ci_deck = NULL; ct->ci_origdeck = NULL; }
+    if (ct->ci_param)   { line_free(ct->ci_param, TRUE);   ct->ci_param = NULL; }
+    if (ct->ci_options) { line_free(ct->ci_options, TRUE); ct->ci_options = NULL; }
+    if (ct->ci_meas)    { line_free(ct->ci_meas, TRUE);    ct->ci_meas = NULL; }
+    if (ct->ci_auto)    { line_free(ct->ci_auto, TRUE);    ct->ci_auto = NULL; }
+    inp_mc_free();
+
+    if (dbs) {
+        dbfree(dbs);
+        dbs = NULL;
+    }
+    if (ct->ci_dbs) {
+        dbfree(ct->ci_dbs);
+        ct->ci_dbs = NULL;
+    }
+    DCtran_step_quit(ct->ci_ckt);
+    if (ct->ci_specTask) {
+        ft_sim->deleteTask(ct->ci_ckt, ct->ci_specTask);
+        ct->ci_specTask = NULL;
+        ct->ci_specOpt = NULL;
+    }
+    ct->ci_curTask = ct->ci_defTask;
+    ct->ci_curOpt  = ct->ci_defOpt;
+    ct->ci_inprogress = FALSE;
+    ct->ci_runonce = FALSE;
+
+    ct->ci_modtab = modtab;
+    ct->ci_modtabhash = modtabhash;
+    ct->ci_devices = cp_kwswitch(CT_DEVNAMES, NULL);
+    ct->ci_nodes   = cp_kwswitch(CT_NODENAMES, NULL);
+
+    ng_circ_restore_snapshots(ct);
+    ct->ci_ckt->CKTdcOpValid = 0;
+    ct->ci_ckt->CKTdcOpSmsigValid = 0;
+    ct->ci_ckt->CKTvsrcTempDirty = 1;
+
+    /* Unlink ct from ft_circuits */
+    struct circ *prev = NULL;
+    for (struct circ *p = ft_circuits; p; p = p->ci_next) {
+        if (p == ct) {
+            if (prev == NULL)
+                ft_circuits = p->ci_next;
+            else
+                prev->ci_next = p->ci_next;
+            p->ci_next = NULL;
+            break;
+        }
+        prev = p;
+    }
+
+    ft_curckt = ft_circuits;
+    if (ft_curckt) {
+        modtab = ft_curckt->ci_modtab;
+        modtabhash = ft_curckt->ci_modtabhash;
+        dbs = ft_curckt->ci_dbs;
+        cp_kwswitch(CT_DEVNAMES, ft_curckt->ci_devices);
+        cp_kwswitch(CT_NODENAMES, ft_curckt->ci_nodes);
+        nupa_set_dicoslist(ft_curckt->ci_dicos);
+    } else {
+        modtab = NULL;
+        modtabhash = NULL;
+        dbs = NULL;
+    }
+    modtab_gen++;
+
+    NgCircStashNode *node = TMALLOC(NgCircStashNode, 1);
+    node->key = copy(ct->ci_stash_key);
+    node->compat_mask = cmask;
+    node->st_dev = st.st_dev;
+    node->st_ino = st.st_ino;
+    node->st_size = st.st_size;
+    ng_stat_get_mtime(&st, &node->mtime_sec, &node->mtime_nsec);
+    node->ct = ct;
+    node->hnext = ng_stash_buckets[b];
+    ng_stash_buckets[b] = node;
+    ng_stash_lru_push_front(node);
+    ng_stash_count++;
+    return 1;
+}
+
+static int
+ng_circ_stash_try_pop(const char *word)
+{
+    if (!word || !*word || ft_nutmeg ||
+        substring(INITSTR, word) || substring(ALT_INITSTR, word))
+        return 0;
+    if (ng_stash_count <= 0)
+        return 0;
+
+    char *rpath = inp_pathresolve(word);
+    if (!rpath)
+        return 0;
+
+    struct stat st;
+    if (stat(rpath, &st) != 0) {
+        txfree(rpath);
+        return 0;
+    }
+    time_t ms; long mn;
+    ng_stat_get_mtime(&st, &ms, &mn);
+    uint32_t cmask = ng_get_compat_mask();
+    uint32_t b = ng_stash_hash(rpath, cmask);
+
+    NgCircStashNode *found = NULL;
+    for (NgCircStashNode **pp = &ng_stash_buckets[b]; *pp; pp = &(*pp)->hnext) {
+        NgCircStashNode *cur = *pp;
+        if (cur->compat_mask == cmask &&
+            cur->st_ino == st.st_ino &&
+            cur->st_dev == st.st_dev &&
+            cur->st_size == st.st_size &&
+            cur->mtime_sec == ms &&
+            cur->mtime_nsec == mn &&
+            strcmp(cur->key, rpath) == 0)
+        {
+            found = cur;
+            *pp = cur->hnext;
+            break;
+        }
+    }
+    txfree(rpath);
+    if (!found)
+        return 0;
+
+    ng_stash_lru_remove(found);
+    ng_stash_count--;
+    struct circ *ct = found->ct;
+    tfree(found->key);
+    tfree(found);
+
+    if (ft_curckt) {
+        ft_curckt->ci_devices = cp_kwswitch(CT_DEVNAMES, NULL);
+        ft_curckt->ci_nodes   = cp_kwswitch(CT_NODENAMES, NULL);
+    }
+    cp_kwswitch(CT_DEVNAMES, ct->ci_devices);
+    cp_kwswitch(CT_NODENAMES, ct->ci_nodes);
+
+    ft_newcirc(ct);
+    ft_curckt = ct;
+
+    modtab = ct->ci_modtab;
+    modtabhash = ct->ci_modtabhash;
+    modtab_gen++;
+    dbs = NULL;
+    ct->ci_dbs = NULL;
+    sourceinfo = ct->ci_sourceinfo;
+    nupa_set_dicoslist(ct->ci_dicos);
+
+    if (Infile_Path)
+        tfree(Infile_Path);
+    Infile_Path = copy(ct->ci_stash_dir ? ct->ci_stash_dir : ".");
+    if (ct->ci_stash_dir)
+        cp_vset("inputdir", CP_STRING, ct->ci_stash_dir);
+
+    ct->ci_from_stash = 1;
+    ct->ci_ckt->CKTfromStash = 1;
+    ct->ci_ckt->CKTdcOpValid = 0;
+    ct->ci_ckt->CKTdcOpSmsigValid = 0;
+    ct->ci_ckt->CKTvsrcTempDirty = 1;
+    return 1;
+}
+#endif
 
 static void cktislinear(CKTcircuit *ckt, struct card *deck);
 void create_circbyline(char *line, bool reset, bool lastline);
@@ -512,6 +1153,10 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
     FILE *lastin, *lastout, *lasterr;
     double temperature_value;
     bool expr_w_temper = FALSE;
+#if NGSPICE_OPT_GENERAL
+    unsigned long long rng_gen_before = ng_rng_draw_gen;
+    bool had_non_stash_card = FALSE;
+#endif
 
     double startTime, loadTime = 0., endTime;
 
@@ -842,6 +1487,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
         /* Now that the deck is loaded, do the pre commands, if there are any,
            before the circuit structure is set up */
         if (pre_controls) {
+#if NGSPICE_OPT_GENERAL
+            had_non_stash_card = TRUE;
+#endif
             pre_controls = wl_reverse(pre_controls);
             for (wl = pre_controls; wl; wl = wl->wl_next){
 #ifdef OSDI
@@ -1021,6 +1669,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                in plot 'const' of a .control section */
             for (dd = deck; dd; dd = dd->nextcard) {
                 if (ciprefix(".csparam", dd->line)) {
+#if NGSPICE_OPT_GENERAL
+                    had_non_stash_card = TRUE;
+#endif
                     wordlist *wlist = NULL;
                     char *cstoken[3];
                     int i;
@@ -1257,6 +1908,28 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
         if (ft_curckt) {
             ft_curckt->FTEstats->FTESTATnetLoadTime = loadTime;
             ft_curckt->FTEstats->FTESTATnetPrepTime = seconds() - startTime;
+#if NGSPICE_OPT_GENERAL
+            if (comfile || intfile || ft_nutmeg || !filename ||
+                controls != NULL || had_non_stash_card ||
+                ng_rng_draw_gen != rng_gen_before ||
+                ft_curckt->ci_commands != NULL ||
+                ft_curckt->ci_meas != NULL ||
+                dbs != NULL)
+            {
+                ft_curckt->ci_stash_ineligible = 1;
+            } else {
+                char *rpath = inp_pathresolve(filename);
+                if (rpath && ng_circ_capture_snapshots(ft_curckt)) {
+                    ft_curckt->ci_stash_key = copy(rpath);
+                    ft_curckt->ci_stash_dir = copy(dir_name);
+                    if (ng_stash_count > 0 && ft_curckt->ci_ckt)
+                        ft_curckt->ci_ckt->CKTfromStash = 1;
+                } else {
+                    ft_curckt->ci_stash_ineligible = 1;
+                }
+                txfree(rpath);
+            }
+#endif
         }
 
         /* in shared ngspice controls are executed in the primary thread, typically
@@ -1753,6 +2426,9 @@ com_alterparam(wordlist *wl)
         fprintf(stderr, "    Command 'alterparam' ignored\n");
         return;
     }
+#if NGSPICE_OPT_GENERAL
+    ft_curckt->ci_stash_ineligible = 1;
+#endif
 
     linefree = wl_flatten(wl);
     linein = skip_ws(linefree);
@@ -1954,6 +2630,12 @@ com_source(wordlist *wl)
         }
         fseek(fp, 0L, SEEK_SET);
     } else {
+#if NGSPICE_OPT_GENERAL
+        if (ng_circ_stash_try_pop(wl->wl_word)) {
+            cp_interactive = inter;
+            return;
+        }
+#endif
         fp = inp_pathopen(wl->wl_word, "r");
     }
 
@@ -2628,6 +3310,9 @@ eval_agauss_card(struct card *card, const char *fcn)
         }
 
         new_line = tprintf("%s%g%s", begstr, val, contstr);
+#if NGSPICE_OPT_GENERAL
+        ng_rng_draw_gen++;
+#endif
         tfree(card->line);
         curr_line = card->line = new_line;
         tfree(begstr);

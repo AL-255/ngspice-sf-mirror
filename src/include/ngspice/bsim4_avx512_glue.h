@@ -3940,7 +3940,6 @@ B4P(evalAvxRangeList)(
                                    s0, s1, s2, s3);
         }
     }
-    }
     if (stamp_mode != 0) {
         for (int bi = 0; bi < nBlocks; bi++)
             B4P(stampAvxDyn)(&blocks[bi], &dyn[bi], InstArray, my_ax, my_rhs, stamp_mode);

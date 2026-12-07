@@ -6,6 +6,9 @@
 #define ngspice_CONTROL_H
 
 #include "ngspice/bool.h"
+#include "ngspice/opt_config.h"
+
+struct comm;
 
 /* Stuff to do control structures. We keep a history (seperate from
  * the cshpar history, for now at least) of commands and their event
@@ -26,6 +29,15 @@ struct control {
     struct control *co_elseblock;   /* For if-then-else. */
     struct control *co_next;
     struct control *co_prev;
+#if NGSPICE_OPT_GENERAL
+    unsigned char co_fast_checked;
+    unsigned char co_has_dollar;
+    unsigned char co_has_bquote;
+    unsigned char co_has_glob;
+    unsigned char co_no_redirect;
+    unsigned char co_vlink2_clean;
+    struct comm *co_fast_com;
+#endif
 };
 
 enum co_command {

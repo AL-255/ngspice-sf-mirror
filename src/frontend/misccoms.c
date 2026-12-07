@@ -90,6 +90,14 @@ com_quit(wordlist *wl)
     rem_controls();
 
     /* Destroy CKT when quit. */
+#if NGSPICE_OPT_GENERAL
+    {
+        extern int ng_remcirc_no_stash;
+        extern void ng_circ_stash_clear(void);
+        ng_remcirc_no_stash = 1;
+        ng_circ_stash_clear();
+    }
+#endif
     if (!ft_nutmeg) {
         while (ft_curckt) {
             wl_delete(ft_curckt->ci_sourceinfo);
@@ -102,6 +110,12 @@ com_quit(wordlist *wl)
     /* remove plotting parameters */
     pl_rempar();
 
+#if NGSPICE_OPT_GENERAL
+    {
+        extern int ng_remcirc_no_stash;
+        ng_remcirc_no_stash = 1;
+    }
+#endif
     while (ft_curckt) {
 //        wl_delete(ft_curckt->ci_sourceinfo);
         com_remcirc(NULL);

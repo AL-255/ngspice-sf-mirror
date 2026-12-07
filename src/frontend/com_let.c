@@ -1,7 +1,9 @@
 #include <stddef.h>
 #include <limits.h>
+#include <math.h>
 
 #include "ngspice/bool.h"
+#include "ngspice/opt_config.h"
 #include "ngspice/cpextern.h"
 #include "ngspice/dvec.h"
 #include "ngspice/fteext.h"
@@ -31,6 +33,489 @@ int get_one_index_value(const char *s, int *p_index);
 
 static char* kivec(char* rhs);
 
+#if NGSPICE_OPT_GENERAL
+extern int ng_cmd_fast_clean;
+
+static inline const char *
+let_skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t')
+        p++;
+    return p;
+}
+
+static void
+let_trim_inplace(char *s, char **out_start)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+        s[--len] = '\0';
+    *out_start = s;
+}
+
+/* Match prefix CI without trailing identifier chars */
+static bool
+let_match_call_prefix(const char *s, const char *fn_name, const char **after_lparen)
+{
+    size_t flen = strlen(fn_name);
+    if (strncasecmp(s, fn_name, flen) != 0)
+        return FALSE;
+    const char *p = let_skip_ws(s + flen);
+    if (*p != '(')
+        return FALSE;
+    *after_lparen = let_skip_ws(p + 1);
+    return TRUE;
+}
+
+/* Strip matching outer ')' at end of already right-trimmed string */
+static bool
+let_strip_trailing_rparen(char *s)
+{
+    size_t len = strlen(s);
+    if (len == 0 || s[len - 1] != ')')
+        return FALSE;
+    s[--len] = '\0';
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+        s[--len] = '\0';
+    return TRUE;
+}
+
+/* Lookup a single real/complex vector without wildcards or v_link2 */
+static struct dvec *
+let_fast_lookup_vec(char *name)
+{
+    if (!name || !*name || strpbrk(name, "*?[] \t+*/"))
+        return NULL;
+    if (strstr(name, "v(/"))
+        return NULL;
+    struct dvec *d = vec_get(name);
+    if (!d || d->v_link2)
+        return NULL;
+    return d;
+}
+
+/* Evaluate an atomic scalar term: float literal or 1-element real vector (with optional unary +/-) */
+static bool
+let_eval_scalar_atom(const char **ps, double *out_val)
+{
+    const char *p = let_skip_ws(*ps);
+    double sign = 1.0;
+    while (*p == '+' || *p == '-') {
+        if (*p == '-')
+            sign = -sign;
+        p = let_skip_ws(p + 1);
+    }
+    if (!*p)
+        return FALSE;
+
+    if (isdigit_c(*p) || (*p == '.' && isdigit_c(p[1]))) {
+        char *endp = NULL;
+        double v = strtod(p, &endp);
+        if (endp == p)
+            return FALSE;
+        /* Reject SPICE unit suffixes like 10n, 1meg so standard parser handles them */
+        if (isalpha_c(*endp) || *endp == '_')
+            return FALSE;
+        *out_val = sign * v;
+        *ps = endp;
+        return TRUE;
+    }
+
+    /* Identifier or v(node) / i(src) / plot.vec */
+    char tok[128];
+    size_t ti = 0;
+    int paren_depth = 0;
+    while (*p) {
+        char c = *p;
+        if (paren_depth == 0 && (c == ' ' || c == '\t' || c == '+' || c == '-' ||
+                                 c == '*' || c == '/' || c == '[' || c == ']' ||
+                                 c == ',' || c == ':'))
+        {
+            break;
+        }
+        if (c == '(')
+            paren_depth++;
+        else if (c == ')') {
+            if (paren_depth == 0)
+                return FALSE;
+            paren_depth--;
+            if (ti + 1 >= sizeof(tok))
+                return FALSE;
+            tok[ti++] = c;
+            p++;
+            break;
+        }
+        if (ti + 1 >= sizeof(tok))
+            return FALSE;
+        tok[ti++] = c;
+        p++;
+    }
+    if (ti == 0 || paren_depth != 0)
+        return FALSE;
+    tok[ti] = '\0';
+
+    struct dvec *dv = let_fast_lookup_vec(tok);
+    if (!dv || !isreal(dv) || dv->v_length != 1 || !dv->v_realdata)
+        return FALSE;
+
+    *out_val = sign * dv->v_realdata[0];
+    *ps = p;
+    return TRUE;
+}
+
+static bool
+let_eval_muldiv_term(const char **ps, double *out_val)
+{
+    double acc;
+    if (!let_eval_scalar_atom(ps, &acc))
+        return FALSE;
+    for (;;) {
+        const char *p = let_skip_ws(*ps);
+        if (*p != '*' && *p != '/')
+            break;
+        char op = *p;
+        *ps = p + 1;
+        double rhs;
+        if (!let_eval_scalar_atom(ps, &rhs))
+            return FALSE;
+        if (op == '*') {
+            acc *= rhs;
+        } else {
+            if (rhs == 0.0)
+                return FALSE;
+            acc /= rhs;
+        }
+    }
+    *out_val = acc;
+    return TRUE;
+}
+
+static bool
+let_eval_addsub_expr(const char *expr, double *out_val)
+{
+    const char *p = expr;
+    double acc;
+    if (!let_eval_muldiv_term(&p, &acc))
+        return FALSE;
+    for (;;) {
+        p = let_skip_ws(p);
+        if (*p == '\0')
+            break;
+        if (*p != '+' && *p != '-')
+            return FALSE;
+        char op = *p++;
+        double rhs;
+        if (!let_eval_muldiv_term(&p, &rhs))
+            return FALSE;
+        if (op == '+')
+            acc += rhs;
+        else
+            acc -= rhs;
+    }
+    *out_val = acc;
+    return TRUE;
+}
+
+/* Evaluate common scalar vector reductions:
+ *   vecmax(v(out)), vecmax(mag(v(out))), mag(v(out)[0]),
+ *   v(out)[0], v(out)[length(v(out))-1], or pure arithmetic over scalars.
+ */
+static bool
+let_eval_fast_rhs(char *rhs_in, double *out_val, struct dvec **out_scale)
+{
+    char *rhs;
+    let_trim_inplace(rhs_in, &rhs);
+    if (!*rhs || strstr(rhs, "v(/"))
+        return FALSE;
+
+    const char *inner = NULL;
+
+    /* 1. vecmax(...) */
+    if (let_match_call_prefix(rhs, "vecmax", &inner)) {
+        char buf[160];
+        size_t ilen = strlen(inner);
+        if (ilen >= sizeof(buf))
+            return FALSE;
+        memcpy(buf, inner, ilen + 1);
+        if (!let_strip_trailing_rparen(buf))
+            return FALSE;
+
+        const char *mag_in = NULL;
+        if (let_match_call_prefix(buf, "mag", &mag_in) ||
+            let_match_call_prefix(buf, "abs", &mag_in))
+        {
+            char vbuf[128];
+            size_t mlen = strlen(mag_in);
+            if (mlen >= sizeof(vbuf))
+                return FALSE;
+            memcpy(vbuf, mag_in, mlen + 1);
+            if (!let_strip_trailing_rparen(vbuf))
+                return FALSE;
+            struct dvec *dv = let_fast_lookup_vec(vbuf);
+            if (!dv || dv->v_length < 1)
+                return FALSE;
+            int n = dv->v_length;
+            if (iscomplex(dv) && dv->v_compdata) {
+                const ngcomplex_t * restrict cd = dv->v_compdata;
+                double best_mag = hypot(cd[0].cx_real, cd[0].cx_imag);
+                double best_sq = best_mag * best_mag;
+                for (int k = 1; k < n; k++) {
+                    double r = cd[k].cx_real;
+                    double im = cd[k].cx_imag;
+                    double sq = r * r + im * im;
+                    if (sq >= best_sq * (1.0 - 1.0e-12)) {
+                        double m = hypot(r, im);
+                        if (m > best_mag) {
+                            best_mag = m;
+                            best_sq = m * m;
+                        }
+                    }
+                }
+                *out_val = best_mag;
+                *out_scale = NULL;
+                return TRUE;
+            } else if (isreal(dv) && dv->v_realdata) {
+                const double * restrict rd = dv->v_realdata;
+                double best = fabs(rd[0]);
+                for (int k = 1; k < n; k++) {
+                    double a = fabs(rd[k]);
+                    if (a > best)
+                        best = a;
+                }
+                *out_val = best;
+                *out_scale = NULL;
+                return TRUE;
+            }
+            return FALSE;
+        } else {
+            struct dvec *dv = let_fast_lookup_vec(buf);
+            if (!dv || !isreal(dv) || dv->v_length < 1 || !dv->v_realdata)
+                return FALSE;
+            const double * restrict rd = dv->v_realdata;
+            double best = rd[0];
+            int n = dv->v_length;
+            for (int k = 1; k < n; k++) {
+                if (rd[k] > best)
+                    best = rd[k];
+            }
+            *out_val = best;
+            *out_scale = NULL;
+            return TRUE;
+        }
+    }
+
+    /* 2. mag(vec[idx]) */
+    if (let_match_call_prefix(rhs, "mag", &inner) ||
+        let_match_call_prefix(rhs, "abs", &inner))
+    {
+        char buf[160];
+        size_t ilen = strlen(inner);
+        if (ilen >= sizeof(buf))
+            return FALSE;
+        memcpy(buf, inner, ilen + 1);
+        if (!let_strip_trailing_rparen(buf))
+            return FALSE;
+        char *lb = strchr(buf, '[');
+        if (lb) {
+            *lb++ = '\0';
+            char *rb = strrchr(lb, ']');
+            if (!rb || rb[1] != '\0')
+                return FALSE;
+            *rb = '\0';
+            char *vname;
+            let_trim_inplace(buf, &vname);
+            double idx_d;
+            if (!let_eval_addsub_expr(lb, &idx_d))
+                return FALSE;
+            int idx = (int)floor(idx_d + 0.5);
+            struct dvec *dv = let_fast_lookup_vec(vname);
+            if (!dv || idx < 0 || idx >= dv->v_length)
+                return FALSE;
+            if (iscomplex(dv) && dv->v_compdata) {
+                *out_val = hypot(dv->v_compdata[idx].cx_real, dv->v_compdata[idx].cx_imag);
+                *out_scale = NULL;
+                return TRUE;
+            } else if (isreal(dv) && dv->v_realdata) {
+                *out_val = fabs(dv->v_realdata[idx]);
+                *out_scale = NULL;
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+
+    /* 3. Indexed vector element: vec[0] or vec[length(vec)-1] */
+    char *lb = strchr(rhs, '[');
+    if (lb && strchr(lb + 1, '[') == NULL) {
+        size_t rlen = strlen(rhs);
+        if (rlen > 0 && rhs[rlen - 1] == ']') {
+            char buf[192];
+            if (rlen >= sizeof(buf))
+                return FALSE;
+            memcpy(buf, rhs, rlen + 1);
+            char *b_lb = buf + (lb - rhs);
+            *b_lb++ = '\0';
+            buf[rlen - 1] = '\0';
+            char *vname, *idx_expr;
+            let_trim_inplace(buf, &vname);
+            let_trim_inplace(b_lb, &idx_expr);
+            struct dvec *dv = let_fast_lookup_vec(vname);
+            if (dv && isreal(dv) && dv->v_realdata && dv->v_length >= 1) {
+                int idx = -1;
+                const char *len_in = NULL;
+                if (let_match_call_prefix(idx_expr, "length", &len_in)) {
+                    const char *rp = strchr(len_in, ')');
+                    if (rp) {
+                        size_t arg_len = (size_t)(rp - len_in);
+                        while (arg_len > 0 && (len_in[arg_len - 1] == ' ' || len_in[arg_len - 1] == '\t'))
+                            arg_len--;
+                        char lvec_name[128];
+                        if (arg_len > 0 && arg_len < sizeof(lvec_name)) {
+                            memcpy(lvec_name, len_in, arg_len);
+                            lvec_name[arg_len] = '\0';
+                            struct dvec *ldv = (strcasecmp(lvec_name, vname) == 0)
+                                               ? dv : let_fast_lookup_vec(lvec_name);
+                            if (ldv) {
+                                const char *tail = let_skip_ws(rp + 1);
+                                if (*tail == '\0') {
+                                    idx = ldv->v_length;
+                                } else if (*tail == '+' || *tail == '-') {
+                                    double off = 0.0;
+                                    if (let_eval_addsub_expr(tail, &off))
+                                        idx = ldv->v_length + (int)floor(off + 0.5);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    double idx_d;
+                    if (let_eval_addsub_expr(idx_expr, &idx_d))
+                        idx = (int)floor(idx_d + 0.5);
+                }
+                if (idx >= 0 && idx < dv->v_length) {
+                    *out_val = dv->v_realdata[idx];
+                    *out_scale = NULL;
+                    return TRUE;
+                }
+            }
+        }
+    }
+
+    /* 4. Pure scalar arithmetic (+, -, *, / over float literals and 1-element real vectors) */
+    if (let_eval_addsub_expr(rhs, out_val)) {
+        *out_scale = NULL;
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static bool
+try_fast_scalar_let(wordlist *wl)
+{
+    if (!wl || !wl->wl_word)
+        return FALSE;
+    if (cp_getvar("plainlet", CP_BOOL, NULL, 0))
+        return FALSE;
+
+    /* Flatten onto stack buffer with zero heap allocations */
+    char line[384];
+    size_t pos = 0;
+    for (const wordlist *w = wl; w; w = w->wl_next) {
+        if (!w->wl_word)
+            return FALSE;
+        size_t wlen = strlen(w->wl_word);
+        if (pos + wlen + 2 >= sizeof(line))
+            return FALSE;
+        if (pos > 0)
+            line[pos++] = ' ';
+        memcpy(line + pos, w->wl_word, wlen);
+        pos += wlen;
+    }
+    line[pos] = '\0';
+
+    char *rhs = strchr(line, '=');
+    if (!rhs)
+        return FALSE;
+    *rhs++ = '\0';
+
+    char *lhs = line;
+    char *idx_start = strchr(lhs, '[');
+    char *idx_expr = NULL;
+    if (idx_start) {
+        *idx_start++ = '\0';
+        /* Only 1-D simple single-element index [expr] without ':' or ',' or second '[' */
+        if (strpbrk(idx_start, ":,[") != NULL)
+            return FALSE;
+        char *rb = strchr(idx_start, ']');
+        if (!rb)
+            return FALSE;
+        const char *after_rb = let_skip_ws(rb + 1);
+        if (*after_rb != '\0')
+            return FALSE;
+        *rb = '\0';
+        let_trim_inplace(idx_start, &idx_expr);
+        if (!*idx_expr)
+            return FALSE;
+    }
+
+    char *vec_name;
+    let_trim_inplace(lhs, &vec_name);
+    if (!*vec_name || isdigit_c(*vec_name) || eq(vec_name, "all") || strchr(vec_name, '@'))
+        return FALSE;
+
+    struct dvec *vec_dst = let_fast_lookup_vec(vec_name);
+    if (!vec_dst || !isreal(vec_dst) || !vec_dst->v_realdata)
+        return FALSE;
+
+    if (vec_dst->v_plot != plot_cur && plot_cur) {
+        if (!strchr(vec_name, '.') && cp_getvar("sanelet", CP_BOOL, NULL, 0))
+            return FALSE;
+    } else {
+        if (vec_dst->v_numdims < 1)
+            vec_dst->v_numdims = 1;
+        if (vec_dst->v_numdims == 1)
+            vec_dst->v_dims[0] = vec_dst->v_length;
+    }
+
+    int dst_idx = 0;
+    if (idx_expr) {
+        if (vec_dst->v_numdims > 1)
+            return FALSE;
+        double idx_d;
+        if (!let_eval_addsub_expr(idx_expr, &idx_d))
+            return FALSE;
+        dst_idx = (int)floor(idx_d + 0.5);
+        if (dst_idx < 0 || dst_idx >= vec_dst->v_length)
+            return FALSE;
+    } else {
+        if (vec_dst->v_alloc_length < 1 || vec_dst->v_alloc_length > 2)
+            return FALSE;
+    }
+
+    double val = 0.0;
+    struct dvec *vscale = NULL;
+    if (!let_eval_fast_rhs(rhs, &val, &vscale))
+        return FALSE;
+
+    if (idx_expr) {
+        vec_dst->v_realdata[dst_idx] = val;
+    } else {
+        vec_dst->v_length = 1;
+        vec_dst->v_numdims = 1;
+        vec_dst->v_dims[0] = 1;
+        vec_dst->v_realdata[0] = val;
+    }
+    vec_dst->v_minsignal = 0.0;
+    vec_dst->v_maxsignal = 0.0;
+    vec_dst->v_scale = vscale;
+    ng_cmd_fast_clean = 1;
+    return TRUE;
+}
+#endif
+
 /* let <vec_name> = <expr>
  * let <vec_name> = <vec_name_old> if variable 'plainlet' is set
  * let <vec_name>[<bracket_expr>] = <expr>
@@ -54,6 +539,11 @@ void com_let(wordlist *wl)
         com_display(NULL);
         return;
     }
+
+#if NGSPICE_OPT_GENERAL
+    if (try_fast_scalar_let(wl))
+        return;
+#endif
 
     line = wl_flatten(wl); /* Everything after let -> string */
 

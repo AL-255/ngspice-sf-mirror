@@ -31,5 +31,12 @@ CKTtemp(CKTcircuit *ckt)
             if(error) return(error);
         }
     }
+#if NGSPICE_OPT_GENERAL
+    ckt->CKTlastTempDone = ckt->CKTtemp;
+    ckt->CKTlastNomTempDone = ckt->CKTnomTemp;
+    ckt->CKTlastTempValid = 1;
+    ckt->CKTtempDirty = 0;
+    ckt->CKTvsrcTempDirty = 0;
+#endif
     return(OK);
 }

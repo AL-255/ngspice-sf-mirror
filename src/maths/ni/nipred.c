@@ -63,7 +63,12 @@ NIpred(CKTcircuit * ckt)
             double c0 = 1.0 + ckt->CKTdeltaOld[0] / ckt->CKTdeltaOld[1];
             double c1 = - ckt->CKTdeltaOld[0] / ckt->CKTdeltaOld[1];
 #ifdef USE_OMP
-            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+            if (par) {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (i = 0; i <= size; i++) {
+                    pred[i] = rhs[i] = c0 * s0[i] + c1 * s1[i];
+                }
+            } else
 #endif
             for (i = 0; i <= size; i++) {
                 pred[i] = rhs[i] = c0 * s0[i] + c1 * s1[i];
@@ -80,7 +85,12 @@ NIpred(CKTcircuit * ckt)
             double c1 = - f0 + f1;
             double c2 = - f1;
 #ifdef USE_OMP
-            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+            if (par) {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (i = 0; i <= size; i++) {
+                    pred[i] = rhs[i] = c0 * s0[i] + c1 * s1[i] + c2 * s2[i];
+                }
+            } else
 #endif
             for (i = 0; i <= size; i++) {
                 pred[i] = rhs[i] = c0 * s0[i] + c1 * s1[i] + c2 * s2[i];
@@ -101,7 +111,12 @@ NIpred(CKTcircuit * ckt)
         case 1: {
             double a0 = agp[0], a1 = agp[1];
 #ifdef USE_OMP
-            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+            if (par) {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (i = 0; i <= size; i++) {
+                    pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i];
+                }
+            } else
 #endif
             for (i = 0; i <= size; i++) {
                 pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i];
@@ -111,7 +126,12 @@ NIpred(CKTcircuit * ckt)
         case 2: {
             double a0 = agp[0], a1 = agp[1], a2 = agp[2];
 #ifdef USE_OMP
-            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+            if (par) {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (i = 0; i <= size; i++) {
+                    pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i];
+                }
+            } else
 #endif
             for (i = 0; i <= size; i++) {
                 pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i];
@@ -121,7 +141,12 @@ NIpred(CKTcircuit * ckt)
         case 3: {
             double a0 = agp[0], a1 = agp[1], a2 = agp[2], a3 = agp[3];
 #ifdef USE_OMP
-            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+            if (par) {
+                #pragma omp parallel for schedule(static) num_threads(eff)
+                for (i = 0; i <= size; i++) {
+                    pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i] + a3 * s3[i];
+                }
+            } else
 #endif
             for (i = 0; i <= size; i++) {
                 pred[i] = rhs[i] = a0 * s0[i] + a1 * s1[i] + a2 * s2[i] + a3 * s3[i];

@@ -727,8 +727,11 @@ SMPcLUfac (SMPmatrix *Matrix, double PivTol)
           return 0 ;
         }
 
+        if (Matrix->SMPkluMatrix->KLUmatrixNumericComplex == NULL) {
+            return E_SINGULAR ;
+        }
         ret = klu_z_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAxComplex,
-                              Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+                              Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumericComplex, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
         if (ret == 0)
         {
@@ -749,7 +752,7 @@ SMPcLUfac (SMPmatrix *Matrix, double PivTol)
                 fprintf (stderr, "Error (ReFactor Complex): KLU Matrix is empty\n") ;
                 return 0 ;
             }
-            if (Matrix->SMPkluMatrix->KLUmatrixNumeric == NULL) {
+            if (Matrix->SMPkluMatrix->KLUmatrixNumericComplex == NULL) {
                 fprintf (stderr, "Error (ReFactor Complex): KLUnumeric object is NULL. A problem occurred\n") ;
             }
             return 1 ;
@@ -839,7 +842,7 @@ SMPluFacKLUforCIDER (SMPmatrix *Matrix)
 
         if (Matrix->SMPkluMatrix->KLUmatrixIsComplex) {
             ret = klu_z_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAxComplex,
-                                  Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+                                  Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumericComplex, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         } else {
             /* Allocate the Real Matrix */
             KLUmatrixAx = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof(double)) ;
@@ -876,7 +879,7 @@ SMPluFacKLUforCIDER (SMPmatrix *Matrix)
                 fprintf (stderr, "Error (ReFactor for CIDER): KLU Matrix is empty\n") ;
                 return 0 ;
             }
-            if (Matrix->SMPkluMatrix->KLUmatrixNumeric == NULL) {
+            if ((Matrix->SMPkluMatrix->KLUmatrixIsComplex ? Matrix->SMPkluMatrix->KLUmatrixNumericComplex : Matrix->SMPkluMatrix->KLUmatrixNumeric) == NULL) {
                 fprintf (stderr, "Error (ReFactor for CIDER): KLUnumeric object is NULL. A problem occurred\n") ;
                 return 1 ;
             }
@@ -906,14 +909,14 @@ SMPcReorder (SMPmatrix *Matrix, double PivTol, double PivRel, int *NumSwaps)
 
         Matrix->SMPkluMatrix->KLUmatrixCommon->tol = PivRel ;
 
-        if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
-            klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+        if (Matrix->SMPkluMatrix->KLUmatrixNumericComplex != NULL) {
+            klu_z_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumericComplex), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         }
-        Matrix->SMPkluMatrix->KLUmatrixNumeric = klu_z_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
-                                                               Matrix->SMPkluMatrix->KLUmatrixAxComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
-                                                               Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+        Matrix->SMPkluMatrix->KLUmatrixNumericComplex = klu_z_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
+                                                                      Matrix->SMPkluMatrix->KLUmatrixAxComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
+                                                                      Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
-        if (Matrix->SMPkluMatrix->KLUmatrixNumeric == NULL)
+        if (Matrix->SMPkluMatrix->KLUmatrixNumericComplex == NULL)
         {
             if (Matrix->SMPkluMatrix->KLUmatrixCommon->status == KLU_SINGULAR) {
                 if (ft_ngdebug) {
@@ -1021,14 +1024,17 @@ SMPreorderKLUforCIDER (SMPmatrix *Matrix)
           return 0 ;
         }
 
-        if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
-            klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
-        }
         if (Matrix->SMPkluMatrix->KLUmatrixIsComplex) {
-            Matrix->SMPkluMatrix->KLUmatrixNumeric = klu_z_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
-                                                                   Matrix->SMPkluMatrix->KLUmatrixAxComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
-                                                                   Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+            if (Matrix->SMPkluMatrix->KLUmatrixNumericComplex != NULL) {
+                klu_z_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumericComplex), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+            }
+            Matrix->SMPkluMatrix->KLUmatrixNumericComplex = klu_z_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
+                                                                          Matrix->SMPkluMatrix->KLUmatrixAxComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
+                                                                          Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         } else {
+            if (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) {
+                klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+            }
             /* Allocate the Real Matrix */
             KLUmatrixAx = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof(double)) ;
 
@@ -1046,7 +1052,7 @@ SMPreorderKLUforCIDER (SMPmatrix *Matrix)
             free (KLUmatrixAx) ;
         }
 
-        if (Matrix->SMPkluMatrix->KLUmatrixNumeric == NULL)
+        if ((Matrix->SMPkluMatrix->KLUmatrixIsComplex ? Matrix->SMPkluMatrix->KLUmatrixNumericComplex : Matrix->SMPkluMatrix->KLUmatrixNumeric) == NULL)
         {
             if (Matrix->SMPkluMatrix->KLUmatrixCommon == NULL) {
                 fprintf (stderr, "Error (Factor for CIDER): KLUnumeric object is NULL. A problem occurred\n") ;
@@ -1100,7 +1106,7 @@ SMPcaSolve (SMPmatrix *Matrix, double RHS[], double iRHS[], double Spare[], doub
             Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex [2 * i + 1] = iRHS [i + 1] ;
         }
 
-        ret = klu_z_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
+        ret = klu_z_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumericComplex, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                            Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
         for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++)
@@ -1134,7 +1140,7 @@ SMPcSolve (SMPmatrix *Matrix, double RHS[], double iRHS[], double Spare[], doubl
             Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex [2 * i + 1] = iRHS [i + 1] ;
         }
 
-        ret = klu_z_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
+        ret = klu_z_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumericComplex, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                            Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
         for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++)
@@ -3064,7 +3070,7 @@ SMPsolveKLUforCIDER (SMPmatrix *Matrix, double RHS[], double RHSsolution[], doub
                 Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex [2 * i + 1] = iRHS [i + 1] ;
             }
 
-            ret = klu_z_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
+            ret = klu_z_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumericComplex, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                                Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
             for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++)
@@ -3176,6 +3182,7 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
         Matrix->SMPkluMatrix->KLUmatrixCommon = (klu_common *) malloc (sizeof (klu_common)) ; ;
         Matrix->SMPkluMatrix->KLUmatrixSymbolic = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixNumeric = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixNumericComplex = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixAp = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixAi = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixAx = NULL ;
@@ -3247,6 +3254,7 @@ SMPnewMatrixKLUforCIDER (SMPmatrix *Matrix, int size, unsigned int KLUmatrixIsCo
         Matrix->SMPkluMatrix->KLUmatrixCommon = (klu_common *) malloc (sizeof (klu_common)) ; ;
         Matrix->SMPkluMatrix->KLUmatrixSymbolic = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixNumeric = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixNumericComplex = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixAp = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixAi = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixAxComplex = NULL ;
@@ -3324,6 +3332,7 @@ SMPdestroy (SMPmatrix *Matrix)
     if (Matrix->CKTkluMODE)
     {
         klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+        klu_z_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumericComplex), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAi) ;
@@ -3374,6 +3383,7 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
     if (Matrix->CKTkluMODE)
     {
         klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+        klu_z_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumericComplex), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         klu_free_symbolic (&(Matrix->SMPkluMatrix->KLUmatrixSymbolic), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAp) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAi) ;
@@ -3608,7 +3618,7 @@ spDeterminant_KLU (SMPmatrix *Matrix, int *pExponent, RealNumber *pDeterminant, 
                        P, Q, Rs, NULL,
                        Matrix->CKTkluCommon) ;
 */
-        klu_z_extract_Udiag (Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixSymbolic, Ux, Uz, P, Q, Rs, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+        klu_z_extract_Udiag (Matrix->SMPkluMatrix->KLUmatrixNumericComplex, Matrix->SMPkluMatrix->KLUmatrixSymbolic, Ux, Uz, P, Q, Rs, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 /*
         for (I = 0 ; I < Matrix->CKTkluNumeric->lnz ; I++)
         {

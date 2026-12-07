@@ -355,8 +355,11 @@ Int KLU_solve
 #else
                         for (k = k1 ; k < k2 ; k++)
                         {
-                            pend = Offp [k+1] ;
                             x [0] = X [k] ;
+#if NGSPICE_OPT_GENERAL
+                            if (IS_ZERO (x [0])) continue ;
+#endif
+                            pend = Offp [k+1] ;
                             for (p = Offp [k] ; p < pend ; p++)
                             {
                                 MULT_SUB (X [Offi [p]], Offx [p], x [0]) ;

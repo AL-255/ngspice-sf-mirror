@@ -538,6 +538,15 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
 #if NGSPICE_OPT_GENERAL
     {
         KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+        if (head->CAPjobEpoch != ckt->CKTjobEpoch) {
+            head->CAPcacheValid = 0;
+            head->CAPmrHistValid = 0;
+            head->CAPmrStateLazy = 0;
+            head->CAPmrIncrAge = 0;
+            head->CAPmrAcceptedSteps = 0;
+            head->CAPjobEpoch = ckt->CKTjobEpoch;
+            km->KLUmatrixRhsCapValid = 0;
+        }
         int nz = (int)km->KLUmatrixNZ;
         int n = head->CAPfastCount;
         if (n > 0 && head->CAPhotArr && head->CAPceqCache) {

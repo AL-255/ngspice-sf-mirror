@@ -259,6 +259,9 @@ void KLU_lsolve
             for (k = 0 ; k < n ; k++)
             {
                 x [0] = X [k] ;
+#if NGSPICE_OPT_GENERAL
+                if (IS_ZERO (x [0])) continue ;
+#endif
                 GET_POINTER (LU, Lip, Llen, Li, Lx, k, len) ;
                 /* unit diagonal of L is not stored*/
                 for (p = 0 ; p < len ; p++)

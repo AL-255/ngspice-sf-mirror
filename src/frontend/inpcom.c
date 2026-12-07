@@ -607,6 +607,178 @@ static int lib_is_valid(const struct library *lib, uint32_t cur_mask, int cur_so
     }
     return 1;
 }
+
+#define NG_INC_CACHE_MAX 64
+
+typedef struct {
+    char     *resolved_path;
+    char     *dir_name;
+    uint32_t  compat_mask;
+    uint32_t  post_compat_mask;
+    bool      had_if;
+    int       num_deps;
+    int       cap_deps;
+    NgLibDep *deps;
+    int       num_cards;
+    char    **lines;
+    int      *linenum_orig;
+    int      *dep_idx;
+} NgIncCacheEntry;
+
+static NgIncCacheEntry ng_inc_cache[NG_INC_CACHE_MAX];
+static int ng_inc_cache_count = 0;
+
+static void ng_inc_free_one(NgIncCacheEntry *e)
+{
+    tfree(e->resolved_path);
+    tfree(e->dir_name);
+    for (int i = 0; i < e->num_deps; i++)
+        tfree(e->deps[i].path);
+    FREE(e->deps);
+    for (int i = 0; i < e->num_cards; i++)
+        tfree(e->lines[i]);
+    FREE(e->lines);
+    FREE(e->linenum_orig);
+    FREE(e->dep_idx);
+    memset(e, 0, sizeof(*e));
+}
+
+static int ng_inc_add_dep(NgIncCacheEntry *e, const char *path)
+{
+    if (!path || !*path)
+        return 0;
+    for (int i = 0; i < e->num_deps; i++) {
+        if (strcmp(e->deps[i].path, path) == 0)
+            return i;
+    }
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+    if (e->num_deps >= e->cap_deps) {
+        e->cap_deps = (e->cap_deps == 0) ? 4 : (e->cap_deps * 2);
+        e->deps = TREALLOC(NgLibDep, e->deps, e->cap_deps);
+    }
+    int idx = e->num_deps++;
+    NgLibDep *d = &e->deps[idx];
+    d->path = copy(path);
+    d->st_dev = st.st_dev;
+    d->st_ino = st.st_ino;
+    d->st_size = st.st_size;
+    nglib_get_stat_mtime(&st, &d->mtime_sec, &d->mtime_nsec);
+    return idx;
+}
+
+static int ng_inc_is_valid(const NgIncCacheEntry *e, uint32_t cur_mask)
+{
+    if (e->compat_mask != cur_mask || e->num_deps <= 0)
+        return 0;
+    for (int i = 0; i < e->num_deps; i++) {
+        struct stat st;
+        if (stat(e->deps[i].path, &st) != 0)
+            return 0;
+        time_t ms; long mn;
+        nglib_get_stat_mtime(&st, &ms, &mn);
+        if (st.st_dev != e->deps[i].st_dev ||
+            st.st_ino != e->deps[i].st_ino ||
+            st.st_size != e->deps[i].st_size ||
+            ms != e->deps[i].mtime_sec ||
+            mn != e->deps[i].mtime_nsec)
+            return 0;
+    }
+    return 1;
+}
+
+static NgIncCacheEntry *ng_inc_cache_lookup(const char *resolved_path, uint32_t cur_mask)
+{
+    for (int i = 0; i < ng_inc_cache_count; i++) {
+        if (strcmp(ng_inc_cache[i].resolved_path, resolved_path) == 0) {
+            if (ng_inc_is_valid(&ng_inc_cache[i], cur_mask))
+                return &ng_inc_cache[i];
+            ng_inc_free_one(&ng_inc_cache[i]);
+            memmove(&ng_inc_cache[i], &ng_inc_cache[i + 1],
+                    (size_t)(ng_inc_cache_count - i - 1) * sizeof(NgIncCacheEntry));
+            ng_inc_cache_count--;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static struct card *ng_inc_cache_materialize(const NgIncCacheEntry *e)
+{
+    char *stack_tags[16];
+    char **tags = (e->num_deps <= 16) ? stack_tags : TMALLOC(char *, e->num_deps);
+    for (int i = 0; i < e->num_deps; i++) {
+        tags[i] = copy(e->deps[i].path);
+        add_to_sourcepath(tags[i], NULL);
+        wl_append_word(&sourceinfo, &sourceinfo, tags[i]);
+    }
+    if (e->had_if)
+        has_if = TRUE;
+
+    struct card *head = NULL, *tail = NULL;
+    for (int i = 0; i < e->num_cards; i++) {
+        int di = e->dep_idx[i];
+        char *src = (di >= 0 && di < e->num_deps) ? tags[di] : tags[0];
+        tail = insert_new_line(tail, copy(e->lines[i]), i + 1, e->linenum_orig[i], src);
+        if (!head)
+            head = tail;
+    }
+    if (tags != stack_tags)
+        FREE(tags);
+    return head;
+}
+
+static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
+                               uint32_t pre_mask, uint32_t post_mask,
+                               bool inc_had_if, const struct card *cards)
+{
+    if (pre_mask != post_mask)
+        return; /* Skip caching if .include mutated global compat flags (e.g. .scs) */
+    if (ng_inc_cache_count >= NG_INC_CACHE_MAX) {
+        ng_inc_free_one(&ng_inc_cache[0]);
+        memmove(&ng_inc_cache[0], &ng_inc_cache[1],
+                (size_t)(NG_INC_CACHE_MAX - 1) * sizeof(NgIncCacheEntry));
+        ng_inc_cache_count = NG_INC_CACHE_MAX - 1;
+    }
+    NgIncCacheEntry *e = &ng_inc_cache[ng_inc_cache_count];
+    memset(e, 0, sizeof(*e));
+    e->resolved_path = copy(resolved_path);
+    e->dir_name = copy(y_dir ? y_dir : ".");
+    e->compat_mask = pre_mask;
+    e->post_compat_mask = post_mask;
+    e->had_if = inc_had_if;
+    if (ng_inc_add_dep(e, resolved_path) < 0) {
+        ng_inc_free_one(e);
+        return;
+    }
+    int n = 0;
+    for (const struct card *c = cards; c; c = c->nextcard)
+        n++;
+    e->num_cards = n;
+    if (n > 0) {
+        e->lines = TMALLOC(char *, n);
+        e->linenum_orig = TMALLOC(int, n);
+        e->dep_idx = TMALLOC(int, n);
+        int k = 0;
+        for (const struct card *c = cards; c; c = c->nextcard, k++) {
+            e->lines[k] = copy(c->line ? c->line : "*");
+            e->linenum_orig[k] = c->linenum_orig;
+            int di = 0;
+            if (c->linesource && strcmp(c->linesource, "internal") != 0) {
+                int added = ng_inc_add_dep(e, c->linesource);
+                if (added < 0) {
+                    e->num_cards = k + 1;
+                    ng_inc_free_one(e);
+                    return;
+                }
+                di = added;
+            }
+            e->dep_idx[k] = di;
+        }
+    }
+    ng_inc_cache_count++;
+}
 #endif
 
 static struct library *new_lib(void)
@@ -1898,6 +2070,23 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                     }
                 }
 
+#if NGSPICE_OPT_GENERAL
+                if (!compset && !intfile && !comfile && !is_control &&
+                    !nglib_precompiling && !newcompat.lt && !newcompat.ps)
+                {
+                    uint32_t pre_mask = nglib_current_compat_mask();
+                    NgIncCacheEntry *ce = ng_inc_cache_lookup(y_resolved, pre_mask);
+                    if (ce) {
+                        newcard = ng_inc_cache_materialize(ce);
+                        strncpy(oldpath, ce->dir_name, 511);
+                        if (!dir_name)
+                            dir_name = copy(ce->dir_name);
+                        tfree(y_resolved);
+                        goto inc_have_newcard;
+                    }
+                }
+#endif
+
                 newfp = fopen(y_resolved, "r");
 
                 if (!newfp) {
@@ -1916,10 +2105,32 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
 
                 y_dir_name = ngdirname(y_resolved);
 
+#if NGSPICE_OPT_GENERAL
+                {
+                    bool saved_has_if = has_if;
+                    uint32_t pre_mask = nglib_current_compat_mask();
+                    int prev_pending = ng_num_pending_nglibs;
+                    has_if = FALSE;
+                    newcard = inp_read(
+                        newfp, call_depth + 1, y_dir_name, y_resolved, FALSE, FALSE)
+                        .cc;
+                    bool inc_had_if = has_if;
+                    has_if = saved_has_if || inc_had_if;
+                    uint32_t post_mask = nglib_current_compat_mask();
+                    if (!compset && !intfile && !comfile && !is_control &&
+                        !nglib_precompiling && !newcompat.lt && !newcompat.ps &&
+                        ng_num_pending_nglibs == prev_pending)
+                    {
+                        ng_inc_cache_store(y_resolved, y_dir_name, pre_mask, post_mask,
+                                           inc_had_if, newcard);
+                    }
+                }
+#else
                 newcard = inp_read(
                     newfp, call_depth + 1, y_dir_name, y_resolved, FALSE, FALSE)
                     .cc; /* read stuff in include file into
                             netlist */
+#endif
 
                 strncpy(oldpath, y_dir_name, 511);
 
@@ -1932,6 +2143,9 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                 tfree(y_resolved);
 
                 (void)fclose(newfp);
+#if NGSPICE_OPT_GENERAL
+inc_have_newcard:;
+#endif
             }
 
             /* Make the .include a comment */

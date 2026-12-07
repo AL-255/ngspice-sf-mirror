@@ -5,10 +5,20 @@ Modified 2001: AlansFixes
 **********/
 
 #include "ngspice/ngspice.h"
+#include "ngspice/smpdefs.h"
 #include "ngspice/cktdefs.h"
 #include "ngspice/acdefs.h"
 #include "ngspice/devdefs.h"
 #include "ngspice/sperror.h"
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+#include "ngspice/trandefs.h"
+#include <stdint.h>
+#if NGSPICE_OPT_ZEN4
+#include <immintrin.h>
+#endif
+extern int OUTpAcBatch8(runDesc *run, int nbatch, const double *freqs,
+                        int nEq, const double *sol_re_blk, const double *sol_im_blk);
+#endif
 
 #ifdef XSPICE
 #include "ngspice/evt.h"
@@ -39,6 +49,809 @@ do { \
     ckt->CKTstat->STATacLoadTime += ckt->CKTstat->STATloadTime - startlTime; \
     ckt->CKTstat->STATacSyncTime += ckt->CKTstat->STATsyncTime - startkTime; \
 } while(0)
+
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+typedef struct {
+    int cap_n;
+    int cap_nz;
+    int cap_freqs;
+    double *G;
+    double *C;
+    int    *c_idx;
+    double *c_val;
+    double *b_re;
+    double *b_im;
+    double *freqs;
+#if NGSPICE_OPT_ZEN4
+    int cap_lnz;
+    int cap_unz;
+    int cap_nzoff;
+    int *l_off;
+    int *u_off;
+    __m512d *X_re;
+    __m512d *X_im;
+    __m512d *B_re;
+    __m512d *B_im;
+    __m512d *Uinv_re;
+    __m512d *Uinv_im;
+    __m512d *Lx_re;
+    __m512d *Lx_im;
+    __m512d *Ux_re;
+    __m512d *Ux_im;
+    __m512d *Offx_re;
+    __m512d *Offx_im;
+    double  *sol_re_blk;
+    double  *sol_im_blk;
+    int prep_total_l;
+    int prep_total_u;
+    int prep_last_nz_block;
+#endif
+} AcFastWorkspace;
+
+static AcFastWorkspace g_ac_ws;
+
+static void *
+ac_aligned_realloc64(void *old_ptr, size_t bytes)
+{
+    free(old_ptr);
+    void *p = NULL;
+    if (posix_memalign(&p, 64, bytes > 0 ? bytes : 64) != 0)
+        return NULL;
+    return p;
+}
+
+static int
+ac_ws_ensure_base(int n, int nz, int nfreqs)
+{
+    if (n + 2 > g_ac_ws.cap_n) {
+        int cn = (n + 2 < 256) ? 256 : (n + 2) * 2;
+        g_ac_ws.b_re = (double *)realloc(g_ac_ws.b_re, (size_t)cn * sizeof(double));
+        g_ac_ws.b_im = (double *)realloc(g_ac_ws.b_im, (size_t)cn * sizeof(double));
+#if NGSPICE_OPT_ZEN4
+        g_ac_ws.l_off = (int *)realloc(g_ac_ws.l_off, (size_t)(cn + 1) * sizeof(int));
+        g_ac_ws.u_off = (int *)realloc(g_ac_ws.u_off, (size_t)(cn + 1) * sizeof(int));
+        g_ac_ws.X_re    = (__m512d *)ac_aligned_realloc64(g_ac_ws.X_re,    (size_t)cn * sizeof(__m512d));
+        g_ac_ws.X_im    = (__m512d *)ac_aligned_realloc64(g_ac_ws.X_im,    (size_t)cn * sizeof(__m512d));
+        g_ac_ws.B_re    = (__m512d *)ac_aligned_realloc64(g_ac_ws.B_re,    (size_t)cn * sizeof(__m512d));
+        g_ac_ws.B_im    = (__m512d *)ac_aligned_realloc64(g_ac_ws.B_im,    (size_t)cn * sizeof(__m512d));
+        g_ac_ws.Uinv_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Uinv_re, (size_t)cn * sizeof(__m512d));
+        g_ac_ws.Uinv_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Uinv_im, (size_t)cn * sizeof(__m512d));
+        g_ac_ws.sol_re_blk = (double *)ac_aligned_realloc64(g_ac_ws.sol_re_blk, (size_t)cn * 8 * sizeof(double));
+        g_ac_ws.sol_im_blk = (double *)ac_aligned_realloc64(g_ac_ws.sol_im_blk, (size_t)cn * 8 * sizeof(double));
+        if (!g_ac_ws.l_off || !g_ac_ws.u_off || !g_ac_ws.X_re || !g_ac_ws.X_im ||
+            !g_ac_ws.B_re || !g_ac_ws.B_im ||
+            !g_ac_ws.Uinv_re || !g_ac_ws.Uinv_im || !g_ac_ws.sol_re_blk || !g_ac_ws.sol_im_blk)
+            return 0;
+#endif
+        if (!g_ac_ws.b_re || !g_ac_ws.b_im)
+            return 0;
+        g_ac_ws.cap_n = cn;
+    }
+    if (nz + 2 > g_ac_ws.cap_nz) {
+        int cnz = (nz + 2 < 1024) ? 1024 : (nz + 2) * 2;
+        g_ac_ws.G     = (double *)realloc(g_ac_ws.G,     (size_t)cnz * sizeof(double));
+        g_ac_ws.C     = (double *)realloc(g_ac_ws.C,     (size_t)cnz * sizeof(double));
+        g_ac_ws.c_idx = (int *)   realloc(g_ac_ws.c_idx, (size_t)cnz * sizeof(int));
+        g_ac_ws.c_val = (double *)realloc(g_ac_ws.c_val, (size_t)cnz * sizeof(double));
+        if (!g_ac_ws.G || !g_ac_ws.C || !g_ac_ws.c_idx || !g_ac_ws.c_val)
+            return 0;
+        g_ac_ws.cap_nz = cnz;
+    }
+    if (nfreqs + 4 > g_ac_ws.cap_freqs) {
+        int cf = (nfreqs + 4 < 256) ? 256 : (nfreqs + 4) * 2;
+        g_ac_ws.freqs = (double *)realloc(g_ac_ws.freqs, (size_t)cf * sizeof(double));
+        if (!g_ac_ws.freqs)
+            return 0;
+        g_ac_ws.cap_freqs = cf;
+    }
+    return 1;
+}
+
+#if NGSPICE_OPT_ZEN4
+static int
+ac_ws_ensure_lu(int lnz, int unz, int nzoff)
+{
+    if (lnz + 8 > g_ac_ws.cap_lnz) {
+        int cl = (lnz + 8 < 1024) ? 1024 : (lnz + 8) * 2;
+        g_ac_ws.Lx_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Lx_re, (size_t)cl * sizeof(__m512d));
+        g_ac_ws.Lx_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Lx_im, (size_t)cl * sizeof(__m512d));
+        if (!g_ac_ws.Lx_re || !g_ac_ws.Lx_im)
+            return 0;
+        g_ac_ws.cap_lnz = cl;
+    }
+    if (unz + 8 > g_ac_ws.cap_unz) {
+        int cu = (unz + 8 < 1024) ? 1024 : (unz + 8) * 2;
+        g_ac_ws.Ux_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Ux_re, (size_t)cu * sizeof(__m512d));
+        g_ac_ws.Ux_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Ux_im, (size_t)cu * sizeof(__m512d));
+        if (!g_ac_ws.Ux_re || !g_ac_ws.Ux_im)
+            return 0;
+        g_ac_ws.cap_unz = cu;
+    }
+    if (nzoff + 8 > g_ac_ws.cap_nzoff) {
+        int co = (nzoff + 8 < 512) ? 512 : (nzoff + 8) * 2;
+        g_ac_ws.Offx_re = (__m512d *)ac_aligned_realloc64(g_ac_ws.Offx_re, (size_t)co * sizeof(__m512d));
+        g_ac_ws.Offx_im = (__m512d *)ac_aligned_realloc64(g_ac_ws.Offx_im, (size_t)co * sizeof(__m512d));
+        if (!g_ac_ws.Offx_re || !g_ac_ws.Offx_im)
+            return 0;
+        g_ac_ws.cap_nzoff = co;
+    }
+    return 1;
+}
+
+static inline int
+ac_is_zero_v8(__m512d re, __m512d im)
+{
+    const __m512d z = _mm512_setzero_pd();
+    __mmask8 m = _mm512_cmp_pd_mask(re, z, _CMP_NEQ_UQ) |
+                 _mm512_cmp_pd_mask(im, z, _CMP_NEQ_UQ);
+    return (m == 0);
+}
+
+static inline int
+ac_complex_inv_smith_v8(__m512d a_re, __m512d a_im, __m512d *out_re, __m512d *out_im)
+{
+    __m512d ar = _mm512_abs_pd(a_re);
+    __m512d ai = _mm512_abs_pd(a_im);
+    __m512d mx = _mm512_max_pd(ar, ai);
+    /* Guard against zero, near-singular (<1e-30), or NaN pivots */
+    __mmask8 ok = _mm512_cmp_pd_mask(mx, _mm512_set1_pd(1.0e-30), _CMP_GT_OQ);
+    if (ok != 0xFF)
+        return 0;
+
+    __mmask8 r_ge_i = _mm512_cmp_pd_mask(ar, ai, _CMP_GE_OQ);
+    __m512d num   = _mm512_mask_blend_pd(r_ge_i, a_re, a_im);
+    __m512d den_b = _mm512_mask_blend_pd(r_ge_i, a_im, a_re);
+    __m512d ratio = _mm512_div_pd(num, den_b);
+    __m512d denom = _mm512_fmadd_pd(num, ratio, den_b);
+    __m512d inv_d = _mm512_div_pd(_mm512_set1_pd(1.0), denom);
+    __m512d rat_d = _mm512_mul_pd(ratio, inv_d);
+    __m512d neg_inv_d = _mm512_sub_pd(_mm512_setzero_pd(), inv_d);
+    __m512d neg_rat_d = _mm512_sub_pd(_mm512_setzero_pd(), rat_d);
+
+    *out_re = _mm512_mask_blend_pd(r_ge_i, rat_d, inv_d);
+    *out_im = _mm512_mask_blend_pd(r_ge_i, neg_inv_d, neg_rat_d);
+    return 1;
+}
+
+/* Single-vdivpd fast complex reciprocal for normal-exponent pivots (1e-200 <= |z|^2 <= 1e+200),
+ * falling back seamlessly to overflow-free Smith reciprocal for extreme exponents. */
+static inline int
+ac_complex_inv_fast_v8(__m512d a_re, __m512d a_im, __m512d *out_re, __m512d *out_im)
+{
+    __m512d d = _mm512_fmadd_pd(a_re, a_re, _mm512_mul_pd(a_im, a_im));
+    __mmask8 ok = _mm512_cmp_pd_mask(d, _mm512_set1_pd(1.0e-200), _CMP_GE_OQ) &
+                  _mm512_cmp_pd_mask(d, _mm512_set1_pd(1.0e+200), _CMP_LE_OQ);
+    if (__builtin_expect(ok == 0xFF, 1)) {
+        __m512d inv_d = _mm512_div_pd(_mm512_set1_pd(1.0), d);
+        *out_re = _mm512_mul_pd(a_re, inv_d);
+        *out_im = _mm512_fnmadd_pd(a_im, inv_d, _mm512_setzero_pd());
+        return 1;
+    }
+    return ac_complex_inv_smith_v8(a_re, a_im, out_re, out_im);
+}
+
+static int
+ac_prepare_batch8_sweep(const klu_symbolic *Sym, const klu_numeric *Num,
+                        const double * restrict G,
+                        const double * restrict b_re, const double * restrict b_im)
+{
+    const int n = Num->n;
+    const int nblocks = Num->nblocks;
+    const int * restrict R = Sym->R;
+    const int * restrict Pnum = Num->Pnum;
+    const int * restrict ref_off_p = Num->ref_off_p;
+    const int npoff = Num->ref_poff;
+
+    int total_l = 0, total_u = 0;
+    int * restrict l_off = g_ac_ws.l_off;
+    int * restrict u_off = g_ac_ws.u_off;
+    for (int block = 0; block < nblocks; block++) {
+        int k1 = R[block];
+        int k2 = R[block + 1];
+        if (k2 - k1 == 1) {
+            l_off[k1] = total_l;
+            u_off[k1] = total_u;
+        } else {
+            for (int kg = k1; kg < k2; kg++) {
+                l_off[kg] = total_l;
+                u_off[kg] = total_u;
+                int ll = Num->Llen[kg];
+                int ul = Num->Ulen[kg];
+                if (ll < 0 || ul < 0)
+                    return 0;
+                total_l += ll;
+                total_u += ul;
+            }
+        }
+    }
+    l_off[n] = total_l;
+    u_off[n] = total_u;
+    if (!ac_ws_ensure_lu(total_l, total_u, npoff))
+        return 0;
+
+    g_ac_ws.prep_total_l = total_l;
+    g_ac_ws.prep_total_u = total_u;
+
+    __m512d * restrict Offx_re = g_ac_ws.Offx_re;
+    for (int p = 0; p < npoff; p++)
+        Offx_re[p] = _mm512_set1_pd(G[ref_off_p[p]]);
+
+    const __m512d v_zero = _mm512_setzero_pd();
+    __m512d * restrict B_re = g_ac_ws.B_re;
+    __m512d * restrict B_im = g_ac_ws.B_im;
+    int last_nz_k = -1;
+    for (int k = 0; k < n; k++) {
+        int pk = Pnum[k] + 1;
+        double br = b_re[pk];
+        double bi = b_im[pk];
+        B_re[k] = (br != 0.0) ? _mm512_set1_pd(br) : v_zero;
+        B_im[k] = (bi != 0.0) ? _mm512_set1_pd(bi) : v_zero;
+        if (br != 0.0 || bi != 0.0)
+            last_nz_k = k;
+    }
+
+    int last_nz_blk = -1;
+    if (last_nz_k >= 0) {
+        for (int block = nblocks - 1; block >= 0; block--) {
+            if (R[block] <= last_nz_k) {
+                last_nz_blk = block;
+                break;
+            }
+        }
+    }
+    g_ac_ws.prep_last_nz_block = last_nz_blk;
+
+    int maxblock = Sym->maxblock;
+    if (maxblock > n) maxblock = n;
+    for (int k = 0; k < maxblock; k++) {
+        g_ac_ws.X_re[k] = v_zero;
+        g_ac_ws.X_im[k] = v_zero;
+    }
+    return 1;
+}
+
+/*
+ * 8-Frequency AVX-512 Split-Complex Batch KLU Refactor + Solve.
+ * Factors G + j*omega*C and solves (G + j*omega*C) x = b for 8 frequencies
+ * simultaneously in ZMM registers.
+ */
+static int
+ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
+                       const double * restrict G, const double * restrict C,
+                       const double omegas[8])
+{
+    const int n = Num->n;
+    const int nblocks = Num->nblocks;
+    const int * restrict R = Sym->R;
+    const int * restrict Q = Sym->Q;
+    const int * restrict Offp = Num->Offp;
+    const int * restrict Offi = Num->Offi;
+    const int * restrict ref_off_p   = Num->ref_off_p;
+    const int * restrict ref_blk_col = Num->ref_blk_col;
+    const int * restrict ref_blk_p   = Num->ref_blk_p;
+    const int * restrict ref_blk_row = Num->ref_blk_row;
+    const int npoff = Num->ref_poff;
+    const int * restrict l_off = g_ac_ws.l_off;
+    const int * restrict u_off = g_ac_ws.u_off;
+
+    const __m512d v_omega = _mm512_loadu_pd(omegas);
+    const __m512d v_zero  = _mm512_setzero_pd();
+
+    __m512d * restrict X_re    = g_ac_ws.X_re;
+    __m512d * restrict X_im    = g_ac_ws.X_im;
+    __m512d * restrict Uinv_re = g_ac_ws.Uinv_re;
+    __m512d * restrict Uinv_im = g_ac_ws.Uinv_im;
+    __m512d * restrict Lx_re   = g_ac_ws.Lx_re;
+    __m512d * restrict Lx_im   = g_ac_ws.Lx_im;
+    __m512d * restrict Ux_re   = g_ac_ws.Ux_re;
+    __m512d * restrict Ux_im   = g_ac_ws.Ux_im;
+    const __m512d * restrict Offx_re = g_ac_ws.Offx_re;
+    __m512d * restrict Offx_im = g_ac_ws.Offx_im;
+
+    for (int p = 0; p < npoff; p++) {
+        double ci = C[ref_off_p[p]];
+        Offx_im[p] = (ci != 0.0) ? _mm512_mul_pd(_mm512_set1_pd(ci), v_omega) : v_zero;
+    }
+
+    /* 1. 8-wide SIMD Block-Triangular Gilbert-Peierls Refactor
+     *    (note: X_re[0..maxblock-1] and X_im[0..maxblock-1] are maintained at v_zero) */
+    for (int block = 0; block < nblocks; block++) {
+        int k1 = R[block];
+        int k2 = R[block + 1];
+        int nk = k2 - k1;
+        if (nk == 1) {
+            __m512d s_re = v_zero, s_im = v_zero;
+            int t0 = ref_blk_col[k1];
+            int t1 = ref_blk_col[k1 + 1];
+            for (int t = t0; t < t1; t++) {
+                int idx = ref_blk_p[t];
+                s_re = _mm512_set1_pd(G[idx]);
+                double ci = C[idx];
+                s_im = (ci != 0.0) ? _mm512_mul_pd(_mm512_set1_pd(ci), v_omega) : v_zero;
+            }
+            if (!ac_complex_inv_fast_v8(s_re, s_im, &Uinv_re[k1], &Uinv_im[k1]))
+                return 0;
+        } else {
+            const int * restrict Lip  = Num->Lip  + k1;
+            const int * restrict Llen = Num->Llen + k1;
+            const int * restrict Uip  = Num->Uip  + k1;
+            const int * restrict Ulen = Num->Ulen + k1;
+            const char * restrict lu_bytes = (const char *)Num->LUbx[block];
+
+            for (int k = 0; k < nk; k++) {
+                int kg = k1 + k;
+                int t0 = ref_blk_col[kg];
+                int t1 = ref_blk_col[kg + 1];
+                for (int t = t0; t < t1; t++) {
+                    int idx = ref_blk_p[t];
+                    int row = ref_blk_row[t];
+                    double gi = G[idx];
+                    if (gi != 0.0)
+                        X_re[row] = _mm512_set1_pd(gi);
+                    double ci = C[idx];
+                    if (ci != 0.0)
+                        X_im[row] = _mm512_mul_pd(_mm512_set1_pd(ci), v_omega);
+                }
+
+                int ulen = Ulen[k];
+                const int * restrict Ui = (const int *)(lu_bytes + (size_t)Uip[k] * (2 * sizeof(double)));
+                __m512d * restrict u_re_col = Ux_re + u_off[kg];
+                __m512d * restrict u_im_col = Ux_im + u_off[kg];
+
+                for (int up = 0; up < ulen; up++) {
+                    int j = Ui[up];
+                    __m512d ujk_re = X_re[j];
+                    __m512d ujk_im = X_im[j];
+                    X_re[j] = v_zero;
+                    X_im[j] = v_zero;
+                    u_re_col[up] = ujk_re;
+                    u_im_col[up] = ujk_im;
+                    if (!ac_is_zero_v8(ujk_re, ujk_im)) {
+                        int jg = k1 + j;
+                        int llen_j = Llen[j];
+                        const int * restrict Li_j = (const int *)(lu_bytes + (size_t)Lip[j] * (2 * sizeof(double)));
+                        const __m512d * restrict l_re_j = Lx_re + l_off[jg];
+                        const __m512d * restrict l_im_j = Lx_im + l_off[jg];
+                        for (int p = 0; p < llen_j; p++) {
+                            int r = Li_j[p];
+                            __m512d lr = l_re_j[p];
+                            __m512d li = l_im_j[p];
+                            /* X[r] -= L[p] * ujk */
+                            __m512d prod_re = _mm512_fmsub_pd(lr, ujk_re, _mm512_mul_pd(li, ujk_im));
+                            __m512d prod_im = _mm512_fmadd_pd(lr, ujk_im, _mm512_mul_pd(li, ujk_re));
+                            X_re[r] = _mm512_sub_pd(X_re[r], prod_re);
+                            X_im[r] = _mm512_sub_pd(X_im[r], prod_im);
+                        }
+                    }
+                }
+
+                __m512d ukk_re = X_re[k];
+                __m512d ukk_im = X_im[k];
+                X_re[k] = v_zero;
+                X_im[k] = v_zero;
+                __m512d inv_re, inv_im;
+                if (!ac_complex_inv_fast_v8(ukk_re, ukk_im, &inv_re, &inv_im)) {
+                    for (int zr = 0; zr < nk; zr++) {
+                        X_re[zr] = v_zero;
+                        X_im[zr] = v_zero;
+                    }
+                    return 0;
+                }
+                Uinv_re[kg] = inv_re;
+                Uinv_im[kg] = inv_im;
+
+                int llen = Llen[k];
+                const int * restrict Li = (const int *)(lu_bytes + (size_t)Lip[k] * (2 * sizeof(double)));
+                __m512d * restrict l_re_col = Lx_re + l_off[kg];
+                __m512d * restrict l_im_col = Lx_im + l_off[kg];
+                for (int p = 0; p < llen; p++) {
+                    int r = Li[p];
+                    __m512d xr = X_re[r];
+                    __m512d xi = X_im[r];
+                    X_re[r] = v_zero;
+                    X_im[r] = v_zero;
+                    l_re_col[p] = _mm512_fmsub_pd(xr, inv_re, _mm512_mul_pd(xi, inv_im));
+                    l_im_col[p] = _mm512_fmadd_pd(xi, inv_re, _mm512_mul_pd(xr, inv_im));
+                }
+            }
+        }
+    }
+
+    /* 2. Copy pre-broadcast permuted RHS X = P * b */
+    memcpy(X_re, g_ac_ws.B_re, (size_t)n * sizeof(__m512d));
+    memcpy(X_im, g_ac_ws.B_im, (size_t)n * sizeof(__m512d));
+
+    /* 3. 8-wide SIMD Block Back-Solve starting from last non-zero RHS block */
+    for (int block = g_ac_ws.prep_last_nz_block; block >= 0; block--) {
+        int k1 = R[block];
+        int k2 = R[block + 1];
+        int nk = k2 - k1;
+        if (nk == 1) {
+            __m512d xr = X_re[k1], xi = X_im[k1];
+            if (!ac_is_zero_v8(xr, xi)) {
+                __m512d ir = Uinv_re[k1], ii = Uinv_im[k1];
+                X_re[k1] = _mm512_fmsub_pd(xr, ir, _mm512_mul_pd(xi, ii));
+                X_im[k1] = _mm512_fmadd_pd(xi, ir, _mm512_mul_pd(xr, ii));
+            }
+        } else {
+            const int * restrict Lip  = Num->Lip  + k1;
+            const int * restrict Llen = Num->Llen + k1;
+            const int * restrict Uip  = Num->Uip  + k1;
+            const int * restrict Ulen = Num->Ulen + k1;
+            const char * restrict lu_bytes = (const char *)Num->LUbx[block];
+            __m512d * restrict Xb_re = X_re + k1;
+            __m512d * restrict Xb_im = X_im + k1;
+
+            /* L solve */
+            for (int k = 0; k < nk; k++) {
+                __m512d xk_re = Xb_re[k];
+                __m512d xk_im = Xb_im[k];
+                if (ac_is_zero_v8(xk_re, xk_im))
+                    continue;
+                int kg = k1 + k;
+                int len = Llen[k];
+                const int * restrict Li = (const int *)(lu_bytes + (size_t)Lip[k] * (2 * sizeof(double)));
+                const __m512d * restrict l_re_col = Lx_re + l_off[kg];
+                const __m512d * restrict l_im_col = Lx_im + l_off[kg];
+                for (int p = 0; p < len; p++) {
+                    int r = Li[p];
+                    __m512d lr = l_re_col[p], li = l_im_col[p];
+                    __m512d pr = _mm512_fmsub_pd(lr, xk_re, _mm512_mul_pd(li, xk_im));
+                    __m512d pi = _mm512_fmadd_pd(lr, xk_im, _mm512_mul_pd(li, xk_re));
+                    Xb_re[r] = _mm512_sub_pd(Xb_re[r], pr);
+                    Xb_im[r] = _mm512_sub_pd(Xb_im[r], pi);
+                }
+            }
+
+            /* U solve */
+            for (int k = nk - 1; k >= 0; k--) {
+                int kg = k1 + k;
+                __m512d xr = Xb_re[k], xi = Xb_im[k];
+                if (ac_is_zero_v8(xr, xi))
+                    continue;
+                __m512d ir = Uinv_re[kg], ii = Uinv_im[kg];
+                __m512d xk_re = _mm512_fmsub_pd(xr, ir, _mm512_mul_pd(xi, ii));
+                __m512d xk_im = _mm512_fmadd_pd(xi, ir, _mm512_mul_pd(xr, ii));
+                Xb_re[k] = xk_re;
+                Xb_im[k] = xk_im;
+                int len = Ulen[k];
+                const int * restrict Ui = (const int *)(lu_bytes + (size_t)Uip[k] * (2 * sizeof(double)));
+                const __m512d * restrict u_re_col = Ux_re + u_off[kg];
+                const __m512d * restrict u_im_col = Ux_im + u_off[kg];
+                for (int p = 0; p < len; p++) {
+                    int r = Ui[p];
+                    __m512d ur = u_re_col[p], ui = u_im_col[p];
+                    __m512d pr = _mm512_fmsub_pd(ur, xk_re, _mm512_mul_pd(ui, xk_im));
+                    __m512d pi = _mm512_fmadd_pd(ur, xk_im, _mm512_mul_pd(ui, xk_re));
+                    Xb_re[r] = _mm512_sub_pd(Xb_re[r], pr);
+                    Xb_im[r] = _mm512_sub_pd(Xb_im[r], pi);
+                }
+            }
+        }
+
+        if (block > 0) {
+            for (int k = k1; k < k2; k++) {
+                __m512d xk_re = X_re[k];
+                __m512d xk_im = X_im[k];
+                if (ac_is_zero_v8(xk_re, xk_im))
+                    continue;
+                int pend = Offp[k + 1];
+                for (int p = Offp[k]; p < pend; p++) {
+                    int r = Offi[p];
+                    __m512d or_v = Offx_re[p], oi_v = Offx_im[p];
+                    __m512d pr = _mm512_fmsub_pd(or_v, xk_re, _mm512_mul_pd(oi_v, xk_im));
+                    __m512d pi = _mm512_fmadd_pd(or_v, xk_im, _mm512_mul_pd(oi_v, xk_re));
+                    X_re[r] = _mm512_sub_pd(X_re[r], pr);
+                    X_im[r] = _mm512_sub_pd(X_im[r], pi);
+                }
+            }
+        }
+    }
+
+    /* 4. Unpermute Sol[Q[k]] = X[k] into 64B-aligned [n * 8] arrays and zero X[0..maxblock-1] */
+    double * restrict sol_re_blk = g_ac_ws.sol_re_blk;
+    double * restrict sol_im_blk = g_ac_ws.sol_im_blk;
+    int maxblock = Sym->maxblock;
+    if (maxblock > n) maxblock = n;
+    for (int k = 0; k < n; k++) {
+        size_t dst = (size_t)Q[k] * 8;
+        _mm512_store_pd(sol_re_blk + dst, X_re[k]);
+        _mm512_store_pd(sol_im_blk + dst, X_im[k]);
+        if (k < maxblock) {
+            X_re[k] = v_zero;
+            X_im[k] = v_zero;
+        }
+    }
+    return 1;
+}
+#endif /* NGSPICE_OPT_ZEN4 */
+
+static int
+ac_solve_one_preloaded(CKTcircuit *ckt, KLUmatrix *km,
+                       const double * restrict G,
+                       const int * restrict c_idx, const double * restrict c_val, int nc,
+                       const double * restrict b_re, const double * restrict b_im,
+                       int n, int nz, double freq, runDesc *acPlot)
+{
+    double omega = 2.0 * M_PI * freq;
+    ckt->CKTomega = omega;
+    double * restrict AxC = km->KLUmatrixAxComplex;
+    for (int p = 0; p < nz; p++) {
+        AxC[2 * p]     = G[p];
+        AxC[2 * p + 1] = 0.0;
+    }
+    for (int t = 0; t < nc; t++) {
+        AxC[2 * c_idx[t] + 1] = omega * c_val[t];
+    }
+    ckt->CKTrhs[0] = 0.0;
+    ckt->CKTirhs[0] = 0.0;
+    memcpy(ckt->CKTrhs + 1,  b_re + 1, (size_t)n * sizeof(double));
+    memcpy(ckt->CKTirhs + 1, b_im + 1, (size_t)n * sizeof(double));
+
+    int error = 0;
+    int ignore = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if ((ckt->CKTniState & NIACSHOULDREORDER) || km->KLUmatrixNumericComplex == NULL) {
+            error = SMPcReorder(ckt->CKTmatrix, ckt->CKTpivotAbsTol, ckt->CKTpivotRelTol, &ignore);
+            ckt->CKTniState &= ~NIACSHOULDREORDER;
+            if (error != 0)
+                return error;
+            break;
+        } else {
+            error = SMPcLUfac(ckt->CKTmatrix, ckt->CKTpivotAbsTol);
+            if (error == 0)
+                break;
+            if (error == E_SINGULAR && attempt == 0) {
+                ckt->CKTniState |= NIACSHOULDREORDER;
+                continue;
+            }
+            return error;
+        }
+    }
+
+    SMPcSolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTirhs, ckt->CKTrhsSpare, ckt->CKTirhsSpare);
+    ckt->CKTrhs[0] = 0.0;
+    ckt->CKTrhsSpare[0] = 0.0;
+    ckt->CKTrhsOld[0] = 0.0;
+    ckt->CKTirhs[0] = 0.0;
+    ckt->CKTirhsSpare[0] = 0.0;
+    ckt->CKTirhsOld[0] = 0.0;
+    SWAP(double *, ckt->CKTirhs, ckt->CKTirhsOld);
+    SWAP(double *, ckt->CKTrhs, ckt->CKTrhsOld);
+    return CKTacDump(ckt, freq, acPlot);
+}
+
+static int
+ac_try_linear_fast_sweep(CKTcircuit *ckt, ACAN *job, double start_freq,
+                         double freqTol, runDesc *acPlot, int *out_err)
+{
+    static int env_checked = 0, fast_ac_disabled = 0;
+    if (!env_checked) {
+        fast_ac_disabled = (getenv("NGSPICE_NO_FAST_AC") != NULL) ? 1 : 0;
+        env_checked = 1;
+    }
+    if (fast_ac_disabled || ckt->CKTvarHertz || ckt->CKTsenInfo || !ckt->CKTkluMODE ||
+        !ckt->CKTmatrix || !ckt->CKTmatrix->CKTkluMODE || !ckt->CKTmatrix->SMPkluMatrix)
+        return 0;
+#ifdef XSPICE
+    if (ckt->evt && ckt->evt->counts.num_insts != 0)
+        return 0;
+#endif
+    if (ckt->CKTacLinearChecked && !ckt->CKTacIsLinearOmega)
+        return 0;
+
+    KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+    int n = (int)km->KLUmatrixN;
+    int nz = (int)km->KLUmatrixNZ;
+    if (n <= 0 || nz <= 0 || n != ckt->CKTmaxEqNum - 1 || !km->KLUmatrixAxComplex)
+        return 0;
+
+    /* Enumerate all scheduled frequencies */
+    int est = (ckt->CKTacListSize > 16) ? ckt->CKTacListSize + 8 : 256;
+    if (!ac_ws_ensure_base(n, nz, est))
+        return 0;
+
+    int nfreqs = 0;
+    double f = start_freq;
+    while (f <= job->ACstopFreq + freqTol) {
+        if (nfreqs >= g_ac_ws.cap_freqs && !ac_ws_ensure_base(n, nz, nfreqs * 2))
+            return 0;
+        g_ac_ws.freqs[nfreqs++] = f;
+        if (job->ACstepType == DECADE || job->ACstepType == OCTAVE) {
+            f *= job->ACfreqDelta;
+            if (job->ACfreqDelta == 1.0)
+                break;
+        } else if (job->ACstepType == LINEAR) {
+            f += job->ACfreqDelta;
+            if (job->ACfreqDelta == 0.0)
+                break;
+        } else {
+            return 0;
+        }
+    }
+    if (nfreqs < 4)
+        return 0;
+
+    /* Load once at omega = 1.0 to capture exact G + j*1*C and complex RHS b */
+    ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODEAC;
+    ckt->CKTomega = 1.0;
+    int err = CKTacLoad(ckt);
+    if (err) {
+        *out_err = err;
+        return 1;
+    }
+
+    double * restrict G = g_ac_ws.G;
+    double * restrict C = g_ac_ws.C;
+    int    * restrict c_idx = g_ac_ws.c_idx;
+    double * restrict c_val = g_ac_ws.c_val;
+    double * restrict b_re  = g_ac_ws.b_re;
+    double * restrict b_im  = g_ac_ws.b_im;
+    const double * restrict AxC = km->KLUmatrixAxComplex;
+
+    int nc = 0;
+    for (int p = 0; p < nz; p++) {
+        G[p] = AxC[2 * p];
+        double ci = AxC[2 * p + 1];
+        C[p] = ci;
+        if (ci != 0.0) {
+            c_idx[nc] = p;
+            c_val[nc] = ci;
+            nc++;
+        }
+    }
+    b_re[0] = 0.0;
+    b_im[0] = 0.0;
+    memcpy(b_re + 1, ckt->CKTrhs + 1,  (size_t)n * sizeof(double));
+    memcpy(b_im + 1, ckt->CKTirhs + 1, (size_t)n * sizeof(double));
+
+    /* One-time exact two-omega linearity verification per circuit topology */
+    if (!ckt->CKTacLinearChecked) {
+        double f_probe = g_ac_ws.freqs[nfreqs - 1];
+        if (f_probe < 10.0) f_probe = 1.0e6;
+        double w_probe = 2.0 * M_PI * f_probe;
+        ckt->CKTomega = w_probe;
+        err = CKTacLoad(ckt);
+        if (err) {
+            *out_err = err;
+            return 1;
+        }
+        int linear_ok = 1;
+        for (int p = 0; p < nz; p++) {
+            double gr = AxC[2 * p];
+            double gi = AxC[2 * p + 1];
+            double exp_gi = w_probe * C[p];
+            if (fabs(gr - G[p]) > 1.0e-12 * (fabs(G[p]) + 1.0e-30) ||
+                fabs(gi - exp_gi) > 1.0e-11 * (fabs(exp_gi) + 1.0e-30))
+            {
+                linear_ok = 0;
+                break;
+            }
+        }
+        if (linear_ok) {
+            for (int i = 1; i <= n; i++) {
+                if (fabs(ckt->CKTrhs[i] - b_re[i]) > 1.0e-13 * (fabs(b_re[i]) + 1.0) ||
+                    fabs(ckt->CKTirhs[i] - b_im[i]) > 1.0e-13 * (fabs(b_im[i]) + 1.0))
+                {
+                    linear_ok = 0;
+                    break;
+                }
+            }
+        }
+        ckt->CKTacLinearChecked = 1;
+        ckt->CKTacIsLinearOmega = linear_ok;
+        if (!linear_ok)
+            return 0;
+    }
+
+    int f_cur = 0;
+    while (f_cur < nfreqs &&
+           ((ckt->CKTniState & NIACSHOULDREORDER) ||
+            km->KLUmatrixNumericComplex == NULL ||
+            km->KLUmatrixNumericComplex->ref_blk_col == NULL))
+    {
+        if (SPfrontEnd->IFpauseTest()) {
+            job->ACsaveFreq = g_ac_ws.freqs[f_cur];
+            *out_err = E_PAUSE;
+            return 1;
+        }
+        err = ac_solve_one_preloaded(ckt, km, G, c_idx, c_val, nc, b_re, b_im,
+                                     n, nz, g_ac_ws.freqs[f_cur], acPlot);
+        if (err) {
+            *out_err = err;
+            return 1;
+        }
+        f_cur++;
+    }
+
+#if NGSPICE_OPT_ZEN4
+    int batch_prepared = 0;
+    klu_numeric *prepared_num = NULL;
+    while (f_cur < nfreqs) {
+        if ((f_cur & 63) == 0 && SPfrontEnd->IFpauseTest()) {
+            job->ACsaveFreq = g_ac_ws.freqs[f_cur];
+            *out_err = E_PAUSE;
+            return 1;
+        }
+        int nbatch = (nfreqs - f_cur >= 8) ? 8 : (nfreqs - f_cur);
+        klu_symbolic *Sym = km->KLUmatrixSymbolic;
+        klu_numeric  *Num = km->KLUmatrixNumericComplex;
+        if (Sym && Num && Num->ref_blk_col && Num->n == n && Num->ref_nz == nz) {
+            if (!batch_prepared || prepared_num != Num) {
+                batch_prepared = ac_prepare_batch8_sweep(Sym, Num, G, b_re, b_im);
+                prepared_num = Num;
+            }
+            if (batch_prepared) {
+                double omegas[8];
+                for (int lane = 0; lane < nbatch; lane++)
+                    omegas[lane] = 2.0 * M_PI * g_ac_ws.freqs[f_cur + lane];
+                for (int lane = nbatch; lane < 8; lane++)
+                    omegas[lane] = omegas[0];
+
+                if (ac_solve_batch8_avx512(Sym, Num, G, C, omegas)) {
+                    const double * restrict sr = g_ac_ws.sol_re_blk;
+                    const double * restrict si = g_ac_ws.sol_im_blk;
+                    if (!OUTpAcBatch8(acPlot, nbatch, &g_ac_ws.freqs[f_cur], n, sr, si)) {
+                        for (int lane = 0; lane < nbatch; lane++) {
+                            ckt->CKTrhsOld[0] = 0.0;
+                            ckt->CKTirhsOld[0] = 0.0;
+                            for (int eq = 0; eq < n; eq++) {
+                                ckt->CKTrhsOld[eq + 1]  = sr[(size_t)eq * 8 + lane];
+                                ckt->CKTirhsOld[eq + 1] = si[(size_t)eq * 8 + lane];
+                            }
+                            err = CKTacDump(ckt, g_ac_ws.freqs[f_cur + lane], acPlot);
+                            if (err) {
+                                *out_err = err;
+                                return 1;
+                            }
+                        }
+                    } else if (f_cur + nbatch == nfreqs) {
+                        int last_lane = nbatch - 1;
+                        ckt->CKTrhsOld[0] = 0.0;
+                        ckt->CKTirhsOld[0] = 0.0;
+                        for (int eq = 0; eq < n; eq++) {
+                            ckt->CKTrhsOld[eq + 1]  = sr[(size_t)eq * 8 + last_lane];
+                            ckt->CKTirhsOld[eq + 1] = si[(size_t)eq * 8 + last_lane];
+                        }
+                    }
+                    ckt->CKTomega = omegas[nbatch - 1];
+                    f_cur += nbatch;
+                    continue;
+                }
+                /* Near-singular pivot encountered at higher omega: re-pivot once via SMPcReorder */
+                ckt->CKTniState |= NIACSHOULDREORDER;
+                batch_prepared = 0;
+            }
+        }
+        err = ac_solve_one_preloaded(ckt, km, G, c_idx, c_val, nc, b_re, b_im,
+                                     n, nz, g_ac_ws.freqs[f_cur], acPlot);
+        if (err) {
+            *out_err = err;
+            return 1;
+        }
+        f_cur++;
+    }
+#else
+    while (f_cur < nfreqs) {
+        if ((f_cur & 63) == 0 && SPfrontEnd->IFpauseTest()) {
+            job->ACsaveFreq = g_ac_ws.freqs[f_cur];
+            *out_err = E_PAUSE;
+            return 1;
+        }
+        err = ac_solve_one_preloaded(ckt, km, G, c_idx, c_val, nc, b_re, b_im,
+                                     n, nz, g_ac_ws.freqs[f_cur], acPlot);
+        if (err) {
+            *out_err = err;
+            return 1;
+        }
+        f_cur++;
+    }
+#endif
+
+    *out_err = 0;
+    return 1;
+}
+#endif /* defined(KLU) && NGSPICE_OPT_GENERAL */
 
 
 int
@@ -126,31 +939,93 @@ ACan(CKTcircuit* ckt, int restart)
                 MIF_TRUE);
             EVTdump(ckt, IPC_ANAL_DCOP, 0.0);
             EVTop_save(ckt, MIF_TRUE, 0.0);
+            ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITSMSIG;
+            error = CKTload(ckt);
+            if (error) return(error);
         }
         else
-#endif 
-            /* If no event-driven instances, do what SPICE normally does */
-            if (!ckt->CKTnoopac) { /* skip OP if option NOOPAC is set and circuit is linear */
-                error = CKTop(ckt,
-                    (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITJCT,
-                    (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITFLOAT,
-                    ckt->CKTdcMaxIter);
-
-                if (error) {
-                    fprintf(stdout, "\nAC operating point failed -\n");
-                    CKTncDump(ckt);
-                    return(error);
+#endif
+        {
+#if NGSPICE_OPT_GENERAL
+            int reused_dcop = 0;
+            if (!ckt->CKTnoopac && ckt->CKTdcOpValid && !ckt->CKTvarHertz &&
+                !ckt->CKTsenInfo && ckt->CKTmatrix)
+            {
+                int mat_sz = SMPmatSize(ckt->CKTmatrix);
+                if (ckt->CKTdcOpRhs && ckt->CKTdcOpRhsLen >= mat_sz + 1 &&
+                    (ckt->CKTnumStates <= 0 ||
+                     (ckt->CKTdcOpState0 && ckt->CKTdcOpStateLen >= ckt->CKTnumStates)))
+                {
+                    memcpy(ckt->CKTrhsOld, ckt->CKTdcOpRhs,
+                           (size_t)(mat_sz + 1) * sizeof(double));
+                    if (ckt->CKTnumStates > 0 && ckt->CKTstate0) {
+                        memcpy(ckt->CKTstate0, ckt->CKTdcOpState0,
+                               (size_t)ckt->CKTnumStates * sizeof(double));
+                    }
+                    ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITSMSIG;
+                    if (!ckt->CKTdcOpSmsigValid) {
+                        error = CKTload(ckt);
+                        if (error) return(error);
+                        ckt->CKTdcOpSmsigValid = 1;
+                    }
+                    reused_dcop = 1;
                 }
             }
-            else
-                fprintf(stdout, "\n Linear circuit, option noopac given: no OP analysis\n");
+            if (!reused_dcop)
+#endif
+            {
+                /* If no event-driven instances, do what SPICE normally does */
+                if (!ckt->CKTnoopac) { /* skip OP if option NOOPAC is set and circuit is linear */
+                    error = CKTop(ckt,
+                        (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITJCT,
+                        (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITFLOAT,
+                        ckt->CKTdcMaxIter);
 
-        ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITSMSIG;
-        error = CKTload(ckt);
-        if (error) return(error);
+                    if (error) {
+                        fprintf(stdout, "\nAC operating point failed -\n");
+                        CKTncDump(ckt);
+                        return(error);
+                    }
+                }
+                else
+                    fprintf(stdout, "\n Linear circuit, option noopac given: no OP analysis\n");
 
+                ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODEDCOP | MODEINITSMSIG;
+                error = CKTload(ckt);
+                if (error) return(error);
+            }
+        }
+
+#if NGSPICE_OPT_GENERAL
+        {
+            int est_pts = 16;
+            if (job->ACstopFreq >= job->ACstartFreq) {
+                if (job->ACstepType == DECADE && job->ACstartFreq > 0.0) {
+                    est_pts = (int)ceil(log10(job->ACstopFreq / job->ACstartFreq) * job->ACnumberSteps) + 4;
+                } else if (job->ACstepType == OCTAVE && job->ACstartFreq > 0.0) {
+                    est_pts = (int)ceil((log(job->ACstopFreq / job->ACstartFreq) / log(2.0)) * job->ACnumberSteps) + 4;
+                } else if (job->ACstepType == LINEAR) {
+                    est_pts = job->ACnumberSteps + 4;
+                }
+            }
+            if (est_pts < 4) est_pts = 4;
+            ckt->CKTacListSize = est_pts;
+        }
+#endif
+
+#if NGSPICE_OPT_GENERAL
+        if (!ckt->CKTcachedNameList || ckt->CKTcachedNumNames <= 0 || ckt->CKTtopologyDirty) {
+            FREE(ckt->CKTcachedNameList);
+            ckt->CKTcachedNumNames = 0;
+            error = CKTnames(ckt, &ckt->CKTcachedNumNames, &ckt->CKTcachedNameList);
+            if (error) return(error);
+        }
+        numNames = ckt->CKTcachedNumNames;
+        nameList = ckt->CKTcachedNameList;
+#else
         error = CKTnames(ckt, &numNames, &nameList);
         if (error) return(error);
+#endif
 
         if (ckt->CKTkeepOpInfo) {
             /* Dump operating point. */
@@ -171,7 +1046,9 @@ ACan(CKTcircuit* ckt, int restart)
             freqUid, IF_REAL,
             numNames, nameList, IF_COMPLEX,
             &acPlot);
+#if !NGSPICE_OPT_GENERAL
         tfree(nameList);
+#endif
         if (error) return(error);
 
         if (job->ACstepType != LINEAR) {
@@ -234,6 +1111,20 @@ ACan(CKTcircuit* ckt, int restart)
                     DEVices [i]->DEVbindCSCComplex (ckt->CKThead [i], ckt) ;
 
             ckt->CKTmatrix->SMPkluMatrix->KLUmatrixIsComplex = KLUMatrixComplex ;
+        }
+    }
+#endif
+
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+    {
+        int fast_err = 0;
+        if (ac_try_linear_fast_sweep(ckt, job, freq, freqTol, acPlot, &fast_err)) {
+            if (fast_err != 0) {
+                if (fast_err != E_PAUSE)
+                    UPDATE_STATS(DOING_AC);
+                return fast_err;
+            }
+            goto endsweep;
         }
     }
 #endif

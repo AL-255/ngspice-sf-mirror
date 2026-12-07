@@ -1733,6 +1733,7 @@ typedef struct sBSIM4v5model
     double *BSIM4v5AvxKluAxBase;
     unsigned int BSIM4v5AvxKluNz;
     int   BSIM4v5AvxBuilt;
+    unsigned int BSIM4v5AvxJobEpoch;
 #endif
 
     /* Flags */

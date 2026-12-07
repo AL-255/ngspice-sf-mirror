@@ -27,6 +27,9 @@ struct plot {
     int pl_ndims;		/* Number of dimensions */
     int pl_xdim2d;		/* 2D Cider plot x dimension */
     int pl_ydim2d;		/* 2D Cider plot y dimension */
+#if NGSPICE_OPT_GENERAL
+    int pl_lookup_queries;
+#endif
 } ;
 
 

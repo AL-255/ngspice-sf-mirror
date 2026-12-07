@@ -43,6 +43,10 @@ struct runDesc {
     int isComplex;
     int windowCount;
     int maxData;
+#if NGSPICE_OPT_GENERAL
+    int allRegularReal;
+    int allRegularComplex;
+#endif
 };
 
 
