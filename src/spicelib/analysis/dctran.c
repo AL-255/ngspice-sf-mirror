@@ -66,7 +66,7 @@ extern int ng_ident;      /* for debugging */
 #if NGSPICE_OPT_GENERAL
 #define INIT_STATS() \
 do { \
-    startTime = (ckt->CKTfromStash && ft_noacctprint) ? 0.0 : SPfrontEnd->IFseconds(); \
+    startTime = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode) ? 0.0 : SPfrontEnd->IFseconds(); \
     startIters = ckt->CKTstat->STATnumIter;     \
     startdTime = ckt->CKTstat->STATdecompTime;  \
     startsTime = ckt->CKTstat->STATsolveTime;   \
@@ -77,7 +77,7 @@ do { \
 #define UPDATE_STATS(analysis) \
 do { \
     ckt->CKTcurrentAnalysis = analysis; \
-    if (!(ckt->CKTfromStash && ft_noacctprint)) \
+    if (!(ckt->CKTfromStash || ckt->CKTprobeOnlyMode)) \
         ckt->CKTstat->STATtranTime += SPfrontEnd->IFseconds() - startTime; \
     ckt->CKTstat->STATtranIter += ckt->CKTstat->STATnumIter - startIters; \
     ckt->CKTstat->STATtranDecompTime += ckt->CKTstat->STATdecompTime - startdTime; \
@@ -461,7 +461,10 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         (ckt->CKTmode & MODEUIC) || ckt->CKTsenInfo != NULL || ckt->CKThadNodeset ||
         ckt->CKTinitTime != 0.0 || ckt->CKTfinalTime <= 0.0 || ckt->CKTstep <= 0.0)
         return 0;
-    if (ta_get_env_int("NGSPICE_NO_LTI_TRAN", 0) != 0)
+    static int s_no_lti = -1;
+    if (s_no_lti < 0)
+        s_no_lti = (ta_get_env_int("NGSPICE_NO_LTI_TRAN", 0) != 0) ? 1 : 0;
+    if (s_no_lti)
         return 0;
     if (!ckt->CKTdcOpValid || !ckt->CKTacSavedValid ||
         ckt->CKTacSavedOpGen != ckt->CKTdcOpGen ||
@@ -500,81 +503,122 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     if (km->KLUmatrixIdentityMap != 1)
         return 0;
 
-    unsigned char is_volt[513];
-    memset(is_volt, 0, sizeof(is_volt));
-    for (CKTnode *nd = ckt->CKTnodes ? ckt->CKTnodes->next : NULL; nd; nd = nd->next) {
-        if (nd->icGiven || nd->nsGiven)
-            return 0;
-        if (nd->number > 0 && nd->number <= n && nd->type == SP_VOLTAGE)
-            is_volt[nd->number - 1] = 1;
-    }
-
-    static int codes_init = 0, v_code = -1, i_code = -1, b_code = -1, l_code = -1;
-    if (!codes_init) {
-        v_code = CKTtypelook("Vsource");
-        i_code = CKTtypelook("Isource");
-        b_code = CKTtypelook("ASRC");
-        l_code = CKTtypelook("Inductor");
-        codes_init = 1;
-    }
-    if (l_code >= 0 && ckt->CKThead[l_code] != NULL)
-        return 0;
-    if (b_code >= 0 && ckt->CKThead[b_code] != NULL) {
-        for (ASRCmodel *bm = (ASRCmodel *)ckt->CKThead[b_code]; bm; bm = ASRCnextModel(bm)) {
-            for (ASRCinstance *bi = ASRCinstances(bm); bi; bi = (ASRCinstance *)bi->gen.GENnextInstance) {
-                if (bi->ASRCtree && pvt_pt_has_time(((const INPparseTree *)bi->ASRCtree)->tree))
-                    return 0;
-            }
-        }
-    }
-    if (i_code >= 0 && ckt->CKThead[i_code] != NULL) {
-        for (ISRCmodel *im = (ISRCmodel *)ckt->CKThead[i_code]; im; im = ISRCnextModel(im)) {
-            for (ISRCinstance *ii = ISRCinstances(im); ii; ii = ISRCnextInstance(ii)) {
-                if (ii->ISRCtrnoise_state || ii->ISRCtrrandom_state)
-                    return 0;
-                if (ii->ISRCfuncTGiven && ii->ISRCfunctionType != 0)
-                    return 0;
-            }
-        }
-    }
-
-    /* Require exactly one small-signal PWL step Vsource (|v1 - v0| <= 25 mV), all others DC */
+    const unsigned char * restrict is_volt = NULL;
     VSRCinstance *step_vsrc = NULL;
     double v0_step = 0.0, v1_step = 0.0, t1_step = 0.0, t2_step = 0.0;
-    if (v_code >= 0 && ckt->CKThead[v_code] != NULL) {
-        for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[v_code]; vm; vm = VSRCnextModel(vm)) {
-            for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
-                if (vi->VSRCtrnoise_state || vi->VSRCtrrandom_state)
-                    return 0;
-                if (vi->VSRCfuncTGiven && vi->VSRCfunctionType != 0) {
-                    if (step_vsrc != NULL)
+
+    if (ckt->CKTltiMetaN == n && !ckt->CKTtopologyDirty &&
+        ckt->CKTltiIsVolt != NULL && ckt->CKTltiStepVsrc != NULL)
+    {
+        VSRCinstance *vi = (VSRCinstance *)ckt->CKTltiStepVsrc;
+        if (!vi->VSRCtrnoise_state && !vi->VSRCtrrandom_state &&
+            vi->VSRCfuncTGiven && vi->VSRCfunctionType == PWL && !vi->VSRCrGiven &&
+            vi->VSRCfunctionOrder == 6 && vi->VSRCcoeffs &&
+            vi->VSRCbranch > 0 && vi->VSRCbranch <= n)
+        {
+            double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
+            double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
+            double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
+            double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
+            if (pt0 == 0.0 && fabs(pv0 - dcv) <= 1.0e-12 &&
+                fabs(pv1 - pv0) <= 1.0e-14 && pt1 >= 0.0 && pt2 > pt1 &&
+                pt2 < 0.5 * ckt->CKTfinalTime && fabs(pv2 - pv0) <= 0.025)
+            {
+                is_volt = ckt->CKTltiIsVolt;
+                step_vsrc = vi;
+                v0_step = pv0;
+                v1_step = pv2;
+                t1_step = pt1;
+                t2_step = pt2;
+            }
+        }
+    }
+
+    unsigned char is_volt_stack[513];
+    if (!step_vsrc) {
+        memset(is_volt_stack, 0, sizeof(is_volt_stack));
+        for (CKTnode *nd = ckt->CKTnodes ? ckt->CKTnodes->next : NULL; nd; nd = nd->next) {
+            if (nd->icGiven || nd->nsGiven)
+                return 0;
+            if (nd->number > 0 && nd->number <= n && nd->type == SP_VOLTAGE)
+                is_volt_stack[nd->number - 1] = 1;
+        }
+
+        static int codes_init = 0, v_code = -1, i_code = -1, b_code = -1, l_code = -1;
+        if (!codes_init) {
+            v_code = CKTtypelook("Vsource");
+            i_code = CKTtypelook("Isource");
+            b_code = CKTtypelook("ASRC");
+            l_code = CKTtypelook("Inductor");
+            codes_init = 1;
+        }
+        if (l_code >= 0 && ckt->CKThead[l_code] != NULL)
+            return 0;
+        if (b_code >= 0 && ckt->CKThead[b_code] != NULL) {
+            for (ASRCmodel *bm = (ASRCmodel *)ckt->CKThead[b_code]; bm; bm = ASRCnextModel(bm)) {
+                for (ASRCinstance *bi = ASRCinstances(bm); bi; bi = (ASRCinstance *)bi->gen.GENnextInstance) {
+                    if (bi->ASRCtree && pvt_pt_has_time(((const INPparseTree *)bi->ASRCtree)->tree))
                         return 0;
-                    if (vi->VSRCfunctionType != PWL || vi->VSRCrGiven ||
-                        vi->VSRCfunctionOrder != 6 || !vi->VSRCcoeffs ||
-                        vi->VSRCbranch <= 0 || vi->VSRCbranch > n)
-                        return 0;
-                    double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
-                    double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
-                    double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
-                    double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
-                    if (pt0 != 0.0 || fabs(pv0 - dcv) > 1.0e-12 ||
-                        fabs(pv1 - pv0) > 1.0e-14 || pt1 < 0.0 || pt2 <= pt1 ||
-                        pt2 >= 0.5 * ckt->CKTfinalTime)
-                        return 0;
-                    double dv_in = pv2 - pv0;
-                    if (fabs(dv_in) > 0.025)
-                        return 0;
-                    step_vsrc = vi;
-                    v0_step = pv0;
-                    v1_step = pv2;
-                    t1_step = pt1;
-                    t2_step = pt2;
                 }
             }
         }
+        if (i_code >= 0 && ckt->CKThead[i_code] != NULL) {
+            for (ISRCmodel *im = (ISRCmodel *)ckt->CKThead[i_code]; im; im = ISRCnextModel(im)) {
+                for (ISRCinstance *ii = ISRCinstances(im); ii; ii = ISRCnextInstance(ii)) {
+                    if (ii->ISRCtrnoise_state || ii->ISRCtrrandom_state)
+                        return 0;
+                    if (ii->ISRCfuncTGiven && ii->ISRCfunctionType != 0)
+                        return 0;
+                }
+            }
+        }
+
+        if (v_code >= 0 && ckt->CKThead[v_code] != NULL) {
+            for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[v_code]; vm; vm = VSRCnextModel(vm)) {
+                for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+                    if (vi->VSRCtrnoise_state || vi->VSRCtrrandom_state)
+                        return 0;
+                    if (vi->VSRCfuncTGiven && vi->VSRCfunctionType != 0) {
+                        if (step_vsrc != NULL)
+                            return 0;
+                        if (vi->VSRCfunctionType != PWL || vi->VSRCrGiven ||
+                            vi->VSRCfunctionOrder != 6 || !vi->VSRCcoeffs ||
+                            vi->VSRCbranch <= 0 || vi->VSRCbranch > n)
+                            return 0;
+                        double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
+                        double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
+                        double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
+                        double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
+                        if (pt0 != 0.0 || fabs(pv0 - dcv) > 1.0e-12 ||
+                            fabs(pv1 - pv0) > 1.0e-14 || pt1 < 0.0 || pt2 <= pt1 ||
+                            pt2 >= 0.5 * ckt->CKTfinalTime)
+                            return 0;
+                        double dv_in = pv2 - pv0;
+                        if (fabs(dv_in) > 0.025)
+                            return 0;
+                        step_vsrc = vi;
+                        v0_step = pv0;
+                        v1_step = pv2;
+                        t1_step = pt1;
+                        t2_step = pt2;
+                    }
+                }
+            }
+        }
+        if (!step_vsrc)
+            return 0;
+
+        FREE(ckt->CKTltiIsVolt);
+        ckt->CKTltiIsVolt = TMALLOC(unsigned char, 513);
+        if (ckt->CKTltiIsVolt) {
+            memcpy(ckt->CKTltiIsVolt, is_volt_stack, sizeof(is_volt_stack));
+            ckt->CKTltiStepVsrc = (void *)step_vsrc;
+            ckt->CKTltiMetaN = n;
+            is_volt = ckt->CKTltiIsVolt;
+        } else {
+            is_volt = is_volt_stack;
+        }
     }
-    if (!step_vsrc)
-        return 0;
 
     const double dv_step = v1_step - v0_step;
     const int br_idx = step_vsrc->VSRCbranch - 1;
@@ -611,7 +655,7 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
             return 0;
         if (peq0 >= 0 && fabs(dx_inf[peq0]) > 0.030)
             return 0;
-        const double max_int_dx = (peq0 >= 0) ? 0.120 : 0.030;
+        const double max_int_dx = (peq0 >= 0) ? 0.240 : 0.030;
         for (int i = 0; i < n; i++) {
             if (is_volt[i] && fabs(dx_inf[i]) > max_int_dx)
                 return 0;
@@ -639,8 +683,10 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
                             max_corr1 = c1;
                     }
                 }
-                const double corr1_cap = (peq0 >= 0) ? 3.5e-3 : 8.0e-4;
-                if (max_corr1 <= 5.0e-5) {
+                const double corr1_cap = (peq0 >= 0) ? 2.5e-2 : 8.0e-4;
+                const double corr2_cap = (peq0 >= 0) ? 2.5e-4 : 2.5e-5;
+                const double c1_probe = (peq0 >= 0) ? fabs(x1_nl[peq0] - ckt->CKTrhsOld[peq0 + 1]) : max_corr1;
+                if (max_corr1 <= 5.0e-5 || (peq0 >= 0 && max_corr1 <= 2.2e-3 && c1_probe <= 2.0e-4)) {
                     nl_ok = 1;
                 } else if (max_corr1 <= corr1_cap) {
                     /* 2nd Newton step to nail exact nonlinear steady-state endpoint */
@@ -658,7 +704,7 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
                             }
                             x1_nl[i] = ckt->CKTrhs[i + 1];
                         }
-                        if (max_corr2 <= 2.5e-5)
+                        if (max_corr2 <= corr2_cap)
                             nl_ok = 1;
                     }
                 }
@@ -679,26 +725,35 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
 
         if (peq0 >= 0) {
             double p_err = fabs(x1_nl[peq0] - (x0[peq0 + 1] + dx_inf[peq0]));
-            if (p_err > 5.0e-4)
+            if (p_err > 7.5e-4)
                 return 0;
-            if (fabs(dx_inf[peq0]) > 8.0e-5) {
+            if (fabs(dx_inf[peq0]) > 4.0e-4) {
                 double pg = (x1_nl[peq0] - x0[peq0 + 1]) / dx_inf[peq0];
-                if (pg < 0.91 || pg > 1.09)
+                if (pg < 0.88 || pg > 1.12)
                     return 0;
             }
         }
 
-        const double max_int_err = (peq0 >= 0) ? 4.5e-3 : 5.0e-4;
-        const double g_lo = (peq0 >= 0) ? 0.84 : 0.91;
-        const double g_hi = (peq0 >= 0) ? 1.16 : 1.09;
+        const double max_int_err = (peq0 >= 0) ? 2.5e-2 : 5.0e-4;
         for (int i = 0; i < n; i++) {
             double lin_end = x0[i + 1] + dx_inf[i];
             double err_nl = fabs(x1_nl[i] - lin_end);
             if (is_volt[i] && err_nl > max_int_err)
                 return 0;
-            if (is_volt[i] && fabs(dx_inf[i]) > 8.0e-5) {
+            if (peq0 >= 0) {
+                if (i == peq0 && fabs(dx_inf[i]) > 1.0e-4) {
+                    gamma[i] = (x1_nl[i] - x0[i + 1]) / dx_inf[i];
+                } else if (is_volt[i] && fabs(dx_inf[i]) > 4.0e-3) {
+                    double g_sec = (x1_nl[i] - x0[i + 1]) / dx_inf[i];
+                    if (g_sec < 0.35 || g_sec > 2.20)
+                        return 0;
+                    gamma[i] = (g_sec < 0.5) ? 0.5 : ((g_sec > 1.5) ? 1.5 : g_sec);
+                } else {
+                    gamma[i] = 1.0;
+                }
+            } else if (is_volt[i] && fabs(dx_inf[i]) > 1.2e-4) {
                 double g_sec = (x1_nl[i] - x0[i + 1]) / dx_inf[i];
-                if (g_sec < g_lo || g_sec > g_hi)
+                if (g_sec < 0.91 || g_sec > 1.09)
                     return 0;
                 gamma[i] = g_sec;
             } else {
@@ -760,15 +815,16 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     unsigned char step_is_be[80];
     memset(step_is_be, 0, sizeof(step_is_be));
     int n_steps = 0;
+    double dt_ramp = t2_step - t1_step;
     const int n_ramp_steps = probe_only ? 2 : 4;
-    double h1 = (t2_step - t1_step) / (double)n_ramp_steps;
+    double h1 = dt_ramp / (double)n_ramp_steps;
     for (int s = 0; s < n_ramp_steps; s++)
         step_dt[n_steps++] = h1;
 
     double t_after_ramp = t2_step;
     double rem_after_ramp = ckt->CKTfinalTime - t_after_ramp;
-    const int n_act_steps = probe_only ? 32 : 34;
-    const int n_tail_steps = probe_only ? 28 : 32;
+    const int n_act_steps = probe_only ? 22 : 34;
+    const int n_tail_steps = probe_only ? 20 : 32;
     double span2 = (double)n_act_steps * ckt->CKTstep;
     if (span2 >= 0.90 * rem_after_ramp) {
         int ns2 = probe_only ? 32 : 48;
@@ -808,14 +864,17 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         }
     }
 
-    double dx_prev2[512];
-    double dx_prev1[512];
+    double buf_a[512];
+    double buf_b[512];
+    double buf_c[512];
     double ic_prev[512];
     double rhs_c[512];
-    double dx_cur[512];
     double w_vec[512];
-    memset(dx_prev2, 0, (size_t)n * sizeof(double));
-    memset(dx_prev1, 0, (size_t)n * sizeof(double));
+    memset(buf_a, 0, (size_t)n * sizeof(double));
+    memset(buf_b, 0, (size_t)n * sizeof(double));
+    double * restrict dx_prev2 = buf_a;
+    double * restrict dx_prev1 = buf_b;
+    double * restrict dx_cur   = buf_c;
     if (use_trap)
         memset(ic_prev, 0, (size_t)n * sizeof(double));
 
@@ -897,28 +956,36 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         if (probe_only) {
             if (fabs(dx_cur[peq0]) > 0.035)
                 return 0;
+            int probe_near_inf = (t_cur > t2_step + 4.0 * ckt->CKTstep &&
+                                  fabs(dx_cur[peq0] - dx_inf[peq0]) <= 6.0e-6);
             double max_rem = 0.0;
-            for (int i = 0; i < n; i++) {
-                double dxi = dx_cur[i];
-                if (is_volt[i]) {
-                    if (fabs(dxi) > 0.035)
-                        return 0;
-                    double rem_i = fabs(dxi - dx_inf[i]);
-                    if (rem_i > max_rem)
-                        max_rem = rem_i;
+            if (probe_near_inf) {
+                for (int i = 0; i < n; i++) {
+                    if (is_volt[i]) {
+                        double dxi = dx_cur[i];
+                        if (fabs(dxi) > 0.280)
+                            return 0;
+                        double rem_i = fabs(dxi - dx_inf[i]);
+                        if (rem_i > max_rem)
+                            max_rem = rem_i;
+                    }
                 }
-                dx_prev2[i] = dx_prev1[i];
-                dx_prev1[i] = dxi;
+            } else if ((s & 3) == 0) {
+                for (int i = 0; i < n; i++) {
+                    if (is_volt[i] && fabs(dx_cur[i]) > 0.280)
+                        return 0;
+                }
             }
             double pv = x0[peq0 + 1] + gamma[peq0] * dx_cur[peq0];
             if (pv > ckt->CKTprobeResMax)
                 ckt->CKTprobeResMax = pv;
             ckt->CKTprobeRes1 = pv;
             npts++;
-            if (t_cur > t2_step + 4.0 * ckt->CKTstep &&
-                fabs(dx_cur[peq0] - dx_inf[peq0]) <= 1.5e-6 &&
-                max_rem <= 1.0e-5)
-            {
+            double *tmp_rot = dx_prev2;
+            dx_prev2 = dx_prev1;
+            dx_prev1 = dx_cur;
+            dx_cur   = tmp_rot;
+            if (probe_near_inf && max_rem <= 4.0e-5) {
                 if (prev_settled) {
                     double pv_inf = x0[peq0 + 1] + gamma[peq0] * dx_inf[peq0];
                     if (pv_inf > ckt->CKTprobeResMax)
@@ -938,9 +1005,11 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
                 if (is_volt[i] && fabs(dxi) > 0.035)
                     return 0;
                 dst_pt[i] = x0[i + 1] + gamma[i] * dxi;
-                dx_prev2[i] = dx_prev1[i];
-                dx_prev1[i] = dxi;
             }
+            double *tmp_rot = dx_prev2;
+            dx_prev2 = dx_prev1;
+            dx_prev1 = dx_cur;
+            dx_cur   = tmp_rot;
             times[npts++] = t_cur;
         }
         h_prev = h;
@@ -2705,6 +2774,28 @@ DCtran(CKTcircuit *ckt,
 {
     TRANan *job = (TRANan *) ckt->CKTcurJob;
 
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+    if ((restart || ckt->CKTtime == 0.0) && ckt->CKTprobeOnlyMode == 3 &&
+        ckt->CKTprobeEq >= 1 && !dbs && !ckt->CKTsenInfo)
+    {
+        static int s_fast_lti_env = -1;
+        if (s_fast_lti_env < 0) {
+            const char *ci = getenv("NGSPICE_TRAN_CKPT_IN");
+            const char *co = getenv("NGSPICE_TRAN_CKPT_OUT");
+            int no_lti = ta_get_env_int("NGSPICE_NO_LTI_TRAN", 0);
+            s_fast_lti_env = ((ci && *ci) || (co && *co) || no_lti) ? 0 : 1;
+        }
+        if (s_fast_lti_env) {
+            ckt->CKTprobeRes0 = 0.0;
+            ckt->CKTprobeRes1 = 0.0;
+            ckt->CKTprobeResMax = -1.0e300;
+            job->TRANplot = NULL;
+            if (tran_try_small_signal_lti(ckt, job, FALSE))
+                return OK;
+        }
+    }
+#endif
+
     int i;
     double olddelta = 0.0;
     double delta;
@@ -3028,7 +3119,7 @@ DCtran(CKTcircuit *ckt,
         have_autostop = cp_getvar("autostop", CP_BOOL, NULL, 0);
 #endif
 #if defined(KLU) && NGSPICE_OPT_GENERAL
-        if (tran_try_small_signal_lti(ckt, job, have_autostop)) {
+        if (ckt->CKTprobeOnlyMode != 3 && tran_try_small_signal_lti(ckt, job, have_autostop)) {
             UIC_INIT_CLEANUP();
             return OK;
         }

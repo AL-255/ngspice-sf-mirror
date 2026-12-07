@@ -429,6 +429,10 @@ struct CKTcircuit {
     double CKTprobeRes0;
     double CKTprobeRes1;
     double CKTprobeResMax;
+    int CKThasNodeIcNs;
+    int CKTltiMetaN;
+    unsigned char *CKTltiIsVolt;
+    void *CKTltiStepVsrc;
 #endif
 };
 

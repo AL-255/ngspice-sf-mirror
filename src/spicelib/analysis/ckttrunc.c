@@ -38,8 +38,12 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
 #endif /* STEPDEBUG */
         double startTime;
         int error = OK;
-
+#if NGSPICE_OPT_GENERAL
+        const int skip_tr_time = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode);
+        startTime = skip_tr_time ? 0.0 : SPfrontEnd->IFseconds();
+#else
         startTime = SPfrontEnd->IFseconds();
+#endif
 
 #if NGSPICE_OPT_GENERAL
         /* Precompute divided-difference linear weights once per timepoint for CKTterr */
@@ -119,7 +123,8 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
                         if (error) {
                             ckt->CKTtrtol = saved_trtol;
                             ckt->CKTterrCacheValid = 0;
-                            ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
+                            if (!skip_tr_time)
+                                ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
                             return(error);
                         }
                     }
@@ -139,7 +144,8 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
                     if (error) {
                         ckt->CKTtrtol = saved_trtol;
                         ckt->CKTterrCacheValid = 0;
-                        ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
+                        if (!skip_tr_time)
+                            ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
                         return(error);
                     }
                 }
@@ -150,7 +156,8 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
                 ckt->CKTtrtol = saved_trtol;
                 ckt->CKTterrCacheValid = 0;
                 *timeStep = MIN(seed_tt, timetemp);
-                ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
+                if (!skip_tr_time)
+                    ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
                 return(OK);
             }
         }
@@ -165,8 +172,11 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
                 error = DEVices[i]->DEVtrunc(ckt->CKThead[i], ckt, &timetemp);
                 if (error) {
                     ckt->CKTterrCacheValid = 0;
-                    ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds()
-                        - startTime;
+#if NGSPICE_OPT_GENERAL
+                    if (!skip_tr_time)
+#endif
+                        ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds()
+                            - startTime;
                     return(error);
                 }
 #ifdef STEPDEBUG
@@ -180,7 +190,10 @@ CKTtrunc(CKTcircuit *ckt, double *timeStep)
         ckt->CKTterrCacheValid = 0;
         *timeStep = MIN(2 * *timeStep, timetemp);
 
-        ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
+#if NGSPICE_OPT_GENERAL
+        if (!skip_tr_time)
+#endif
+            ckt->CKTstat->STATtranTruncTime += SPfrontEnd->IFseconds() - startTime;
         return(OK);
     }
     else {

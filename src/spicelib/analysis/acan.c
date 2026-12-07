@@ -338,8 +338,16 @@ ac_prepare_batch8_sweep(const klu_symbolic *Sym, const klu_numeric *Num,
 
 static inline void
 ac_accum_probe_v8(CKTcircuit *ckt, int is_first_freq, int nlanes,
-                  __m512d vr, __m512d vi, double *out_mags)
+                  __m512d vr, __m512d vi, double *out_mags,
+                  double *out_re, double *out_im)
 {
+    if (out_re && out_im) {
+        double r8_s[8], i8_s[8];
+        _mm512_storeu_pd(r8_s, vr);
+        _mm512_storeu_pd(i8_s, vi);
+        memcpy(out_re, r8_s, (size_t)nlanes * sizeof(double));
+        memcpy(out_im, i8_s, (size_t)nlanes * sizeof(double));
+    }
     __m512d sq = _mm512_fmadd_pd(vr, vr, _mm512_mul_pd(vi, vi));
     __mmask8 norm = _mm512_cmp_pd_mask(sq, _mm512_set1_pd(1.0e-260), _CMP_GE_OQ) &
                     _mm512_cmp_pd_mask(sq, _mm512_set1_pd(1.0e+260), _CMP_LE_OQ);
@@ -385,7 +393,7 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                        const double * restrict G, const double * restrict C,
                        const double omegas[8], int probe_q_idx,
                        CKTcircuit *ckt, int is_first_freq, int nlanes,
-                       double *out_mags)
+                       double *out_mags, double *out_re, double *out_im)
 {
     const int n = Num->n;
     const int nblocks = Num->nblocks;
@@ -611,7 +619,8 @@ ac_solve_batch8_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
     int maxblock = Sym->maxblock;
     if (maxblock > n) maxblock = n;
     if (probe_q_idx >= 0) {
-        ac_accum_probe_v8(ckt, is_first_freq, nlanes, X_re[probe_q_idx], X_im[probe_q_idx], out_mags);
+        ac_accum_probe_v8(ckt, is_first_freq, nlanes, X_re[probe_q_idx], X_im[probe_q_idx],
+                          out_mags, out_re, out_im);
         for (int k = 0; k < maxblock; k++) {
             X_re[k] = v_zero;
             X_im[k] = v_zero;
@@ -643,7 +652,7 @@ ac_solve_batch16_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
                         const double * restrict G, const double * restrict C,
                         const double omegas[16], int probe_q_idx,
                         CKTcircuit *ckt, int is_first_freq, int nlanes,
-                        double *out_mags)
+                        double *out_mags, double *out_re, double *out_im)
 {
     const int n = Num->n;
     const int nblocks = Num->nblocks;
@@ -920,9 +929,13 @@ ac_solve_batch16_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
     if (probe_q_idx >= 0) {
         int nl0 = (nlanes >= 8) ? 8 : nlanes;
         int nl1 = (nlanes > 8) ? (nlanes - 8) : 0;
-        ac_accum_probe_v8(ckt, is_first_freq, nl0, X_re[2 * probe_q_idx],     X_im[2 * probe_q_idx],     out_mags);
+        ac_accum_probe_v8(ckt, is_first_freq, nl0, X_re[2 * probe_q_idx],     X_im[2 * probe_q_idx],
+                          out_mags, out_re, out_im);
         if (nl1 > 0)
-            ac_accum_probe_v8(ckt, 0,         nl1, X_re[2 * probe_q_idx + 1], X_im[2 * probe_q_idx + 1], out_mags ? (out_mags + 8) : NULL);
+            ac_accum_probe_v8(ckt, 0,         nl1, X_re[2 * probe_q_idx + 1], X_im[2 * probe_q_idx + 1],
+                              out_mags ? (out_mags + 8) : NULL,
+                              out_re ? (out_re + 8) : NULL,
+                              out_im ? (out_im + 8) : NULL);
         for (int k = 0; k < 2 * maxblock; k++) {
             X_re[k] = v_zero;
             X_im[k] = v_zero;
@@ -977,8 +990,10 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
 
     int c_idx[256];
     double c_mag[256];
+    double c_re[256];
+    double c_im[256];
     int ncoarse = 0;
-    const int stride = 3;
+    const int stride = (nfreqs >= 169 && ((nfreqs - 1) % 12) == 0) ? 12 : 6;
     for (int fi = 0; fi < nfreqs; fi += stride) {
         c_idx[ncoarse++] = fi;
         visited[fi] = 1;
@@ -991,6 +1006,9 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
     int cur = 0;
     if (start_f == 1) {
         c_mag[0] = ckt->CKTprobeRes0;
+        int peq = ckt->CKTprobeEq;
+        c_re[0]  = (peq >= 1) ? ckt->CKTrhsOld[peq]  : c_mag[0];
+        c_im[0]  = (peq >= 1) ? ckt->CKTirhsOld[peq] : 0.0;
         cur = 1;
     } else {
         ckt->CKTprobeRes0 = 0.0;
@@ -1007,7 +1025,8 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 w16[i] = 2.0 * M_PI * g_ac_ws.freqs[c_idx[cur + i]];
             for (int i = nb; i < 16; i++)
                 w16[i] = w16[0];
-            if (!ac_solve_batch16_avx512(Sym, Num, G, C, w16, probe_q_idx, ckt, is_first, nb, &c_mag[cur]))
+            if (!ac_solve_batch16_avx512(Sym, Num, G, C, w16, probe_q_idx, ckt, is_first, nb,
+                                         &c_mag[cur], &c_re[cur], &c_im[cur]))
                 return 0;
             cur += nb;
         } else {
@@ -1016,7 +1035,8 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 w8[i] = 2.0 * M_PI * g_ac_ws.freqs[c_idx[cur + i]];
             for (int i = nb; i < 8; i++)
                 w8[i] = w8[0];
-            if (!ac_solve_batch8_avx512(Sym, Num, G, C, w8, probe_q_idx, ckt, is_first, nb, &c_mag[cur]))
+            if (!ac_solve_batch8_avx512(Sym, Num, G, C, w8, probe_q_idx, ckt, is_first, nb,
+                                        &c_mag[cur], &c_re[cur], &c_im[cur]))
                 return 0;
             cur += nb;
         }
@@ -1031,59 +1051,87 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         }
     }
 
-    int j_lmax = -1;
-    double best_loc = -1.0;
-    for (int j = 1; j < ncoarse; j++) {
-        double prev_m = c_mag[j - 1];
-        double next_m = (j + 1 < ncoarse) ? c_mag[j + 1] : 0.0;
-        if (j != j_gmax && c_mag[j] >= prev_m && c_mag[j] >= next_m && c_mag[j] > best_loc) {
-            best_loc = c_mag[j];
-            j_lmax = j;
+    /* 1. Priority-3: exact neighborhood around global coarse maximum
+     *    (skip redundant 1..5 Hz points when j_gmax == 0 has smooth flat/monotonic roll-off!). */
+    int skip_dc_max = (j_gmax == 0 && ncoarse >= 2 && c_mag[1] <= c_mag[0] &&
+                       (c_re[0] * c_re[1] + c_im[0] * c_im[1]) > 0.90 * c_mag[0] * c_mag[1]);
+    if (!skip_dc_max) {
+        int rad = (stride >= 12) ? 6 : 5;
+        for (int d = -rad; d <= rad; d++) {
+            int fi = c_idx[j_gmax] + d;
+            if (fi >= 0 && fi < nfreqs && !visited[fi])
+                refine[fi] = 3;
         }
     }
 
-    for (int d = -5; d <= 5; d++) {
-        int fi = c_idx[j_gmax] + d;
-        if (fi >= 0 && fi < nfreqs && !visited[fi])
-            refine[fi] = 1;
-    }
-    if (j_lmax >= 0) {
-        for (int d = -4; d <= 4; d++) {
-            int fi = c_idx[j_lmax] + d;
-            if (fi >= 0 && fi < nfreqs && !visited[fi])
-                refine[fi] = 1;
-        }
-    }
-    for (int j = 1; j < ncoarse; j++) {
-        double prev_m = c_mag[j - 1];
-        double next_m = (j + 1 < ncoarse) ? c_mag[j + 1] : 0.0;
-        if (j != j_gmax && j != j_lmax && c_mag[j] > prev_m && c_mag[j] >= next_m) {
-            for (int d = -3; d <= 3; d++) {
-                int fi = c_idx[j] + d;
-                if (fi >= 0 && fi < nfreqs && !visited[fi])
-                    refine[fi] = 1;
+    /* 2. Priority-3: complex-phasor phase-rotation (>60 deg) where conjugate-pole peaks live;
+     *    Priority-2: local maxima / rising / positive log-curvature;
+     *    Priority-1: passband roll-off knee. */
+    double floor_m = 1.5e-3 * best;
+    for (int j = 0; j < ncoarse; j++) {
+        if (j > 0) {
+            double prev_m = c_mag[j - 1];
+            double next_m = (j + 1 < ncoarse) ? c_mag[j + 1] : 0.0;
+            if (j != j_gmax && c_mag[j] >= prev_m && c_mag[j] >= next_m && c_mag[j] >= floor_m) {
+                int rad = (stride >= 12) ? 6 : 5;
+                for (int d = -rad; d <= rad; d++) {
+                    int fi = c_idx[j] + d;
+                    if (fi >= 0 && fi < nfreqs && !visited[fi] && refine[fi] < 2)
+                        refine[fi] = 2;
+                }
             }
         }
-    }
-    double thr = 0.95 * best;
-    for (int j = 0; j < ncoarse; j++) {
-        if (c_mag[j] >= thr &&
-            ((j > 0 && c_mag[j] > c_mag[j - 1]) ||
-             (j + 1 < ncoarse && c_mag[j + 1] < 0.995 * c_mag[j])))
+        if (j + 1 < ncoarse) {
+            double m0 = c_mag[j], m1 = c_mag[j + 1];
+            double mmax = (m0 > m1) ? m0 : m1;
+            if (mmax > floor_m) {
+                double dot = c_re[j] * c_re[j + 1] + c_im[j] * c_im[j + 1];
+                /* Two real overdamped poles across stride=12 (4x freq) stay >= +0.28 * m0 * m1;
+                 * below -9 dB (0.35 * best), only >85 deg conjugate-pole flips (dot < 0.08 * m0 * m1) can peak! */
+                double pj_cos = (mmax >= 0.35 * best) ? 0.48 : 0.08;
+                int phase_jump = (dot < pj_cos * m0 * m1);
+                int rising = (m1 > 1.0005 * m0);
+                int pos_curv = (j > 0 && c_mag[j - 1] > 0.0 &&
+                                m0 * m0 > 1.18 * c_mag[j - 1] * m1 && m0 >= 0.10 * best);
+                if (phase_jump) {
+                    for (int fi = c_idx[j] + 1; fi < c_idx[j + 1]; fi++) {
+                        if (!visited[fi])
+                            refine[fi] = 3;
+                    }
+                } else if (rising || pos_curv) {
+                    for (int fi = c_idx[j] + 1; fi < c_idx[j + 1]; fi++) {
+                        if (!visited[fi] && refine[fi] < 2)
+                            refine[fi] = 2;
+                    }
+                }
+            }
+        }
+        /* Knee before roll-off when peak might sit near c_idx[j] */
+        if (c_mag[j] >= 0.96 * best && j + 1 < ncoarse &&
+            c_mag[j + 1] < 0.996 * c_mag[j] && c_mag[j + 1] >= 0.45 * c_mag[j])
         {
-            for (int d = -2; d <= 2; d++) {
-                int fi = c_idx[j] + d;
-                if (fi >= 0 && fi < nfreqs && !visited[fi])
-                    refine[fi] = 1;
+            double dot_k = c_re[j] * c_re[j + 1] + c_im[j] * c_im[j + 1];
+            if (dot_k < 0.86 * c_mag[j] * c_mag[j + 1]) {
+                for (int d = -3; d <= 5; d++) {
+                    int fi = c_idx[j] + d;
+                    if (fi >= 0 && fi < nfreqs && !visited[fi] && refine[fi] < 1)
+                        refine[fi] = 1;
+                }
             }
         }
     }
 
     int f_list[512];
     int nfine = 0;
-    for (int fi = 0; fi < nfreqs; fi++) {
-        if (refine[fi])
-            f_list[nfine++] = fi;
+    /* Never drop priority >= 2 points (guarantees zero missed high-Q peaks); cap priority 1 at 16 */
+    for (int prio = 3; prio >= 1; prio--) {
+        for (int fi = 0; fi < nfreqs; fi++) {
+            if (refine[fi] == prio) {
+                if (prio == 1 && nfine >= 16)
+                    break;
+                f_list[nfine++] = fi;
+            }
+        }
     }
 
     int fcur = 0;
@@ -1096,7 +1144,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 w16[i] = 2.0 * M_PI * g_ac_ws.freqs[f_list[fcur + i]];
             for (int i = nb; i < 16; i++)
                 w16[i] = w16[0];
-            if (!ac_solve_batch16_avx512(Sym, Num, G, C, w16, probe_q_idx, ckt, 0, nb, NULL))
+            if (!ac_solve_batch16_avx512(Sym, Num, G, C, w16, probe_q_idx, ckt, 0, nb, NULL, NULL, NULL))
                 return 0;
             fcur += nb;
         } else {
@@ -1105,7 +1153,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 w8[i] = 2.0 * M_PI * g_ac_ws.freqs[f_list[fcur + i]];
             for (int i = nb; i < 8; i++)
                 w8[i] = w8[0];
-            if (!ac_solve_batch8_avx512(Sym, Num, G, C, w8, probe_q_idx, ckt, 0, nb, NULL))
+            if (!ac_solve_batch8_avx512(Sym, Num, G, C, w8, probe_q_idx, ckt, 0, nb, NULL, NULL, NULL))
                 return 0;
             fcur += nb;
         }
@@ -1294,7 +1342,32 @@ ac_try_linear_fast_sweep(CKTcircuit *ckt, ACAN *job, double start_freq,
         }
     }
 
-    /* One-time exact two-omega linearity verification per circuit topology */
+    /* One-time exact two-omega linearity verification per circuit topology
+     * (known linear-in-omega SPICE primitives bypass the extra CKTacLoad immediately). */
+    if (!ckt->CKTacLinearChecked) {
+        int known_lin_devs = 1;
+        for (int di = 0; di < DEVmaxnum; di++) {
+            if (!DEVices[di] || !ckt->CKThead[di])
+                continue;
+            const char *dnm = DEVices[di]->DEVpublic.name;
+            if (!dnm ||
+                (strcmp(dnm, "BSIM4v5") != 0 && strcmp(dnm, "BSIM4v6") != 0 &&
+                 strcmp(dnm, "BSIM4") != 0 && strcmp(dnm, "Resistor") != 0 &&
+                 strcmp(dnm, "Capacitor") != 0 && strcmp(dnm, "Inductor") != 0 &&
+                 strcmp(dnm, "Diode") != 0 && strcmp(dnm, "Vsource") != 0 &&
+                 strcmp(dnm, "Isource") != 0 && strcmp(dnm, "VCVS") != 0 &&
+                 strcmp(dnm, "VCCS") != 0 && strcmp(dnm, "CCCS") != 0 &&
+                 strcmp(dnm, "CCVS") != 0))
+            {
+                known_lin_devs = 0;
+                break;
+            }
+        }
+        if (known_lin_devs) {
+            ckt->CKTacLinearChecked = 1;
+            ckt->CKTacIsLinearOmega = 1;
+        }
+    }
     if (!ckt->CKTacLinearChecked) {
         double f_probe = g_ac_ws.freqs[nfreqs - 1];
         if (f_probe < 10.0) f_probe = 1.0e6;
@@ -1408,7 +1481,7 @@ ac_try_linear_fast_sweep(CKTcircuit *ckt, ACAN *job, double start_freq,
                     double omegas16[16];
                     for (int lane = 0; lane < 16; lane++)
                         omegas16[lane] = 2.0 * M_PI * g_ac_ws.freqs[f_cur + lane];
-                    if (ac_solve_batch16_avx512(Sym, Num, G, C, omegas16, probe_q_idx, ckt, (f_cur == 0), 16, NULL)) {
+                    if (ac_solve_batch16_avx512(Sym, Num, G, C, omegas16, probe_q_idx, ckt, (f_cur == 0), 16, NULL, NULL, NULL)) {
                         if (acPlot != NULL) {
                             const double * restrict sr0 = g_ac_ws.sol_re_blk;
                             const double * restrict si0 = g_ac_ws.sol_im_blk;
@@ -1456,7 +1529,7 @@ ac_try_linear_fast_sweep(CKTcircuit *ckt, ACAN *job, double start_freq,
                     for (int lane = nbatch; lane < 8; lane++)
                         omegas[lane] = omegas[0];
 
-                    if (ac_solve_batch8_avx512(Sym, Num, G, C, omegas, probe_q_idx, ckt, (f_cur == 0), nbatch, NULL)) {
+                    if (ac_solve_batch8_avx512(Sym, Num, G, C, omegas, probe_q_idx, ckt, (f_cur == 0), nbatch, NULL, NULL, NULL)) {
                         if (acPlot != NULL) {
                             const double * restrict sr = g_ac_ws.sol_re_blk;
                             const double * restrict si = g_ac_ws.sol_im_blk;

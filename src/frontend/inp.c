@@ -1878,11 +1878,16 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             double t_tm1 = s_setup_prof ? seconds() : 0.0;
 #ifdef REM_UNUSED
             /* Circuit is flat, all numbers expanded.
-               So again try to remove unused MOS models.
-               All binning models are still here when w or l have been
-               determined by an expression. */
+               Note: under NGSPICE_OPT_GENERAL, create_model() is strictly lazy and
+               ensure_modbin_cache() caches bin bounds in O(1), so eager text pruning
+               of unused .model cards is only needed when dumping debug-out3.txt. */
+#if NGSPICE_OPT_GENERAL
+           if (ft_ngdebug && (newcompat.hs || newcompat.spe))
+              rem_unused_mos_models(deck->nextcard);
+#else
            if (newcompat.hs || newcompat.spe)
               rem_unused_mos_models(deck->nextcard);
+#endif
 #endif
             double t_tm2 = s_setup_prof ? seconds() : 0.0;
             if (s_setup_prof) {

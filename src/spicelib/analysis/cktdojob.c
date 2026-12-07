@@ -51,7 +51,12 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
     }
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    const int skip_job_time = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode);
+    startTime = skip_job_time ? 0.0 : SPfrontEnd->IFseconds();
+#else
     startTime = SPfrontEnd->IFseconds();
+#endif
 
     ckt->CKTtemp = task->TSKtemp;
     ckt->CKTnomTemp = task->TSKnomTemp;
@@ -201,11 +206,16 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
             ckt->CKTcshunt == ckt->CKTsetupCshunt)
         {
             int has_ns_ic = 0;
-            for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
-                if (nd->icGiven || nd->nsGiven) {
-                    has_ns_ic = 1;
-                    break;
+            if (ckt->CKThasNodeIcNs == 0) {
+                for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+                    if (nd->icGiven || nd->nsGiven) {
+                        has_ns_ic = 1;
+                        break;
+                    }
                 }
+                ckt->CKThasNodeIcNs = has_ns_ic ? 2 : 1;
+            } else {
+                has_ns_ic = (ckt->CKThasNodeIcNs == 2) ? 1 : 0;
             }
             if (!has_ns_ic)
                 can_reuse_setup = 1;
@@ -243,14 +253,16 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
             if (need_temp) {
                 error = CKTtemp(ckt);
             } else if (ckt->CKTvsrcTempDirty) {
-                int v_code = CKTtypelook("Vsource");
-                if (v_code >= 0 && DEVices[v_code] && DEVices[v_code]->DEVtemperature && ckt->CKThead[v_code])
-                    error = DEVices[v_code]->DEVtemperature(ckt->CKThead[v_code], ckt);
-                if (!error) {
-                    int i_code = CKTtypelook("Isource");
-                    if (i_code >= 0 && DEVices[i_code] && DEVices[i_code]->DEVtemperature && ckt->CKThead[i_code])
-                        error = DEVices[i_code]->DEVtemperature(ckt->CKThead[i_code], ckt);
+                static int s_vi_init = 0, s_v_code = -1, s_i_code = -1;
+                if (!s_vi_init) {
+                    s_v_code = CKTtypelook("Vsource");
+                    s_i_code = CKTtypelook("Isource");
+                    s_vi_init = 1;
                 }
+                if (s_v_code >= 0 && DEVices[s_v_code] && DEVices[s_v_code]->DEVtemperature && ckt->CKThead[s_v_code])
+                    error = DEVices[s_v_code]->DEVtemperature(ckt->CKThead[s_v_code], ckt);
+                if (!error && s_i_code >= 0 && DEVices[s_i_code] && DEVices[s_i_code]->DEVtemperature && ckt->CKThead[s_i_code])
+                    error = DEVices[s_i_code]->DEVtemperature(ckt->CKThead[s_i_code], ckt);
                 ckt->CKTvsrcTempDirty = 0;
             }
         } else
@@ -296,8 +308,11 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
                         /* gtri - begin - 6/10/91 - wbk - Setup event-driven data */
                         error = EVTsetup(ckt);
                         if (error) {
-                            ckt->CKTstat->STATtotAnalTime +=
-                                SPfrontEnd->IFseconds() - startTime;
+#if NGSPICE_OPT_GENERAL
+                            if (!skip_job_time)
+#endif
+                                ckt->CKTstat->STATtotAnalTime +=
+                                    SPfrontEnd->IFseconds() - startTime;
                             return(error);
                         }
                         /* gtri - end - 6/10/91 - wbk - Setup event-driven data */
@@ -313,7 +328,10 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
         }
     }
 
-    ckt->CKTstat->STATtotAnalTime += SPfrontEnd->IFseconds() - startTime;
+#if NGSPICE_OPT_GENERAL
+    if (!skip_job_time)
+#endif
+        ckt->CKTstat->STATtotAnalTime += SPfrontEnd->IFseconds() - startTime;
 
 #ifdef WANT_SENSE2
     if (ckt->CKTsenInfo)

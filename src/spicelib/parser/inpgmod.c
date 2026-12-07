@@ -144,6 +144,38 @@ find_instance_parameter(const char *name, IFdevice *device)
 /*
  * code moved from INPgetMod
  */
+#if NGSPICE_OPT_GENERAL
+typedef struct {
+    int      parm_id;
+    int      vtype;
+    IFvalue  val;
+    char    *str_val;
+} NgCompiledModOp;
+
+typedef struct {
+    int              mod_type;
+    size_t           body_len;
+    uint64_t         body_hash;
+    char            *body_copy;
+    NgCompiledModOp *ops;
+    int              n_ops;
+} NgCompiledModEntry;
+
+#define NG_COMPILED_MOD_MAX 128
+static NgCompiledModEntry s_compiled_mods[NG_COMPILED_MOD_MAX];
+static int s_compiled_mod_cnt = 0;
+
+static inline uint64_t ng_fnv1a64_bytes(const char *s, size_t n)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+#endif
+
 static int
 create_model(CKTcircuit *ckt, INPmodel *modtmp, INPtables *tab)
 {
@@ -196,6 +228,43 @@ create_model(CKTcircuit *ckt, INPmodel *modtmp, INPtables *tab)
     }
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    const char *body_start = line;
+    size_t body_len = strlen(body_start);
+    uint64_t body_hash = 0;
+    bool try_compile_cache = (body_len >= 64
+#ifdef OSDI
+                              && !is_osdi
+#endif
+                             );
+    if (try_compile_cache) {
+        body_hash = ng_fnv1a64_bytes(body_start, body_len);
+        for (int ci = 0; ci < s_compiled_mod_cnt; ci++) {
+            const NgCompiledModEntry *ce = &s_compiled_mods[ci];
+            if (ce->mod_type == modtmp->INPmodType &&
+                ce->body_len == body_len &&
+                ce->body_hash == body_hash &&
+                memcmp(ce->body_copy, body_start, body_len) == 0)
+            {
+                const NgCompiledModOp *ops = ce->ops;
+                int n_ops = ce->n_ops;
+                for (int k = 0; k < n_ops; k++) {
+                    IFvalue vtmp = ops[k].val;
+                    if (ops[k].vtype == IF_STRING)
+                        vtmp.sValue = copy(ops[k].str_val ? ops[k].str_val : "");
+                    error = ft_sim->setModelParm(ckt, modtmp->INPmodfast, ops[k].parm_id, &vtmp, NULL);
+                    if (error)
+                        return error;
+                }
+                return 0;
+            }
+        }
+    }
+    NgCompiledModOp *rec_ops = NULL;
+    int rec_cnt = 0, rec_cap = 0;
+    bool rec_ok = (try_compile_cache && s_compiled_mod_cnt < NG_COMPILED_MOD_MAX);
+#endif
+
     while (*line) {
         INPgetTok(&line, &parm, 1);
         if (!*parm) {
@@ -208,17 +277,37 @@ create_model(CKTcircuit *ckt, INPmodel *modtmp, INPtables *tab)
         if (p) {
 #ifdef OSDI
             if (is_osdi && (p->dataType & IF_VECTOR)){  
-                // we need to get rid if the leading [ in order to make sure 
-                // that INPgetValue can parse the value properly
-                // This is because, unlike other SPICEDev, OSDI models receive
-                // array params in the syntax (param_name=[...])
                 ++line;
             }
 #endif
             IFvalue *val = INPgetValue(ckt, &line, p->dataType, tab);
+#if NGSPICE_OPT_GENERAL
+            if (rec_ok) {
+                int vt = (p->dataType & IF_VARTYPES);
+                if (vt == IF_REAL || vt == IF_INTEGER || vt == IF_FLAG || vt == IF_STRING) {
+                    if (rec_cnt >= rec_cap) {
+                        rec_cap = rec_cap ? (rec_cap * 2) : 64;
+                        rec_ops = TREALLOC(NgCompiledModOp, rec_ops, rec_cap);
+                    }
+                    rec_ops[rec_cnt].parm_id = p->id;
+                    rec_ops[rec_cnt].vtype   = vt;
+                    rec_ops[rec_cnt].val     = *val;
+                    rec_ops[rec_cnt].str_val = (vt == IF_STRING && val->sValue) ? copy(val->sValue) : NULL;
+                    rec_cnt++;
+                } else {
+                    rec_ok = FALSE;
+                }
+            }
+#endif
             error = ft_sim->setModelParm(ckt, modtmp->INPmodfast, p->id, val, NULL);
-            if (error)
+            if (error) {
+#if NGSPICE_OPT_GENERAL
+                for (int rk = 0; rk < rec_cnt; rk++) tfree(rec_ops[rk].str_val);
+                FREE(rec_ops);
+#endif
+                FREE(parm);
                 return error;
+            }
         } else if ((strcmp(parm, "level") == 0) || (strcmp(parm, "m") == 0)) {
             /* no instance parameter default for level and multiplier */
             /* just grab the number and throw away */
@@ -226,6 +315,9 @@ create_model(CKTcircuit *ckt, INPmodel *modtmp, INPtables *tab)
             INPgetValue(ckt, &line, IF_REAL, tab);
         
         } else {
+#if NGSPICE_OPT_GENERAL
+            rec_ok = FALSE;
+#endif
 
             p = find_instance_parameter(parm, device);
 
@@ -265,6 +357,24 @@ create_model(CKTcircuit *ckt, INPmodel *modtmp, INPtables *tab)
     }
 
     modtmp->INPmodLine->error = err;
+#if NGSPICE_OPT_GENERAL
+    if (rec_ok && err == NULL && modtmp->INPmodfast->defaults == NULL &&
+        s_compiled_mod_cnt < NG_COMPILED_MOD_MAX)
+    {
+        NgCompiledModEntry *ne = &s_compiled_mods[s_compiled_mod_cnt++];
+        ne->mod_type  = modtmp->INPmodType;
+        ne->body_len  = body_len;
+        ne->body_hash = body_hash;
+        ne->body_copy = TMALLOC(char, body_len + 1);
+        memcpy(ne->body_copy, body_start, body_len + 1);
+        ne->ops       = rec_ops;
+        ne->n_ops     = rec_cnt;
+    } else if (rec_ops) {
+        for (int rk = 0; rk < rec_cnt; rk++)
+            tfree(rec_ops[rk].str_val);
+        FREE(rec_ops);
+    }
+#endif
     return 0;
 }
 
@@ -436,6 +546,18 @@ is_binnable_type(int modtype)
     return FALSE;
 }
 
+#if NGSPICE_OPT_GENERAL
+typedef struct {
+    uint64_t line_hash;
+    size_t   line_len;
+    double   vals[4];
+    int      valid;
+} NgBinBoundsCacheSlot;
+
+#define NG_BIN_BOUNDS_CACHE_MASK 255
+static NgBinBoundsCacheSlot s_bin_bounds_cache[NG_BIN_BOUNDS_CACHE_MASK + 1];
+#endif
+
 static void
 ensure_modbin_cache(void)
 {
@@ -475,8 +597,26 @@ ensure_modbin_cache(void)
         if (!illegal) {
             if (!modtmp->INPmodLine || !modtmp->INPmodLine->line)
                 continue;
+#if NGSPICE_OPT_GENERAL
+            const char *mline = modtmp->INPmodLine->line;
+            size_t mlen = strlen(mline);
+            size_t prefix_len = (mlen < 256) ? mlen : 256;
+            uint64_t mh = ng_fnv1a64_bytes(mline, prefix_len) ^ ((uint64_t)mlen * 1099511628211ULL);
+            NgBinBoundsCacheSlot *bs = &s_bin_bounds_cache[mh & NG_BIN_BOUNDS_CACHE_MASK];
+            if (bs->valid && bs->line_hash == mh && bs->line_len == mlen) {
+                memcpy(parse_values, bs->vals, sizeof(parse_values));
+            } else {
+                if (!parse_line(modtmp->INPmodLine->line, model_tokens, 4, parse_values, parse_found))
+                    continue;
+                bs->line_hash = mh;
+                bs->line_len  = mlen;
+                memcpy(bs->vals, parse_values, sizeof(parse_values));
+                bs->valid     = 1;
+            }
+#else
             if (!parse_line(modtmp->INPmodLine->line, model_tokens, 4, parse_values, parse_found))
                 continue;
+#endif
         }
 
         size_t base_len = (size_t)(dot - mname);

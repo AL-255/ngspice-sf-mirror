@@ -268,7 +268,10 @@ inp_subcktexpand(struct card *deck) {
         char temper_name[] = "temper";
         nupa_add_param(temper_name, sim_temp);
     }
-    double t_nc0 = seconds();
+    static int s_sub_prof = -1;
+    if (s_sub_prof < 0)
+        s_sub_prof = (getenv("NGSPICE_SETUP_PROF") != NULL) ? 1 : 0;
+    double t_nc0 = s_sub_prof ? seconds() : 0.0;
     /* get the subckt names from the deck */
     for (c = deck; c; c = c->nextcard) {    /* first Numparam pass */
         if (ciprefix(".subckt", c->line)) {
@@ -283,7 +286,7 @@ inp_subcktexpand(struct card *deck) {
         }
         c->line = nupa_copy(c);
     }
-    double t_nc1 = seconds();
+    double t_nc1 = s_sub_prof ? seconds() : 0.0;
 
 #ifdef TRACE
     fprintf(stderr, "Numparams transformed deck:\n");
@@ -383,10 +386,10 @@ inp_subcktexpand(struct card *deck) {
     printf("In inp_subcktexpand, about to call doit.\n");
 #endif
 
-    double t_do0 = seconds();
+    double t_do0 = s_sub_prof ? seconds() : 0.0;
     /* doit does the actual splicing in of the .subckt . . .  */
     deck = doit(deck, modnames);
-    double t_do1 = seconds();
+    double t_do1 = s_sub_prof ? seconds() : 0.0;
 
     free_global_nodes();
     wl_free(modnames);
@@ -420,7 +423,7 @@ inp_subcktexpand(struct card *deck) {
     bool is_inter = cp_getvar("interactive", CP_BOOL, NULL, 0);
     nupa_set_need_inst_symbols(!ft_batchmode || is_inter || has_a_dev || has_meas_param);
 
-    double t_ev0 = seconds();
+    double t_ev0 = s_sub_prof ? seconds() : 0.0;
     /* the NUMPARAM final line translation pass (compacting dead X/.ends/local-.param/* cards) */
     nupa_signal(NUPASUBDONE);
     {
@@ -453,8 +456,8 @@ inp_subcktexpand(struct card *deck) {
             }
         }
     }
-    double t_ev1 = seconds();
-    if (getenv("NGSPICE_SETUP_PROF"))
+    double t_ev1 = s_sub_prof ? seconds() : 0.0;
+    if (s_sub_prof)
         fprintf(stderr, "[SETUP_PROF] subckt_detail: nupa_copy=%.4fs pre_doit=%.4fs doit=%.4fs post_check=%.4fs nupa_eval=%.4fs\n",
                 t_nc1 - t_nc0, t_do0 - t_nc1, t_do1 - t_do0, t_ev0 - t_do1, t_ev1 - t_ev0);
 

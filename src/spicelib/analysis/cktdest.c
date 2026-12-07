@@ -117,6 +117,9 @@ CKTdestroy(CKTcircuit *ckt)
     FREE(ckt->CKTacSavedCIdx);
     FREE(ckt->CKTacSavedCVal);
     ckt->CKTacSavedValid = 0;
+    FREE(ckt->CKTltiIsVolt);
+    ckt->CKTltiStepVsrc = NULL;
+    ckt->CKTltiMetaN = 0;
 #endif
 
 #ifdef PREDICTOR

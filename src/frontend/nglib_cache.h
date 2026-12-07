@@ -1125,7 +1125,17 @@ typedef struct {
     char     *base;       /* lowercased prefix before last '.', or NULL */
     uint32_t  base_hash;
     uint32_t  card_idx;
+    uint8_t   has_expr;
 } NgModelSpan;
+
+typedef struct {
+    uint32_t  card_idx;
+    int8_t    is_single_param; /* 1 if clean single .param name=rhs, 0 otherwise */
+    int8_t    rhs_has_ident;
+    uint32_t  param_hash;
+    uint32_t  rhs_off;         /* offset into idx->payload of rhs */
+    char      param_name[80];
+} NgTopCard;
 
 typedef struct NgDeckIndex {
     uint32_t      num_cards;
@@ -1136,14 +1146,19 @@ typedef struct NgDeckIndex {
     int          *linenum_orig;
     int           index_valid;    /* 1 if clean top-level .subckt/.ends, no .if/.control/.macro */
     int           has_ako;        /* 1 if any top-level .model references ako: */
+    int           any_model_expr; /* 1 if any top-level .model still has '{' or '\'' */
     uint8_t      *card_kind;      /* 0=top, 1=subckt, 2=top-.model, 3=comment */
-    int          *card_aux_id;    /* subckt_id for .subckt start, model_id for .model, else -1 */
+    int          *card_aux_id;    /* top_id for kind 0, subckt_id for .subckt start, model_id for .model */
     NgSubcktSpan *subckts;
     int           num_subckts;
     int          *sub_buckets;    /* power-of-2 hash table -> subckt index or -1 */
     int           sub_hash_mask;
     NgModelSpan  *models;
     int           num_models;
+    NgTopCard    *top_cards;
+    int           num_top_cards;
+    uint32_t     *head_cards;     /* ordered indices of kind 0, kind 2, and top-level .subckt start */
+    int           num_head_cards;
 } NgDeckIndex;
 
 static inline uint32_t
@@ -1202,8 +1217,14 @@ ng_deck_index_free(NgDeckIndex *idx)
         }
         FREE(idx->models);
     }
+    FREE(idx->top_cards);
+    FREE(idx->head_cards);
     memset(idx, 0, sizeof(*idx));
 }
+
+static int ng_parse_single_param_card(const char *s, char *name_out, size_t name_cap,
+                                      uint32_t *hash_out, const char **rhs_out);
+static int ng_rhs_has_ident(const char *p);
 
 static void
 ng_deck_index_build(NgDeckIndex *idx)
@@ -1211,8 +1232,11 @@ ng_deck_index_build(NgDeckIndex *idx)
     uint32_t n = idx->num_cards;
     idx->index_valid = 1;
     idx->has_ako = 0;
+    idx->any_model_expr = 0;
     idx->num_subckts = 0;
     idx->num_models = 0;
+    idx->num_top_cards = 0;
+    idx->num_head_cards = 0;
     if (n == 0)
         return;
 
@@ -1223,9 +1247,11 @@ ng_deck_index_build(NgDeckIndex *idx)
         idx->card_aux_id[i] = -1;
     }
 
-    int sub_cap = 64, mod_cap = 64;
+    int sub_cap = 64, mod_cap = 64, top_cap = 64, head_cap = 128;
     idx->subckts = TMALLOC(NgSubcktSpan, sub_cap);
     idx->models = TMALLOC(NgModelSpan, mod_cap);
+    idx->top_cards = TMALLOC(NgTopCard, top_cap);
+    idx->head_cards = TMALLOC(uint32_t, head_cap);
 
     int sub_depth = 0;
     int cur_sub = -1;
@@ -1275,6 +1301,11 @@ ng_deck_index_build(NgDeckIndex *idx)
                     idx->subckts[cur_sub].end = i;
                     idx->subckts[cur_sub].next_same = -1;
                     idx->card_aux_id[i] = cur_sub;
+                    if (idx->num_head_cards >= head_cap) {
+                        head_cap *= 2;
+                        idx->head_cards = TREALLOC(uint32_t, idx->head_cards, head_cap);
+                    }
+                    idx->head_cards[idx->num_head_cards++] = i;
                 }
                 sub_depth++;
                 idx->card_kind[i] = 1;
@@ -1320,18 +1351,59 @@ ng_deck_index_build(NgDeckIndex *idx)
                         bh = ng_fnv1a_lower(base, bl);
                     }
                     int mid = idx->num_models++;
+                    uint8_t hexpr = (strchr(s, '{') != NULL || strchr(s, '\'') != NULL) ? 1 : 0;
+                    if (hexpr)
+                        idx->any_model_expr = 1;
                     idx->models[mid].name = nm;
                     idx->models[mid].name_hash = ng_fnv1a_lower(nm, nl);
                     idx->models[mid].base = base;
                     idx->models[mid].base_hash = bh;
                     idx->models[mid].card_idx = i;
+                    idx->models[mid].has_expr = hexpr;
                     idx->card_kind[i] = 2;
                     idx->card_aux_id[i] = mid;
+                    if (idx->num_head_cards >= head_cap) {
+                        head_cap *= 2;
+                        idx->head_cards = TREALLOC(uint32_t, idx->head_cards, head_cap);
+                    }
+                    idx->head_cards[idx->num_head_cards++] = i;
                     continue;
                 }
             }
         }
-        idx->card_kind[i] = (sub_depth > 0) ? 1 : 0;
+        if (sub_depth > 0) {
+            idx->card_kind[i] = 1;
+        } else {
+            idx->card_kind[i] = 0;
+            if (idx->num_top_cards >= top_cap) {
+                top_cap *= 2;
+                idx->top_cards = TREALLOC(NgTopCard, idx->top_cards, top_cap);
+            }
+            int ti = idx->num_top_cards++;
+            NgTopCard *tc = &idx->top_cards[ti];
+            tc->card_idx = i;
+            tc->is_single_param = 0;
+            tc->rhs_has_ident = 0;
+            tc->param_hash = 0;
+            tc->rhs_off = 0;
+            tc->param_name[0] = '\0';
+            if (*s == '.') {
+                uint32_t ph = 0;
+                const char *prhs = NULL;
+                if (ng_parse_single_param_card(s, tc->param_name, sizeof(tc->param_name), &ph, &prhs) == 1) {
+                    tc->is_single_param = 1;
+                    tc->param_hash = ph;
+                    tc->rhs_off = (uint32_t)(prhs - idx->payload);
+                    tc->rhs_has_ident = (int8_t)ng_rhs_has_ident(prhs);
+                }
+            }
+            idx->card_aux_id[i] = ti;
+            if (idx->num_head_cards >= head_cap) {
+                head_cap *= 2;
+                idx->head_cards = TREALLOC(uint32_t, idx->head_cards, head_cap);
+            }
+            idx->head_cards[idx->num_head_cards++] = i;
+        }
     }
 
     if (sub_depth != 0)
@@ -1407,6 +1479,18 @@ ng_tokset_free(NgTokSet *ts)
     FREE(ts->key_offs);
     FREE(ts->hashes);
     FREE(ts->arena);
+}
+
+static inline void
+ng_tokset_reset(NgTokSet *ts)
+{
+    if (!ts->key_offs) {
+        ng_tokset_init(ts);
+        return;
+    }
+    memset(ts->key_offs, 0, (size_t)ts->cap * sizeof(uint32_t));
+    ts->count = 0;
+    ts->arena_used = 0;
 }
 
 static inline int
@@ -1644,56 +1728,62 @@ ng_deck_index_splice_multi(struct card *deck_root,
         }
     }
 
-    NgTokSet ts;
-    NgTokSet id_ts;
+    static NgTokSet s_shared_ts, s_shared_id_ts;
+    static int s_ts_in_use = 0;
+    NgTokSet local_ts, local_id_ts;
+    NgTokSet *tsp = NULL, *id_tsp = NULL;
+    int own_local_ts = 0;
     uint8_t **used = NULL;
     uint8_t **keep_top = NULL;
     NgBfsItem *q = NULL;
     int q_head = 0, q_tail = 0, q_cap = 0;
 
     if (can_filter) {
-        ng_tokset_init(&ts);
-        ng_tokset_init(&id_ts);
+        if (!s_ts_in_use) {
+            s_ts_in_use = 1;
+            ng_tokset_reset(&s_shared_ts);
+            ng_tokset_reset(&s_shared_id_ts);
+            tsp = &s_shared_ts;
+            id_tsp = &s_shared_id_ts;
+        } else {
+            own_local_ts = 1;
+            ng_tokset_init(&local_ts);
+            ng_tokset_init(&local_id_ts);
+            tsp = &local_ts;
+            id_tsp = &local_id_ts;
+        }
         used = TMALLOC(uint8_t *, n_anchors);
         keep_top = TMALLOC(uint8_t *, n_anchors);
         for (int k = 0; k < n_anchors; k++) {
             int ns = indices[k]->num_subckts;
             used[k] = TMALLOC(uint8_t, ns > 0 ? ns : 1);
             memset(used[k], 0, (size_t)(ns > 0 ? ns : 1));
-            uint32_t nc = indices[k]->num_cards;
-            keep_top[k] = TMALLOC(uint8_t, nc > 0 ? nc : 1);
-            memset(keep_top[k], 0, (size_t)(nc > 0 ? nc : 1));
+            int ntc = indices[k]->num_top_cards;
+            keep_top[k] = TMALLOC(uint8_t, ntc > 0 ? ntc : 1);
+            memset(keep_top[k], 0, (size_t)(ntc > 0 ? ntc : 1));
         }
 
         /* Seed from all non-comment lines in the user deck */
         for (struct card *c = deck_root; c; c = c->nextcard) {
-            ng_scan_line_tokens_bfs(c->line, &ts, n_anchors, indices, used,
+            ng_scan_line_tokens_bfs(c->line, tsp, n_anchors, indices, used,
                                     &q, &q_tail, &q_cap);
-            ng_scan_ident_tokens(c->line, &id_ts);
+            ng_scan_ident_tokens(c->line, id_tsp);
         }
 
-        /* Also seed from any top-level non-param lines inside libraries */
+        /* Also seed from any top-level non-param lines inside libraries (O(num_top_cards)) */
         for (int k = 0; k < n_anchors; k++) {
             const NgDeckIndex *idx = indices[k];
-            for (uint32_t i = 0; i < idx->num_cards; i++) {
-                if (idx->card_kind[i] == 0) {
-                    const char *s = idx->payload + idx->offsets[i];
+            for (int ti = 0; ti < idx->num_top_cards; ti++) {
+                const NgTopCard *tc = &idx->top_cards[ti];
+                if (!tc->is_single_param) {
+                    const char *s = idx->payload + idx->offsets[tc->card_idx];
                     while (*s == ' ' || *s == '\t') s++;
                     if (*s != '.') {
-                        ng_scan_line_tokens_bfs(s, &ts, n_anchors, indices, used,
+                        ng_scan_line_tokens_bfs(s, tsp, n_anchors, indices, used,
                                                 &q, &q_tail, &q_cap);
-                        ng_scan_ident_tokens(s, &id_ts);
-                        keep_top[k][i] = 1;
-                    } else {
-                        char pnm[128];
-                        uint32_t ph = 0;
-                        const char *prhs = NULL;
-                        int pk = ng_parse_single_param_card(s, pnm, sizeof(pnm), &ph, &prhs);
-                        if (pk <= 0) {
-                            keep_top[k][i] = 1;
-                            ng_scan_ident_tokens(s, &id_ts);
-                        }
                     }
+                    ng_scan_ident_tokens(s, id_tsp);
+                    keep_top[k][ti] = 1;
                 }
             }
         }
@@ -1706,56 +1796,53 @@ ng_deck_index_splice_multi(struct card *deck_root,
             for (uint32_t j = sub->start; j <= sub->end; j++) {
                 const char *sl = idx->payload + idx->offsets[j];
                 if (j > sub->start && j < sub->end) {
-                    ng_scan_line_tokens_bfs(sl, &ts,
+                    ng_scan_line_tokens_bfs(sl, tsp,
                                             n_anchors, indices, used,
                                             &q, &q_tail, &q_cap);
                 }
-                ng_scan_ident_tokens(sl, &id_ts);
+                ng_scan_ident_tokens(sl, id_tsp);
             }
         }
 
-        /* Also scan any reachable .model line that still has expressions */
+        /* Also scan any reachable .model line that still has expressions (O(num_models), 0 on .nglib) */
         for (int k = 0; k < n_anchors; k++) {
             const NgDeckIndex *idx = indices[k];
-            for (uint32_t i = 0; i < idx->num_cards; i++) {
-                if (idx->card_kind[i] == 2) {
-                    int mid = idx->card_aux_id[i];
-                    const NgModelSpan *m = &idx->models[mid];
-                    if (idx->has_ako ||
-                        ng_tokset_has(&ts, m->name, m->name_hash) ||
-                        (m->base && ng_tokset_has(&ts, m->base, m->base_hash)))
-                    {
-                        const char *ml = idx->payload + idx->offsets[i];
-                        if (strchr(ml, '{') || strchr(ml, '\''))
-                            ng_scan_ident_tokens(ml, &id_ts);
-                    }
+            if (!idx->any_model_expr)
+                continue;
+            for (int mid = 0; mid < idx->num_models; mid++) {
+                const NgModelSpan *m = &idx->models[mid];
+                if (!m->has_expr)
+                    continue;
+                if (idx->has_ako ||
+                    ng_tokset_has(tsp, m->name, m->name_hash) ||
+                    (m->base && ng_tokset_has(tsp, m->base, m->base_hash)))
+                {
+                    const char *ml = idx->payload + idx->offsets[m->card_idx];
+                    ng_scan_ident_tokens(ml, id_tsp);
                 }
             }
         }
 
-        /* Backward fixed-point liveness over top-level single .param cards */
+        /* Backward fixed-point liveness over top-level single .param cards (O(num_top_cards)) */
         int p_changed = 1;
         while (p_changed) {
             p_changed = 0;
             for (int k = 0; k < n_anchors; k++) {
                 const NgDeckIndex *idx = indices[k];
-                for (uint32_t i = 0; i < idx->num_cards; i++) {
-                    if (idx->card_kind[i] != 0 || keep_top[k][i])
+                for (int ti = 0; ti < idx->num_top_cards; ti++) {
+                    if (keep_top[k][ti])
                         continue;
-                    const char *s = idx->payload + idx->offsets[i];
-                    char pnm[128];
-                    uint32_t ph = 0;
-                    const char *prhs = NULL;
-                    if (ng_parse_single_param_card(s, pnm, sizeof(pnm), &ph, &prhs) == 1) {
-                        if (ng_tokset_has(&id_ts, pnm, ph)) {
-                            keep_top[k][i] = 1;
-                            if (ng_rhs_has_ident(prhs)) {
-                                ng_scan_ident_tokens(prhs, &id_ts);
+                    const NgTopCard *tc = &idx->top_cards[ti];
+                    if (tc->is_single_param) {
+                        if (ng_tokset_has(id_tsp, tc->param_name, tc->param_hash)) {
+                            keep_top[k][ti] = 1;
+                            if (tc->rhs_has_ident) {
+                                ng_scan_ident_tokens(idx->payload + tc->rhs_off, id_tsp);
                                 p_changed = 1;
                             }
                         }
                     } else {
-                        keep_top[k][i] = 1;
+                        keep_top[k][ti] = 1;
                     }
                 }
             }
@@ -1768,17 +1855,19 @@ ng_deck_index_splice_multi(struct card *deck_root,
         if (!idx || idx->num_cards == 0 || !anchors[k])
             continue;
         struct card *head = NULL, *tail = NULL;
-        for (uint32_t i = 0; i < idx->num_cards; i++) {
-            if (!can_filter) {
+        if (!can_filter) {
+            for (uint32_t i = 0; i < idx->num_cards; i++) {
                 struct card *nc = ng_materialize_one_card(idx, i, src_tags[k], &lnum);
                 if (tail) tail->nextcard = nc; else head = nc;
                 tail = nc;
-            } else {
+            }
+        } else {
+            for (int hi = 0; hi < idx->num_head_cards; hi++) {
+                uint32_t i = idx->head_cards[hi];
                 uint8_t kind = idx->card_kind[i];
-                if (kind == 3)
-                    continue;
                 if (kind == 0) {
-                    if (!keep_top[k][i])
+                    int ti = idx->card_aux_id[i];
+                    if (ti < 0 || !keep_top[k][ti])
                         continue;
                     struct card *nc = ng_materialize_one_card(idx, i, src_tags[k], &lnum);
                     if (tail) tail->nextcard = nc; else head = nc;
@@ -1787,8 +1876,8 @@ ng_deck_index_splice_multi(struct card *deck_root,
                     int mid = idx->card_aux_id[i];
                     const NgModelSpan *m = &idx->models[mid];
                     if (idx->has_ako ||
-                        ng_tokset_has(&ts, m->name, m->name_hash) ||
-                        (m->base && ng_tokset_has(&ts, m->base, m->base_hash)))
+                        ng_tokset_has(tsp, m->name, m->name_hash) ||
+                        (m->base && ng_tokset_has(tsp, m->base, m->base_hash)))
                     {
                         struct card *nc = ng_materialize_one_card(idx, i, src_tags[k], &lnum);
                         if (tail) tail->nextcard = nc; else head = nc;
@@ -1796,16 +1885,13 @@ ng_deck_index_splice_multi(struct card *deck_root,
                     }
                 } else if (kind == 1) {
                     int si = idx->card_aux_id[i];
-                    if (si >= 0) {
+                    if (si >= 0 && used[k][si]) {
                         const NgSubcktSpan *sub = &idx->subckts[si];
-                        if (used[k][si]) {
-                            for (uint32_t j = sub->start; j <= sub->end; j++) {
-                                struct card *nc = ng_materialize_one_card(idx, j, src_tags[k], &lnum);
-                                if (tail) tail->nextcard = nc; else head = nc;
-                                tail = nc;
-                            }
+                        for (uint32_t j = sub->start; j <= sub->end; j++) {
+                            struct card *nc = ng_materialize_one_card(idx, j, src_tags[k], &lnum);
+                            if (tail) tail->nextcard = nc; else head = nc;
+                            tail = nc;
                         }
-                        i = sub->end;
                     }
                 }
             }
@@ -1820,8 +1906,12 @@ ng_deck_index_splice_multi(struct card *deck_root,
         *line_num_io = lnum;
 
     if (can_filter) {
-        ng_tokset_free(&ts);
-        ng_tokset_free(&id_ts);
+        if (own_local_ts) {
+            ng_tokset_free(&local_ts);
+            ng_tokset_free(&local_id_ts);
+        } else {
+            s_ts_in_use = 0;
+        }
         for (int k = 0; k < n_anchors; k++) {
             FREE(used[k]);
             FREE(keep_top[k]);

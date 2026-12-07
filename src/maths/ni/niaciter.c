@@ -28,6 +28,12 @@ int NIspPreload(CKTcircuit* ckt)
     int error;
     int ignore;
     double startTime;
+#if NGSPICE_OPT_GENERAL
+    const int skip_t = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode);
+#define NIAC_SEC() (skip_t ? 0.0 : SPfrontEnd->IFseconds())
+#else
+#define NIAC_SEC() (SPfrontEnd->IFseconds())
+#endif
 
 retry:
     ckt->CKTnoncon = 0;
@@ -37,11 +43,11 @@ retry:
     if (error) return(error);
 
     if (ckt->CKTniState & NIACSHOULDREORDER) {
-        startTime = SPfrontEnd->IFseconds();
+        startTime = NIAC_SEC();
         error = SMPcReorder(ckt->CKTmatrix, ckt->CKTpivotAbsTol,
             ckt->CKTpivotRelTol, &ignore);
         ckt->CKTstat->STATreorderTime +=
-            SPfrontEnd->IFseconds() - startTime;
+            NIAC_SEC() - startTime;
         ckt->CKTniState &= ~NIACSHOULDREORDER;
         if (error != 0) {
             /* either singular equations or no memory, in either case,
@@ -59,10 +65,10 @@ retry:
         }
     }
     else {
-        startTime = SPfrontEnd->IFseconds();
+        startTime = NIAC_SEC();
         error = SMPcLUfac(ckt->CKTmatrix, ckt->CKTpivotAbsTol);
         ckt->CKTstat->STATdecompTime +=
-            SPfrontEnd->IFseconds() - startTime;
+            NIAC_SEC() - startTime;
         if (error != 0) {
             if (error == E_SINGULAR) {
                 /* the problem is that the matrix can't be solved with the
@@ -90,11 +96,16 @@ retry:
 int NIspSolve(CKTcircuit* ckt)
 {
     double startTime;
+#if NGSPICE_OPT_GENERAL
+    const int skip_t = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode);
+    startTime = skip_t ? 0.0 : SPfrontEnd->IFseconds();
+#else
     startTime = SPfrontEnd->IFseconds();
+#endif
     SMPcSolve(ckt->CKTmatrix, ckt->CKTrhs,
         ckt->CKTirhs, ckt->CKTrhsSpare,
         ckt->CKTirhsSpare);
-    ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+    ckt->CKTstat->STATsolveTime += NIAC_SEC() - startTime;
 
     ckt->CKTrhs[0] = 0;
     ckt->CKTrhsSpare[0] = 0;
@@ -117,6 +128,12 @@ NIacIter(CKTcircuit *ckt)
     int error;
     int ignore;
     double startTime;
+#if NGSPICE_OPT_GENERAL
+    const int skip_t = (ckt->CKTfromStash || ckt->CKTprobeOnlyMode);
+#define NIAC_SEC2() (skip_t ? 0.0 : SPfrontEnd->IFseconds())
+#else
+#define NIAC_SEC2() (SPfrontEnd->IFseconds())
+#endif
 
 retry:
     ckt->CKTnoncon=0;
@@ -125,11 +142,11 @@ retry:
     if(error) return(error);
     
     if(ckt->CKTniState & NIACSHOULDREORDER) {
-	startTime = SPfrontEnd->IFseconds();
+	startTime = NIAC_SEC2();
         error = SMPcReorder(ckt->CKTmatrix,ckt->CKTpivotAbsTol,
                 ckt->CKTpivotRelTol,&ignore);
 	ckt->CKTstat->STATreorderTime +=
-		SPfrontEnd->IFseconds()- startTime;
+		NIAC_SEC2()- startTime;
         ckt->CKTniState &= ~NIACSHOULDREORDER;
         if(error != 0) {
             /* either singular equations or no memory, in either case,
@@ -138,10 +155,10 @@ retry:
             return(error);
         }
     } else {
-	startTime = SPfrontEnd->IFseconds();
+	startTime = NIAC_SEC2();
         error = SMPcLUfac(ckt->CKTmatrix,ckt->CKTpivotAbsTol);
 	ckt->CKTstat->STATdecompTime += 
-		SPfrontEnd->IFseconds()-startTime;
+		NIAC_SEC2()-startTime;
         if(error != 0) {
             if(error == E_SINGULAR) {
                 /* the problem is that the matrix can't be solved with the
@@ -154,11 +171,11 @@ retry:
             return(error); /* can't handle E_BADMATRIX, so let caller */
         }
     } 
-    startTime = SPfrontEnd->IFseconds();
+    startTime = NIAC_SEC2();
     SMPcSolve(ckt->CKTmatrix,ckt->CKTrhs, 
             ckt->CKTirhs, ckt->CKTrhsSpare,
             ckt->CKTirhsSpare);
-    ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+    ckt->CKTstat->STATsolveTime += NIAC_SEC2() - startTime;
 
     ckt->CKTrhs[0] = 0;
     ckt->CKTrhsSpare[0] = 0;

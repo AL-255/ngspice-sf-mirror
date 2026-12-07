@@ -181,7 +181,10 @@ long dynsubst; /* spicenum.c 221 */
 
 wordlist* sourceinfo = NULL;
 
-static bool has_if = FALSE; /* if we have an .if ... .endif pair */
+static bool has_if = FALSE;
+#if NGSPICE_OPT_GENERAL
+static bool ng_has_detached_models = FALSE;
+#endif /* if we have an .if ... .endif pair */
 
 static char *readline(FILE *fd);
 int get_number_terminals(char *c);
@@ -2076,6 +2079,58 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             return cc;
         }
 
+#if NGSPICE_OPT_GENERAL
+        bool cap_has_vdmos = FALSE;
+        bool cap_has_model = FALSE;
+        bool cap_has_func = FALSE;
+        bool cap_has_stat_param = FALSE;
+        bool cap_has_temper = FALSE;
+        bool cap_has_egfh = FALSE;
+        bool cap_has_b = FALSE;
+        bool cap_has_if = FALSE;
+        bool cap_has_meas = FALSE;
+        bool cap_has_poly = FALSE;
+        bool cap_has_rser = FALSE;
+        bool cap_has_brace_rcl = FALSE;
+        for (const struct card *cp = working; cp; cp = cp->nextcard) {
+            const char *cl = cp->line;
+            if (!cl) continue;
+            const char *ls = skip_ws(cl);
+            char c0 = *ls;
+            if (!c0 || c0 == '*') continue;
+            if (c0 == '.') {
+                if (ciprefix(".func", ls) || ciprefix(".macro", ls)) cap_has_func = TRUE;
+                else if (ciprefix(".if", ls)) cap_has_if = TRUE;
+                else if (ciprefix(".meas", ls)) cap_has_meas = TRUE;
+                else if (ciprefix(".model", ls)) {
+                    cap_has_model = TRUE;
+                    if (strstr(ls, "vdmos")) cap_has_vdmos = TRUE;
+                }
+                else if (ciprefix(".para", ls)) {
+                    if (strstr(ls, "gauss") || strstr(ls, "unif") || strstr(ls, "limit"))
+                        cap_has_stat_param = TRUE;
+                }
+            } else {
+                char lc = tolower_c(c0);
+                if (lc == 'e' || lc == 'g' || lc == 'f' || lc == 'h') {
+                    cap_has_egfh = TRUE;
+                    if (strstr(ls, "poly")) cap_has_poly = TRUE;
+                } else if (lc == 'b') {
+                    cap_has_b = TRUE;
+                } else if (lc == 'r' || lc == 'c' || lc == 'l' || lc == 'v') {
+                    if (lc != 'r' && (strstr(ls, "rser") || strstr(ls, "lser")))
+                        cap_has_rser = TRUE;
+                    if (lc != 'v' && (strchr(ls, '{') || strchr(ls, '\'') || strstr(ls, "q=")))
+                        cap_has_brace_rcl = TRUE;
+                }
+            }
+            if (!cap_has_temper && strstr(ls, "temper"))
+                cap_has_temper = TRUE;
+            if (!cap_has_meas && ciprefix("meas", ls))
+                cap_has_meas = TRUE;
+        }
+#endif
+
         if (!has_if)
             inp_optimize_zero_switch_subckts(working);
 
@@ -2087,7 +2142,11 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
 
         inp_remove_excess_ws(working);
 
-        if(inp_vdmos_model(working)) {
+        if (
+#if NGSPICE_OPT_GENERAL
+            cap_has_vdmos &&
+#endif
+            inp_vdmos_model(working)) {
             line_free_x(cc, TRUE);
             inp_rem_levels(root);
             return NULL;
@@ -2098,8 +2157,17 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
            There is another trial using these functions in inpc,
            when the netlist is expanded and flattened.*/
         if (!has_if && !nglib_precompiling) {
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_model) {
+                ng_has_detached_models = (detached_models_head != NULL);
+                comment_out_unused_subckt_models(working);
+                inp_rem_unused_models(root, working);
+                ng_has_detached_models = FALSE;
+            }
+#else
             comment_out_unused_subckt_models(working);
             inp_rem_unused_models(root, working);
+#endif
         }
 
         if (newcompat.lt || newcompat.ps)
@@ -2115,12 +2183,20 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         static char *statfcn[] = {
                 "agauss", "gauss", "aunif", "unif", "limit"};
         int ii;
+#if NGSPICE_OPT_GENERAL
+        if (cap_has_stat_param)
+#endif
         for (ii = 0; ii < 5; ii++)
             inp_fix_agauss_in_param(working, statfcn[ii]);
 
-        inp_fix_temper_in_param(working);
-//        tprint(working);
-        inp_expand_macros_in_deck(NULL, working);
+#if NGSPICE_OPT_GENERAL
+        if (cap_has_temper)
+#endif
+            inp_fix_temper_in_param(working);
+#if NGSPICE_OPT_GENERAL
+        if (cap_has_func || cap_has_temper || cap_has_stat_param)
+#endif
+            inp_expand_macros_in_deck(NULL, working);
         inp_fix_param_values(working);
 
         inp_reorder_params(subckt_w_params, cc);
@@ -2135,7 +2211,10 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         subckt_w_params = NULL;
         if (!cp_getvar("no_auto_gnd", CP_BOOL, NULL, 0))
             inp_fix_gnd_name(working);
-        inp_chk_for_e_source_to_xspice(working, &rv.line_number);
+#if NGSPICE_OPT_GENERAL
+        if (cap_has_egfh)
+#endif
+            inp_chk_for_e_source_to_xspice(working, &rv.line_number);
 
         /* "addcontrol" variable is set if "ngspice -a file" was used. */
 
@@ -2144,7 +2223,11 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             cp_remvar("addcontrol"); // Use only for initial netlist
         }
 #ifdef XSPICE
-        if (inp_poly_2g6_compat(working)) {
+        if (
+#if NGSPICE_OPT_GENERAL
+            cap_has_poly &&
+#endif
+            inp_poly_2g6_compat(working)) {
             inp_rem_levels(root);
             line_free_x(cc, TRUE);
             if (ft_stricterror)
@@ -2164,21 +2247,42 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         if (!newcompat.s3) {
             /* Do all the compatibility stuff here */
             working = cc->nextcard;
-            inp_meas_current(working);
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_meas)
+#endif
+                inp_meas_current(working);
             /* E, G, L, R, C compatibility transformations */
-            inp_compat(working);
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_egfh || cap_has_brace_rcl)
+#endif
+                inp_compat(working);
             working = cc->nextcard;
             /* B source numparam compatibility transformation */
-            inp_bsource_compat(working);
-            inp_dot_if(working);
-            expr_w_temper = inp_temper_compat(working);
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_b || cap_has_egfh || cap_has_brace_rcl || cap_has_temper)
+#endif
+                inp_bsource_compat(working);
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_if)
+#endif
+                inp_dot_if(working);
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_temper)
+#endif
+                expr_w_temper = inp_temper_compat(working);
             /* check for expressions in meas command */
-            inp_meas_control(working);
+#if NGSPICE_OPT_GENERAL
+            if (cap_has_meas)
+#endif
+                inp_meas_control(working);
         }
         if (expr_w_temper_p)
             *expr_w_temper_p = expr_w_temper;
 
-        inp_add_series_resistor(working);
+#if NGSPICE_OPT_GENERAL
+        if (cap_has_rser)
+#endif
+            inp_add_series_resistor(working);
 
 #if NGSPICE_OPT_GENERAL
         if (detached_ctrl_anchor && detached_ctrl_head && detached_ctrl_tail && detached_ctrl_endc) {
@@ -8405,6 +8509,10 @@ static void inp_compat(struct card *card)
            BRxxx pos neg I = V(pos, neg)/{equation}
         */
         else if (*curr_line == 'r') {
+#if NGSPICE_OPT_GENERAL
+            if (strchr(curr_line, '{') == NULL && strchr(curr_line, '\'') == NULL)
+                continue;
+#endif
             cut_line = curr_line;
             /* make BRxxx pos neg I = V(pos, neg)/{equation}*/
             title_tok = gettok(&cut_line);
@@ -8487,6 +8595,11 @@ static void inp_compat(struct card *card)
            Bxxx  0 n-aux I = equation
         */
         else if (*curr_line == 'c') {
+#if NGSPICE_OPT_GENERAL
+            if (strchr(curr_line, '{') == NULL && strchr(curr_line, '\'') == NULL &&
+                strstr(curr_line, "q=") == NULL)
+                continue;
+#endif
             cut_line = curr_line;
             title_tok = gettok(&cut_line);
             node1 = gettok(&cut_line);
@@ -8587,6 +8700,10 @@ static void inp_compat(struct card *card)
            Bxxx n1 n2 V = v(n-aux) * equation
         */
         else if (*curr_line == 'l') {
+#if NGSPICE_OPT_GENERAL
+            if (strchr(curr_line, '{') == NULL && strchr(curr_line, '\'') == NULL)
+                continue;
+#endif
             cut_line = curr_line;
             /* title and nodes */
             title_tok = gettok(&cut_line);
@@ -11242,7 +11359,11 @@ void inp_rem_unused_models(struct nscope *root, struct card *deck)
                                 curr_line);
                     mark_all_binned(m->model->level, elem_model_name);
                 }
-                else {
+                else
+#if NGSPICE_OPT_GENERAL
+                if (!ng_has_detached_models)
+#endif
+                {
                     fprintf(stderr, "warning, can't find model '%s' from line\n    "
                            "%s\n",
                             elem_model_name, curr_line);

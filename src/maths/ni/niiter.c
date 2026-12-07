@@ -30,6 +30,18 @@ Modified: 2001 AlansFixes
 /* Limit the number of 'singular matrix' warnings */
 static int msgcount = 0;
 
+static inline double
+ni_seconds(const CKTcircuit *ckt)
+{
+#if NGSPICE_OPT_GENERAL
+    if (ckt->CKTfromStash || ckt->CKTprobeOnlyMode)
+        return 0.0;
+#else
+    NG_IGNORE(ckt);
+#endif
+    return SPfrontEnd->IFseconds();
+}
+
 #if defined(KLU) && NGSPICE_OPT_GENERAL
 static double *s_super_lu_x = NULL;
 static int s_super_lu_cap = 0;
@@ -573,7 +585,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                  prev_dx_norm <= ((eff_fast ? 1.80 : super_prev_dx_lim) * v_sc)))
                             {
                                 double raw_dx = 1.0e30;
-                                startTime = SPfrontEnd->IFseconds();
+                                startTime = ni_seconds(ckt);
                                 if (SMPkluDeltaSolve(ckt->CKTmatrix, ckt->CKTrhs, &raw_dx)) {
                                     double dx_norm = vlsi_pre ? ni_chord_volt_dx_norm(ckt, raw_dx) : raw_dx;
                                     if (s_ch_stats_en) {
@@ -626,7 +638,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                     }
                                     if (accept) {
                                         SMPkluChordCommit(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld);
-                                        ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+                                        ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
                                         iterno = next_it;
                                         ckt->CKTkluChordCount++;
                                         prev_dx_norm = dx_norm;
@@ -642,7 +654,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                         goto after_lin_solve;
                                     }
                                 }
-                                ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+                                ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
                             } else if (s_ch_stats_en) {
                                 s_ch_skip_noncon++;
                             }
@@ -751,7 +763,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
             }
 #endif
             if (ckt->CKTniState & NISHOULDREORDER) {
-                startTime = SPfrontEnd->IFseconds();
+                startTime = ni_seconds(ckt);
 
 #ifdef KLU
                 if (ckt->CKTkluMODE) {
@@ -762,7 +774,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 error = SMPreorder(ckt->CKTmatrix, ckt->CKTpivotAbsTol,
                                    ckt->CKTpivotRelTol, ckt->CKTdiagGmin);
                 ckt->CKTstat->STATreorderTime +=
-                    SPfrontEnd->IFseconds() - startTime;
+                    ni_seconds(ckt) - startTime;
                 if (error) {
                     /* new feature - we can now find out something about what is
                      * wrong - so we ask for the troublesome entry
@@ -920,7 +932,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     if (ok_iter)
                     {
                         double dx_norm = 1.0e30;
-                        startTime = SPfrontEnd->IFseconds();
+                        startTime = ni_seconds(ckt);
                         if (SMPkluChordSolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld,
                                              ckt->CKTdiagGmin, &dx_norm))
                         {
@@ -974,7 +986,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                             }
                             if (accept) {
                                 SMPkluChordCommit(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld);
-                                ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+                                ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
                                 ckt->CKTkluChordCount++;
                                 prev_dx_norm = dx_norm;
                                 if (dx_norm > step_max_dx) step_max_dx = dx_norm;
@@ -987,18 +999,18 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                     if (ckt->CKTnoncon > 0) s_ch_acc_nc++;
                                 }
                             } else {
-                                ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+                                ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
                                 step_chord_rejects++;
                             }
                         } else {
-                            ckt->CKTstat->STATsolveTime += SPfrontEnd->IFseconds() - startTime;
+                            ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
                             step_chord_rejects++;
                         }
                     }
                 }
                 if (!used_chord) {
 #endif
-                startTime = SPfrontEnd->IFseconds();
+                startTime = ni_seconds(ckt);
 
 #ifdef KLU
                 if (ckt->CKTkluMODE) {
@@ -1009,7 +1021,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 error = SMPluFac(ckt->CKTmatrix, ckt->CKTpivotAbsTol,
                                  ckt->CKTdiagGmin);
                 ckt->CKTstat->STATdecompTime +=
-                    SPfrontEnd->IFseconds() - startTime;
+                    ni_seconds(ckt) - startTime;
 
 #ifdef KLU
                 if ((ckt->CKTkluMODE) && (error == E_SINGULAR)) {
@@ -1024,7 +1036,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     ckt->CKTniState |= NISHOULDREORDER;
                     ckt->CKTmatrix->SMPkluMatrix->KLUloadDiagGmin = 0 ;
                     error = SMPreorder(ckt->CKTmatrix, ckt->CKTpivotAbsTol, ckt->CKTpivotRelTol, ckt->CKTdiagGmin);
-                    ckt->CKTstat->STATreorderTime += SPfrontEnd->IFseconds() - startTime;
+                    ckt->CKTstat->STATreorderTime += ni_seconds(ckt) - startTime;
                     if (error) {
                         SMPgetError(ckt->CKTmatrix, &i, &j);
                         if (ft_ngdebug || msgcount < 6) {
@@ -1146,7 +1158,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
 
 #if defined(KLU) && NGSPICE_OPT_GENERAL
             if (!used_chord) {
-                startTime = SPfrontEnd->IFseconds();
+                startTime = ni_seconds(ckt);
                 if (!(ckt->CKTkluMODE && !(ckt->CKTmode & MODEINITSMSIG) &&
                       ckt->CKTrhsOld != NULL &&
                       SMPkluSolveDelta(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld, ckt->CKTexpFast)))
@@ -1154,7 +1166,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
                 }
                 ckt->CKTstat->STATsolveTime +=
-                    SPfrontEnd->IFseconds() - startTime;
+                    ni_seconds(ckt) - startTime;
                 int super_vlsi_lu_post = (ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
                                           ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 100000u);
                 if ((super_vlsi_lu_post || !chord_disabled) && ckt->CKTkluMODE && (ckt->CKTmode & MODETRAN)) {
@@ -1216,10 +1228,10 @@ NIiter(CKTcircuit *ckt, int maxIter)
             }
         after_lin_solve:
 #else
-            startTime = SPfrontEnd->IFseconds();
+            startTime = ni_seconds(ckt);
             SMPsolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsSpare);
             ckt->CKTstat->STATsolveTime +=
-                SPfrontEnd->IFseconds() - startTime;
+                ni_seconds(ckt) - startTime;
 #endif
 #ifdef STEPDEBUG
             /*XXXX*/

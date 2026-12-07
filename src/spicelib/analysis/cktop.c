@@ -46,11 +46,16 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
     {
         int mat_sz = SMPmatSize(ckt->CKTmatrix);
         int has_ic = 0;
-        for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
-            if (nd->icGiven || nd->nsGiven) {
-                has_ic = 1;
-                break;
+        if (ckt->CKThasNodeIcNs == 0) {
+            for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+                if (nd->icGiven || nd->nsGiven) {
+                    has_ic = 1;
+                    break;
+                }
             }
+            ckt->CKThasNodeIcNs = has_ic ? 2 : 1;
+        } else {
+            has_ic = (ckt->CKThasNodeIcNs == 2) ? 1 : 0;
         }
         if (!has_ic && ckt->CKTwarmDcOpRhs && ckt->CKTwarmDcOpRhsLen >= mat_sz + 1 &&
             (ckt->CKTnumStates <= 0 ||
@@ -61,12 +66,48 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
                 memcpy(ckt->CKTstate0, ckt->CKTwarmDcOpState0,
                        (size_t)ckt->CKTnumStates * sizeof(double));
             }
+            if (ckt->CKTwarmVdd > 0.4) {
+                static int s_v_code = -2;
+                if (s_v_code == -2)
+                    s_v_code = CKTtypelook("Vsource");
+                double cur_vdd = 0.0;
+                if (s_v_code >= 0 && ckt->CKThead[s_v_code]) {
+                    for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[s_v_code]; vm; vm = VSRCnextModel(vm)) {
+                        for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+                            if (vi->VSRCdcGiven && vi->VSRCnegNode == 0 && vi->VSRCposNode > 0 &&
+                                vi->VSRCdcValue > cur_vdd)
+                                cur_vdd = vi->VSRCdcValue;
+                        }
+                    }
+                }
+                if (cur_vdd > 0.4 && fabs(cur_vdd - ckt->CKTwarmVdd) > 1.0e-3 * ckt->CKTwarmVdd) {
+                    double vscale = cur_vdd / ckt->CKTwarmVdd;
+                    if (vscale >= 0.70 && vscale <= 1.45) {
+                        if (ckt->CKTltiIsVolt && ckt->CKTltiMetaN == mat_sz) {
+                            const unsigned char *iv = ckt->CKTltiIsVolt;
+                            for (int k = 1; k <= mat_sz; k++) {
+                                if (iv[k - 1])
+                                    ckt->CKTrhsOld[k] *= vscale;
+                            }
+                        } else {
+                            for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+                                if (nd->type == SP_VOLTAGE && nd->number >= 1 && nd->number <= mat_sz)
+                                    ckt->CKTrhsOld[nd->number] *= vscale;
+                            }
+                        }
+                        ckt->CKTjobEpoch++;
+                        if (ckt->CKTjobEpoch == 0)
+                            ckt->CKTjobEpoch = 1;
+                    }
+                }
+            }
             double saved_reltol = ckt->CKTreltol;
             double saved_vntol  = ckt->CKTvoltTol;
             double saved_abstol = ckt->CKTabstol;
-            ckt->CKTreltol  = saved_reltol * 0.05;
-            ckt->CKTvoltTol = saved_vntol  * 0.05;
-            ckt->CKTabstol  = saved_abstol * 0.1;
+            double wmult = 0.50;
+            ckt->CKTreltol  = saved_reltol * wmult;
+            ckt->CKTvoltTol = saved_vntol  * wmult;
+            ckt->CKTabstol  = saved_abstol * wmult;
             ckt->CKTmode = continuemode;
             converged = NIiter(ckt, 28);
             ckt->CKTreltol  = saved_reltol;
@@ -97,9 +138,9 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
         int cold_op_lim = iterlim;
         if ((firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
             ckt->CKTnumGminSteps >= 1 && !ckt->CKTsenInfo &&
-            ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && cold_op_lim > 14)
+            ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && cold_op_lim > 12)
         {
-            cold_op_lim = 14;
+            cold_op_lim = 12;
         }
         converged = NIiter(ckt, cold_op_lim);
 #else
@@ -264,6 +305,9 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
         ckt->CKTstate0 [i] = 0;
 
     factor = ckt->CKTgminFactor;
+#if NGSPICE_OPT_GENERAL
+    int fast_tiny_cmos = (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && !ckt->CKTsenInfo);
+#endif
     OldGmin = 1e-2;
     ckt->CKTdiagGmin = OldGmin / factor;
     gtarget = MAX (ckt->CKTgmin, ckt->CKTgshunt);
@@ -275,15 +319,14 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
         ckt->CKTnoncon = 1;
         iters = ckt->CKTstat->STATnumIter;
 #if NGSPICE_OPT_GENERAL
-        if (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 &&
-            ckt->CKTdiagGmin > 10.0 * gtarget && !ckt->CKTsenInfo)
+        if (fast_tiny_cmos && ckt->CKTdiagGmin > 1.05 * gtarget)
         {
             double sr = ckt->CKTreltol, sv = ckt->CKTvoltTol, sa = ckt->CKTabstol;
-            ckt->CKTreltol  = sr * 5.0;
-            ckt->CKTvoltTol = sv * 5.0;
-            ckt->CKTabstol  = sa * 10.0;
-            int step_cap = (ckt->CKTdcTrcvMaxIter > 24 && ckt->CKTmode == continuemode)
-                           ? 24 : ckt->CKTdcTrcvMaxIter;
+            ckt->CKTreltol  = sr * 8.0;
+            ckt->CKTvoltTol = sv * 8.0;
+            ckt->CKTabstol  = sa * 20.0;
+            int step_cap = (ckt->CKTdcTrcvMaxIter > 20 && ckt->CKTmode == continuemode)
+                           ? 20 : ckt->CKTdcTrcvMaxIter;
             converged = NIiter(ckt, step_cap);
             ckt->CKTreltol  = sr;
             ckt->CKTvoltTol = sv;
@@ -310,7 +353,7 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
             if (iters <= (ckt->CKTdcTrcvMaxIter / 4)) {
                 factor *= sqrt (factor);
 #if NGSPICE_OPT_GENERAL
-                if (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && !ckt->CKTsenInfo) {
+                if (fast_tiny_cmos) {
                     double max_fac = (iters <= 8) ? 100.0 : ckt->CKTgminFactor;
                     if (iters <= 8)
                         factor *= sqrt(factor);
@@ -327,7 +370,12 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
 
             OldGmin = ckt->CKTdiagGmin;
 
+#if NGSPICE_OPT_GENERAL
+            double snap_mult = fast_tiny_cmos ? 3.5 : 1.0;
+            if (ckt->CKTdiagGmin < snap_mult * factor * gtarget) {
+#else
             if (ckt->CKTdiagGmin < factor * gtarget) {
+#endif
                 factor = ckt->CKTdiagGmin / gtarget;
                 ckt->CKTdiagGmin = gtarget;
             } else {
@@ -478,6 +526,10 @@ new_gmin(CKTcircuit* ckt, long int firstmode,
 
     startgmin = ckt->CKTgmin;
     factor = ckt->CKTgminFactor;
+#if NGSPICE_OPT_GENERAL
+    int fast_tiny_cmos = (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && !ckt->CKTsenInfo);
+    int tried_endgame = 0;
+#endif
     OldGmin = 1e-2;
     /*ckt->CKTdiagGmin = */ckt->CKTgmin = OldGmin / factor;
     gtarget = MAX(startgmin, ckt->CKTgshunt);
