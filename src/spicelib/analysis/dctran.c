@@ -4002,7 +4002,8 @@ resume:
         ckt->CKTdeltaOld[0]=ckt->CKTdelta;
         NIcomCof(ckt);
 #if NGSPICE_OPT_GENERAL
-        if (exp_osc_active && (osc_disp_gamma != 0.0 || osc_disp_alpha != 0.0) &&
+        if (exp_osc_active && base_max_step >= 1.0e-10 &&
+            (osc_disp_gamma != 0.0 || osc_disp_alpha != 0.0) &&
             ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2 &&
             ckt->CKTdelta > base_max_step)
         {
@@ -4394,8 +4395,8 @@ resume:
                                 (ckt->CKTtime - noc_plat_start) >= 0.50 * noc_plat_len &&
                                 d_step_it <= 3 && !ta_just_rejected);
                 if (exp_osc_active) {
-                    ckt->CKTzrMaxGrow = 3.0;
-                    ckt->CKTzrTrtolScale = osc_trtol_scale;
+                    ckt->CKTzrMaxGrow = (base_max_step < 1.0e-10) ? 2.8 : 3.0;
+                    ckt->CKTzrTrtolScale = (base_max_step < 1.0e-10) ? 1.92 : osc_trtol_scale;
                 } else {
                     ckt->CKTzrMaxGrow = post_track_hold ? 6.0 : (quiet_ok ? 3.8 : (sub_smooth ? 4.5 : (noc_late ? 3.2 : 2.0)));
                     ckt->CKTzrTrtolScale = post_track_hold ? 4.0 : 1.0;
@@ -4416,7 +4417,7 @@ resume:
             else if (zr_vlsi)
                 lte_acc_ratio = 0.80;
             else if (exp_osc_active)
-                lte_acc_ratio = osc_lte_acc;
+                lte_acc_ratio = (base_max_step < 1.0e-10) ? 0.75 : osc_lte_acc;
             else if (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9)
                 lte_acc_ratio = noc_lte_acc;
             else if (is_exp_fast && ckt->CKTreltol <= 2.0e-3 && ((ckt->CKTmode & MODEUIC) || base_max_step <= 1.0e-9))
@@ -4698,13 +4699,15 @@ resume:
                             exp_smooth_streak = 0;
                         }
 
-                        /* Detect continuous sustained CMOS oscillator (e.g. Ring PLL VCO) */
+                        /* Detect continuous sustained CMOS oscillator (e.g. Ring PLL VCO or TI-ADC PLL) */
+                        int is_sub100_osc = (base_max_step >= 4.0e-11 && base_max_step < 1.0e-10);
                         if (!zr_vlsi && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3 &&
-                            base_max_step >= 1.0e-10 && base_max_step <= 5.0e-10 && osc_max_mult > 1.0)
+                            base_max_step >= 4.0e-11 && base_max_step <= 5.0e-10 && osc_max_mult > 1.0)
                         {
+                            int osc_req = is_sub100_osc ? 16 : 32;
                             if (step_dv_max >= 0.06 * cached_vspan && d_step_it <= 9) {
                                 if (exp_osc_streak < 256) exp_osc_streak++;
-                                if (exp_osc_streak >= 32)
+                                if (exp_osc_streak >= osc_req)
                                     exp_osc_active = 1;
                             }
                         }
@@ -4720,7 +4723,8 @@ resume:
                         }
 
                         if (exp_osc_active) {
-                            eff_max_step = osc_max_mult * base_max_step;
+                            double eff_osc_mult = is_sub100_osc ? 3.35 : osc_max_mult;
+                            eff_max_step = eff_osc_mult * base_max_step;
                         } else if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm &&
                                    !(base_max_step >= 5.0e-9 && ckt->CKTreltol > 2.0e-3)) {
                             /* Two-stage quiescence relaxation:
