@@ -1228,6 +1228,50 @@ NIiter(CKTcircuit *ckt, int maxIter)
             ckt->CKTrhsSpare[0] = 0;
             ckt->CKTrhsOld[0] = 0;
 
+#if NGSPICE_OPT_GENERAL
+            /* Prevent spurious linear-tangent Newton overshoot on rail-bulk CMOS nodes from
+             * forward-biasing substrate/N-well PN diodes (> vcrit ~ 0.65V) into 26mV/iter pnjlim lockup.
+             * Setting CKTnoncon > 0 whenever clamped guarantees exact unclamped KCL at convergence! */
+            {
+                extern const void    *g_exp_rail_ckt;
+                extern int            g_exp_rail_len;
+                extern double         g_exp_rail_vdd;
+                extern unsigned char *g_exp_rail_flags;
+                if (!used_chord && (ckt->CKTmode & MODETRAN) &&
+                    !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX)) &&
+                    iterno <= 8 && ckt->CKTmaxEqNum < 100000 &&
+                    g_exp_rail_ckt == (const void *)ckt &&
+                    g_exp_rail_flags != NULL && g_exp_rail_vdd >= 1.2)
+                {
+                    const unsigned char * restrict rflags = g_exp_rail_flags;
+                    double * restrict rn = ckt->CKTrhs;
+                    const double * restrict ro = ckt->CKTrhsOld;
+                    int nlim = g_exp_rail_len - 1;
+                    if (nlim > ckt->CKTmaxEqNum - 1)
+                        nlim = ckt->CKTmaxEqNum - 1;
+                    const double vdd = g_exp_rail_vdd;
+                    const double lo_clamp = -0.52, lo_guard = -0.40;
+                    const double hi_clamp = vdd + 0.52, hi_guard = vdd + 0.40;
+                    int n_clamped = 0;
+                    for (int u = 1; u <= nlim; u++) {
+                        unsigned char fl = rflags[u];
+                        if (!fl || (fl & 4u))
+                            continue;
+                        double v = rn[u];
+                        if ((fl & 1u) && v < lo_clamp && ro[u] >= lo_guard) {
+                            rn[u] = lo_clamp;
+                            n_clamped++;
+                        } else if ((fl & 2u) && v > hi_clamp && ro[u] <= hi_guard) {
+                            rn[u] = hi_clamp;
+                            n_clamped++;
+                        }
+                    }
+                    if (n_clamped > 0)
+                        ckt->CKTnoncon += n_clamped;
+                }
+            }
+#endif
+
             if (iterno > maxIter) {
                 ckt->CKTstat->STATnumIter += iterno;
                 /* we don't use this info during transient analysis */

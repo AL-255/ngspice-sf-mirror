@@ -520,6 +520,30 @@ ta_is_exp_fast(const CKTcircuit *ckt)
     return 0;
 }
 
+const void    *g_exp_rail_ckt   = NULL;
+int            g_exp_rail_len   = 0;
+double         g_exp_rail_vdd   = 0.0;
+unsigned char *g_exp_rail_flags = NULL;
+
+unsigned char *
+exp_rail_flags_ensure(const void *ckt, int len, double vdd)
+{
+    if (g_exp_rail_ckt != ckt || g_exp_rail_len != len || !g_exp_rail_flags) {
+        free(g_exp_rail_flags);
+        g_exp_rail_flags = (unsigned char *)calloc((size_t)len, sizeof(unsigned char));
+        if (!g_exp_rail_flags) {
+            g_exp_rail_ckt = NULL;
+            g_exp_rail_len = 0;
+            g_exp_rail_vdd = 0.0;
+            return NULL;
+        }
+        g_exp_rail_ckt = ckt;
+        g_exp_rail_len = len;
+    }
+    g_exp_rail_vdd = vdd;
+    return g_exp_rail_flags;
+}
+
 static int
 ta_vsrc_rail_bounds(CKTcircuit *ckt, const double *x0, int size,
                     double *lo_out, double *hi_out)
@@ -600,13 +624,15 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
     const double * restrict x1 = ckt->CKTtaSol[1];
     const double r1 = h / h1;
 
-    /* Dedicated CMOS inductor-free rail- & inflection-bounded 2nd-order predictor (pred_mode == 5) */
+    /* Dedicated CMOS inductor-free Saturation-to-Triode S-Curve 2nd-order predictor (pred_mode == 5) */
     if (pred_mode == 5) {
         double rail_lo = 0.0, rail_hi = 0.0;
         const int has_rails = ta_vsrc_rail_bounds(ckt, x0, size, &rail_lo, &rail_hi);
         const double v_span = has_rails ? (rail_hi - rail_lo) : 1.8;
-        const double dx_cap = (0.25 * v_span > 0.35) ? (0.25 * v_span) : 0.35;
-        const double margin = 0.08 * v_span; /* < 0.15V on 1.8V: prevents spurious pnjlim diode forward-bias */
+        const double dx_cap = (0.38 * v_span > 0.35) ? (0.38 * v_span) : 0.35;
+        const double v_knee = 0.25 * v_span;
+        const double v_knee_hi = rail_hi - v_knee;
+        const double v_knee_lo = rail_lo + v_knee;
         const double tol_in = 0.02 * v_span;
 
         if (ckt->CKTtaSolCount == 2 || ckt->CKTorder == 1 || h2 <= 0.0 || r1 > 2.0) {
@@ -630,11 +656,28 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
                     else if (dx < -dx_cap) dx = -dx_cap;
                 }
                 double v = x0[k] + dx;
-                if (has_rails && isVolt[k]) {
-                    if (x0[k] >= rail_lo - tol_in && x1[k] >= rail_lo - tol_in && v < rail_lo - margin)
-                        v = rail_lo - margin;
-                    if (x0[k] <= rail_hi + tol_in && x1[k] <= rail_hi + tol_in && v > rail_hi + margin)
-                        v = rail_hi + margin;
+                if (has_rails && isVolt[k] && x0[k] >= rail_lo - tol_in && x0[k] <= rail_hi + tol_in) {
+                    if (dx > 0.0) {
+                        if (x0[k] >= rail_hi) {
+                            v = x0[k];
+                        } else if (x0[k] < v_knee_hi && v > v_knee_hi) {
+                            double u = (v - v_knee_hi) / v_knee;
+                            v = rail_hi - v_knee / (1.0 + u);
+                        } else if (x0[k] >= v_knee_hi) {
+                            double rem = rail_hi - x0[k];
+                            v = (rem > 1.0e-5) ? (rail_hi - rem / (1.0 + dx / rem)) : x0[k];
+                        }
+                    } else if (dx < 0.0) {
+                        if (x0[k] <= rail_lo) {
+                            v = x0[k];
+                        } else if (x0[k] > v_knee_lo && v < v_knee_lo) {
+                            double u = (v_knee_lo - v) / v_knee;
+                            v = rail_lo + v_knee / (1.0 + u);
+                        } else if (x0[k] <= v_knee_lo) {
+                            double rem = x0[k] - rail_lo;
+                            v = (rem > 1.0e-5) ? (rail_lo + rem / (1.0 + (-dx) / rem)) : x0[k];
+                        }
+                    }
                 }
                 pred[k] = v;
                 rhsOld[k] = v;
@@ -646,7 +689,7 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
         const double inv_h1_m5 = 1.0 / h1;
         const double inv_h2_m5 = 1.0 / h2;
         const double c_quad_m5 = h * (h + h1) / (h1 + h2);
-        const double r_entry_m5 = (r1 > 1.0) ? 0.5 : (0.5 * r1);
+        const double r_entry_m5 = (r1 > 1.0) ? 0.65 : (0.65 * r1);
 #ifdef USE_OMP
         #pragma omp parallel for schedule(static) num_threads(eff) if(par)
 #endif
@@ -669,23 +712,15 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
                 double dx_q = dx_lin + c_quad_m5 * (s0 - s1);
                 double as0 = fabs(s0), as1 = fabs(s1);
                 if (as0 >= as1) {
-                    double lim = 1.5 * fabs(dx_lin);
-                    dx = (fabs(dx_q) > lim) ? (1.5 * dx_lin) : dx_q;
-                } else if (as0 < 0.25 * as1) {
-                    if (dx_q * dx_lin < 0.0)
+                    double lim = 1.65 * fabs(dx_lin);
+                    dx = (fabs(dx_q) > lim) ? ((dx_lin > 0.0) ? lim : -lim) : dx_q;
+                } else {
+                    if (dx_q * dx_lin <= 0.0)
                         dx = 0.0;
                     else if (fabs(dx_q) > fabs(dx_lin))
                         dx = dx_lin;
                     else
                         dx = dx_q;
-                } else {
-                    if (dx_lin > 0.0) {
-                        double lo = -0.25 * dx_lin;
-                        dx = (dx_q < lo) ? lo : ((dx_q > dx_lin) ? dx_lin : dx_q);
-                    } else {
-                        double hi = -0.25 * dx_lin;
-                        dx = (dx_q > hi) ? hi : ((dx_q < dx_lin) ? dx_lin : dx_q);
-                    }
                 }
             } else if (s1 == 0.0) {
                 dx = r_entry_m5 * d0;
@@ -697,11 +732,28 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
                 else if (dx < -dx_cap) dx = -dx_cap;
             }
             double v = x0[k] + dx;
-            if (has_rails && isVolt[k]) {
-                if (x0[k] >= rail_lo - tol_in && x1[k] >= rail_lo - tol_in && v < rail_lo - margin)
-                    v = rail_lo - margin;
-                if (x0[k] <= rail_hi + tol_in && x1[k] <= rail_hi + tol_in && v > rail_hi + margin)
-                    v = rail_hi + margin;
+            if (has_rails && isVolt[k] && x0[k] >= rail_lo - tol_in && x0[k] <= rail_hi + tol_in) {
+                if (dx > 0.0) {
+                    if (x0[k] >= rail_hi) {
+                        v = x0[k];
+                    } else if (x0[k] < v_knee_hi && v > v_knee_hi) {
+                        double u = (v - v_knee_hi) / v_knee;
+                        v = rail_hi - v_knee / (1.0 + u);
+                    } else if (x0[k] >= v_knee_hi) {
+                        double rem = rail_hi - x0[k];
+                        v = (rem > 1.0e-5) ? (rail_hi - rem / (1.0 + dx / rem)) : x0[k];
+                    }
+                } else if (dx < 0.0) {
+                    if (x0[k] <= rail_lo) {
+                        v = x0[k];
+                    } else if (x0[k] > v_knee_lo && v < v_knee_lo) {
+                        double u = (v_knee_lo - v) / v_knee;
+                        v = rail_lo + v_knee / (1.0 + u);
+                    } else if (x0[k] <= v_knee_lo) {
+                        double rem = x0[k] - rail_lo;
+                        v = (rem > 1.0e-5) ? (rail_lo + rem / (1.0 + (-dx) / rem)) : x0[k];
+                    }
+                }
             }
             pred[k] = v;
             rhsOld[k] = v;
@@ -920,6 +972,9 @@ ta_measure_step_activity(const CKTcircuit *ckt, double active_v_thr,
     const double * restrict xp = ckt->CKTtaSol[0];
     const unsigned char * restrict isVolt =
         (ckt->CKTnodeIsVolt && ckt->CKTnodeIsVoltSize >= sz) ? ckt->CKTnodeIsVolt : NULL;
+    const unsigned char * restrict rflags =
+        (g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags && g_exp_rail_len > sz)
+        ? g_exp_rail_flags : NULL;
     double mx = 0.0;
     int cnt = 0;
 #ifdef USE_OMP
@@ -929,6 +984,7 @@ ta_measure_step_activity(const CKTcircuit *ckt, double active_v_thr,
         #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(+:cnt)
         for (int k = 1; k <= sz; k++) {
             if (isVolt && !isVolt[k]) continue;
+            if (rflags && (rflags[k] & 4u)) continue;
             double d = fabs(xn[k] - xp[k]);
             if (d > mx) mx = d;
             if (d > active_v_thr) cnt++;
@@ -940,6 +996,7 @@ ta_measure_step_activity(const CKTcircuit *ckt, double active_v_thr,
 #endif
     for (int k = 1; k <= sz; k++) {
         if (isVolt && !isVolt[k]) continue;
+        if (rflags && (rflags[k] & 4u)) continue;
         double d = fabs(xn[k] - xp[k]);
         if (d > mx) mx = d;
         if (d > active_v_thr) cnt++;
@@ -2225,6 +2282,22 @@ DCtran(CKTcircuit *ckt,
 #if NGSPICE_OPT_GENERAL
         ckt->CKTtaSolCount = 0;
         ckt->CKTtaPredActive = 0;
+        if (g_exp_rail_ckt != (const void *)ckt || g_exp_rail_len != ckt->CKTmaxEqNum + 1) {
+            int N_eq = ckt->CKTmaxEqNum;
+            int vc = CKTtypelook("Vsource");
+            if (N_eq > 1 && vc >= 0 && ckt->CKThead[vc]) {
+                unsigned char *rfl = exp_rail_flags_ensure((const void *)ckt, N_eq + 1, g_exp_rail_vdd);
+                if (rfl) {
+                    for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[vc]; vm; vm = VSRCnextModel(vm)) {
+                        for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+                            int p = vi->VSRCposNode, n = vi->VSRCnegNode;
+                            if (p > 0 && p <= N_eq) rfl[p] |= 4u;
+                            if (n > 0 && n <= N_eq) rfl[n] |= 4u;
+                        }
+                    }
+                }
+            }
+        }
 #ifdef KLU
         ckt->CKTkluLuValid = 0;
         ckt->CKTkluChordCount = 0;
@@ -2471,7 +2544,7 @@ DCtran(CKTcircuit *ckt,
                 if (ta_pred_mode < 0)
                     ta_pred_mode = (ckt->CKTreltol <= 2.0e-3) ? 5 : 0;
                 if (ta_bkpt_mode < 0)
-                    ta_bkpt_mode = (is_exp_fast && (zr_vlsi || ckt->CKTmaxStep < 1.0e-10)) ? 2 : 0;
+                    ta_bkpt_mode = (is_exp_fast && (zr_vlsi || ckt->CKTmaxStep <= 5.0e-10)) ? 2 : 0;
             } else {
                 if (ta_pred_mode < 0) ta_pred_mode = 0;
                 if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
@@ -2498,7 +2571,7 @@ DCtran(CKTcircuit *ckt,
             zr_vlsi   = (SMPmatSize(ckt->CKTmatrix) >= 20000);
             if (ta_pred_mode < 0) ta_pred_mode = (ckt->CKTreltol <= 2.0e-3) ? 5 : 0;
             if (ta_bkpt_mode < 0)
-                ta_bkpt_mode = (is_exp_fast && (zr_vlsi || ckt->CKTmaxStep < 1.0e-10)) ? 2 : 0;
+                ta_bkpt_mode = (is_exp_fast && (zr_vlsi || ckt->CKTmaxStep <= 5.0e-10)) ? 2 : 0;
         } else {
             if (ta_pred_mode < 0) ta_pred_mode = 0;
             if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
@@ -3657,9 +3730,7 @@ resume:
                 lte_acc_ratio = osc_lte_acc;
             else if (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9)
                 lte_acc_ratio = noc_lte_acc;
-            else if (is_exp_fast && base_max_step < 1.0e-10 && ckt->CKTreltol <= 2.0e-3)
-                lte_acc_ratio = 0.78;
-            else if (is_exp_fast && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3)
+            else if (is_exp_fast && ckt->CKTreltol <= 2.0e-3)
                 lte_acc_ratio = 0.78;
             else if (zr_active && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3 && base_max_step >= 1.0e-10)
                 lte_acc_ratio = 0.85;
@@ -3908,6 +3979,11 @@ resume:
                         double q_min_tm = zr_vlsi ? 0.8e-9 : 2.5e-9;
                         double quiet_dv = (zr_vlsi ? 0.015 : 0.008) * cached_vspan;
                         ta_measure_step_activity(ckt, 0.04 * cached_vspan, &step_dv_max, &active_cnt);
+                        if (!zr_vlsi && active_cnt == 0 && !(ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3) {
+                            double slew_allow = MIN(0.055 * cached_vspan, 1.5e6 * h_cur);
+                            if (slew_allow > quiet_dv)
+                                quiet_dv = slew_allow;
+                        }
                         double t_span = ckt->CKTfinalTime - ckt->CKTinitTime;
                         double abs_cap = zr_vlsi
                             ? ((t_span > 0.0) ? MIN(t_span / 20.0, 30.0 * base_max_step) : (30.0 * base_max_step))

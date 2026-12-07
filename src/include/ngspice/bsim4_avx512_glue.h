@@ -270,7 +270,7 @@ static const BSIM4Avx512Block *B4P(AvxF32ReadyBlocks) = NULL;
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
-    const int want_f32 = (ckt->CKTexpFast != 0 && head->B4P(InstCount) >= 8192);
+    const int want_f32 = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1400);
     double *ax = NULL;
     unsigned int nz = 0;
 #ifdef KLU
@@ -360,33 +360,65 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     double lut_vdd = 0.0;
     if (instGeomId && nElig > 32) {
         uint8_t *rail_kind = NULL;
-        lut_vdd = b4_lut_discover_rails(ckt, &rail_kind);
+        int is_single_supply = 0;
+        lut_vdd = b4_lut_discover_rails(ckt, &rail_kind, &is_single_supply);
         if (rail_kind && lut_vdd >= 1.2) {
+#if NGSPICE_OPT_GENERAL
+            if (is_single_supply && g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags != NULL) {
+                unsigned char *rfl = g_exp_rail_flags;
+                int max_u = g_exp_rail_len - 1;
+                for (int ei = 0; ei < nElig; ei++) {
+                    B4P(instance) *h = InstArray[eligIdx[ei]];
+                    B4P(model) *m = B4P(modPtr)(h);
+                    int bn = h->B4P(bNodePrime);
+                    int want_rk = (m->B4P(type) > 0) ? 1 : 2;
+                    if (bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk)
+                        continue;
+                    unsigned char bit_r = (want_rk == 1) ? 1u : 2u;
+                    int dn = h->B4P(dNodePrime);
+                    int sn = h->B4P(sNodePrime);
+                    if (dn > 0 && dn <= max_u) rfl[dn] |= bit_r;
+                    if (sn > 0 && sn <= max_u) rfl[sn] |= bit_r;
+                }
+            }
+#endif
             int hcap = 256;
             while (hcap < nElig * 2 && hcap < 65536) hcap <<= 1;
             B4LutGeomKey *hkeys = (B4LutGeomKey *)calloc((size_t)hcap, sizeof(B4LutGeomKey));
             int *hcnt  = (int *)calloc((size_t)hcap, sizeof(int));
+            double *hm_sum = (double *)calloc((size_t)hcap, sizeof(double));
             uint8_t *htt = (uint8_t *)calloc((size_t)hcap, sizeof(uint8_t));
             int *hslot_of_inst = (int *)malloc((size_t)count * sizeof(int));
-            if (hkeys && hcnt && htt && hslot_of_inst) {
+            if (hkeys && hcnt && hm_sum && htt && hslot_of_inst) {
                 for (int idx = 0; idx < count; idx++) hslot_of_inst[idx] = -1;
                 int hmask = hcap - 1;
                 for (int ei = 0; ei < nElig; ei++) {
                     int idx = eligIdx[ei];
                     B4P(instance) *h = InstArray[idx];
                     B4P(model) *m = B4P(modPtr)(h);
+#if B4_IS_V6
+                    struct bsim4v6SizeDependParam *p_sz = h->pParam;
+#else
+                    struct bsim4v5SizeDependParam *p_sz = h->pParam;
+#endif
                     int bn = h->B4P(bNodePrime);
                     int want_rk = (m->B4P(type) > 0) ? 1 : 2;
                     if (bn < 0 || bn > ckt->CKTmaxEqNum || rail_kind[bn] != want_rk)
                         continue;
                     if ((h->B4P(hasTrapTunnel) && (ckt->CKTmaxEqNum < 1200 || count >= 8192)) ||
+                        !p_sz || p_sz->B4P(leff) > 0.85e-6 ||
                         h->B4P(dNode) != h->B4P(dNodePrime) ||
                         h->B4P(sNode) != h->B4P(sNodePrime) ||
-                        h->B4P(m) != 1.0 || h->B4P(nf) != 1.0 ||
+                        h->B4P(m) <= 0.0 || h->B4P(nf) != 1.0 ||
                         h->B4P(drainConductance) != 0.0 || h->B4P(sourceConductance) != 0.0 ||
                         fabs(h->B4P(drainArea)) > 1.0e-30 || fabs(h->B4P(sourceArea)) > 1.0e-30 ||
-                        fabs(h->B4P(Aseff) - h->B4P(Adeff)) > 1.0e-30 ||
-                        fabs(h->B4P(Pseff) - h->B4P(Pdeff)) > 1.0e-30)
+                        fabs(h->B4P(Aseff) - h->B4P(Adeff)) > 1.0e-26 ||
+                        fabs(h->B4P(Pseff) - h->B4P(Pdeff)) > 1.0e-20 ||
+                        fabs(h->B4P(SourceSatCurrent) - h->B4P(DrainSatCurrent)) > 1.0e-28 ||
+                        (h->B4P(hasTrapTunnel) &&
+                         (fabs(h->B4P(SjctTempRevSatCur) - h->B4P(DjctTempRevSatCur)) > 1.0e-28 ||
+                          fabs(h->B4P(SswTempRevSatCur) - h->B4P(DswTempRevSatCur)) > 1.0e-28 ||
+                          fabs(h->B4P(SswgTempRevSatCur) - h->B4P(DswgTempRevSatCur)) > 1.0e-28)))
                         continue;
                     B4LutGeomKey key;
                     memset(&key, 0, sizeof(key));
@@ -406,12 +438,14 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                         if (hcnt[sl] == 0) {
                             hkeys[sl] = key;
                             hcnt[sl] = 1;
+                            hm_sum[sl] = h->B4P(m);
                             htt[sl]  = (uint8_t)(h->B4P(hasTrapTunnel) != 0);
                             hslot_of_inst[idx] = sl;
                             break;
                         }
                         if (memcmp(&hkeys[sl], &key, sizeof(key)) == 0) {
                             hcnt[sl]++;
+                            hm_sum[sl] += h->B4P(m);
                             hslot_of_inst[idx] = sl;
                             break;
                         }
@@ -421,8 +455,11 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 int *slot_gid = (int *)malloc((size_t)hcap * sizeof(int));
                 if (slot_gid) {
                     for (int s = 0; s < hcap; s++) {
-                        int min_hcnt = htt[s] ? 48 : 8;
-                        if (hcnt[s] >= min_hcnt && nDigGeoms < 32000)
+                        int min_hcnt = htt[s] ? 32 : 8;
+                        double min_hm = htt[s] ? 32.0 : 12.0;
+                        int ok_geom = (hcnt[s] >= min_hcnt) ||
+                                      ((count < 8192 || !htt[s]) && hcnt[s] >= 4 && hm_sum[s] >= min_hm);
+                        if (ok_geom && nDigGeoms < 32000)
                             slot_gid[s] = nDigGeoms++;
                         else
                             slot_gid[s] = -1;
@@ -438,6 +475,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             }
             free(hkeys);
             free(hcnt);
+            free(hm_sum);
             free(htt);
             free(hslot_of_inst);
         }
@@ -1170,6 +1208,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                         v8d *pvecs = (v8d *)pb;
                         for (size_t f = 0; f < B4_NUM_PARAM_V8; f++)
                             pvecs[f] = v8_set1(bvecs[f][ln]);
+                        pb->m = v8_set1(1.0);
                         uint8_t *pmasks = (uint8_t *)&pb->m_ngate_valid;
                         __mmask8 bit = (__mmask8)(1u << ln);
                         for (int mk = 0; mk < B4_NUM_MASKS; mk++)
@@ -1952,6 +1991,7 @@ B4P(evalAvxBlock)(
         B4P(gatherRawVoltages)(dyn, rhsOld, &vds, &vgs, &vbs);
     }
 
+    if (!is_initjct) {
     v8d s0_vds = v8_load(a_s0_vds);
     v8d s0_vgs = v8_load(a_s0_vgs);
     v8d s0_vbs = v8_load(a_s0_vbs);
@@ -1996,6 +2036,7 @@ B4P(evalAvxBlock)(
                 ckt->CKTnoncon += noncon_add;
             }
         }
+    }
     }
     }
 
@@ -2159,12 +2200,13 @@ B4P(flushLut2dQueue)(
     if (qlen <= 0)
         return;
 
-    double a_type[8], a_vth0s[8];
+    double a_m[8], a_type[8], a_vth0s[8];
     for (int k = 0; k < qlen; k++) {
         int bi = q->src_bi[k];
         int ln = (int)q->src_lane[k];
         int gid = (int)q->gid[k];
         const BSIM4Avx512Block *pb = &lut->protoBlks[gid];
+        a_m[k]     = ((const double *)&blocks[bi].m)[ln];
         a_type[k]  = pb->type_s[0];
         a_vth0s[k] = ((const double *)&pb->vth0_signed)[0];
         sdyn->stateBase[k] = dyn[bi].stateBase[ln];
@@ -2174,11 +2216,12 @@ B4P(flushLut2dQueue)(
         q->vds[k] = q->vds[0];
         q->vgs[k] = q->vgs[0];
         q->vbs[k] = q->vbs[0];
+        a_m[k] = a_m[0];
         a_type[k] = a_type[0];
         a_vth0s[k] = a_vth0s[0];
         sdyn->stateBase[k] = sdyn->stateBase[0];
     }
-    sblk->m = v8_set1(1.0);
+    sblk->m = v8_load(a_m);
     sblk->type = v8_load(a_type);
     sdyn->n_active = (uint8_t)qlen;
 
@@ -3407,7 +3450,7 @@ B4P(evalAvxRangeList)(
     /* Use 16-wide fp32 on normal transient NR steps (iter < 4, dt >= ~1 ps -> ag0 <= 1.5e12);
      * automatically polish in exact fp64 on sub-ps breakpoint seed steps or NR iter >= 4! */
     const int use_f32x16 = (!dc_only && !need_aos && ckt->CKTexpFast != 0 &&
-                            nBlocks >= 1024 && f32_allow && blocks != NULL &&
+                            ckt->CKTmaxEqNum >= 1400 && nBlocks >= 16 && f32_allow && blocks != NULL &&
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_step_iter < 4 && ckt->CKTag[0] <= 1.5e12);
     const double eff_vtol = (use_f32x16 && vtol > 0.0 && vtol < 1.0e-5) ? 1.0e-5 : vtol;
@@ -4111,6 +4154,7 @@ static inline void
 B4P(flushLut2dQueueRhsOnly)(
     B4P(Lut2dQueue) * restrict q,
     BSIM4AvxLutSet * restrict lut,
+    const BSIM4Avx512Block * restrict blocks,
     BSIM4Avx512Dyn * restrict dyn,
     BSIM4Avx512Block * restrict sblk,
     BSIM4Avx512Dyn * restrict sdyn,
@@ -4127,12 +4171,13 @@ B4P(flushLut2dQueueRhsOnly)(
     if (qlen <= 0)
         return;
 
-    double a_type[8], a_vth0s[8];
+    double a_m[8], a_type[8], a_vth0s[8];
     for (int k = 0; k < qlen; k++) {
         int bi = q->src_bi[k];
         int ln = (int)q->src_lane[k];
         int gid = (int)q->gid[k];
         const BSIM4Avx512Block *pb = &lut->protoBlks[gid];
+        a_m[k]     = ((const double *)&blocks[bi].m)[ln];
         a_type[k]  = pb->type_s[0];
         a_vth0s[k] = ((const double *)&pb->vth0_signed)[0];
         sdyn->stateBase[k] = dyn[bi].stateBase[ln];
@@ -4142,11 +4187,12 @@ B4P(flushLut2dQueueRhsOnly)(
         q->vds[k] = q->vds[0];
         q->vgs[k] = q->vgs[0];
         q->vbs[k] = q->vbs[0];
+        a_m[k] = a_m[0];
         a_type[k] = a_type[0];
         a_vth0s[k] = a_vth0s[0];
         sdyn->stateBase[k] = sdyn->stateBase[0];
     }
-    sblk->m = v8_set1(1.0);
+    sblk->m = v8_load(a_m);
     sblk->type = v8_load(a_type);
     sdyn->n_active = (uint8_t)qlen;
 
@@ -4821,7 +4867,7 @@ B4P(evalAvxRangeListRhsOnly)(
                     qlut.hd[pos] = phd[lane];
                 }
                 if (qlut.len == 8) {
-                    B4P(flushLut2dQueueRhsOnly)(&qlut, lut_set, dyn, &sblk, &sdyn,
+                    B4P(flushLut2dQueueRhsOnly)(&qlut, lut_set, blocks, dyn, &sblk, &sdyn,
                                                 ckt, my_rhs,
                                                 ag0, ag1, ag2, ag3,
                                                 is_gear3, is_gear2, is_trap2, int_mode,
@@ -4879,7 +4925,7 @@ B4P(evalAvxRangeListRhsOnly)(
     }
 
     if (qlut.len > 0) {
-        B4P(flushLut2dQueueRhsOnly)(&qlut, lut_set, dyn, &sblk, &sdyn,
+        B4P(flushLut2dQueueRhsOnly)(&qlut, lut_set, blocks, dyn, &sblk, &sdyn,
                                     ckt, my_rhs,
                                     ag0, ag1, ag2, ag3,
                                     is_gear3, is_gear2, is_trap2, int_mode,
@@ -4981,7 +5027,7 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         act_list = lat->activeList;
         n_iter = lat->nActive;
     }
-    const int use_curv_cv = (ckt->CKTexpFast != 0 && nBlocks >= 1024 && B4P(isAvxEligibleTran)(ckt));
+    const int use_curv_cv = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1400 && nBlocks >= 16 && B4P(isAvxEligibleTran)(ckt));
     for (int ii = 0; ii < n_iter; ii++) {
         int bi = act_list ? act_list[ii] : ii;
         const BSIM4Avx512Dyn *d = &dyn[bi];
@@ -5500,7 +5546,7 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
             n_iter = lat->nActive;
         }
 
-        B4P(TruncFrontier) *front = (allow_vsig_skip && nBlocks >= 1024)
+        B4P(TruncFrontier) *front = (allow_vsig_skip && nBlocks >= 96)
             ? B4P(get_trunc_frontier)(head, ckt, dyn, nBlocks, vtol) : NULL;
 
         if (front && cur_acc >= 4) {

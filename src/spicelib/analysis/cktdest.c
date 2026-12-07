@@ -90,6 +90,11 @@ CKTdestroy(CKTcircuit *ckt)
     FREE(ckt->CKTirhsOld);
     FREE(ckt->CKTirhsSpare);
 #if NGSPICE_OPT_GENERAL
+    {
+        extern const void *g_exp_rail_ckt;
+        if (g_exp_rail_ckt == (const void *)ckt)
+            g_exp_rail_ckt = NULL;
+    }
     FREE(ckt->CKTnodeIsVolt);
     FREE(ckt->CKTmrIsFast);
     FREE(ckt->CKTmrVprev1);

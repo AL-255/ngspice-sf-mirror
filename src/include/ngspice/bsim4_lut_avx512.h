@@ -85,11 +85,21 @@ b4_free_lut_set(void *p)
     free(lut);
 }
 
-/* Discover constant DC supply rail nodes: rail_kind[u] = 1 (0V ground/VSS), 2 (VDD >= 1.2V), 0 (other) */
+#if NGSPICE_OPT_GENERAL
+extern const void    *g_exp_rail_ckt;
+extern int            g_exp_rail_len;
+extern double         g_exp_rail_vdd;
+extern unsigned char *g_exp_rail_flags;
+extern unsigned char *exp_rail_flags_ensure(const void *ckt, int len, double vdd);
+#endif
+
+/* Discover constant DC supply rail nodes: rail_kind[u] = 1 (0V ground/VSS), 2 (VDD >= 1.2V), 0 (other).
+ * Also marks independent Vsource terminal nodes (bit 2 = 4u) in g_exp_rail_flags when single-supply. */
 static inline double
-b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out)
+b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out, int *single_supply_out)
 {
     *rail_kind_out = NULL;
+    if (single_supply_out) *single_supply_out = 0;
     int N = ckt->CKTmaxEqNum;
     if (N <= 1) return 0.0;
 
@@ -100,12 +110,22 @@ b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out)
     uint8_t *known = (uint8_t *)calloc((size_t)(N + 1), sizeof(uint8_t));
     double  *nv    = (double *)calloc((size_t)(N + 1), sizeof(double));
     uint8_t *rk    = (uint8_t *)calloc((size_t)(N + 1), sizeof(uint8_t));
-    if (!known || !nv || !rk) {
-        free(known); free(nv); free(rk);
+    uint8_t *vterm = (uint8_t *)calloc((size_t)(N + 1), sizeof(uint8_t));
+    if (!known || !nv || !rk || !vterm) {
+        free(known); free(nv); free(rk); free(vterm);
         return 0.0;
     }
     known[0] = 1;
     nv[0] = 0.0;
+
+    for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[vsrc_type]; vm; vm = VSRCnextModel(vm)) {
+        for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+            int p = vi->VSRCposNode;
+            int n = vi->VSRCnegNode;
+            if (p > 0 && p <= N) vterm[p] = 1;
+            if (n > 0 && n <= N) vterm[n] = 1;
+        }
+    }
 
     /* 3-pass propagation handles 0V DC sense/wrapper sources in series with rails */
     for (int pass = 0; pass < 3; pass++) {
@@ -133,10 +153,11 @@ b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out)
         if (!changed) break;
     }
 
-    double vdd_max = 0.0;
+    double vdd_max = 0.0, vss_min = 0.0;
     for (int u = 0; u <= N; u++) {
         if (!known[u]) continue;
         if (nv[u] > vdd_max) vdd_max = nv[u];
+        if (nv[u] < vss_min) vss_min = nv[u];
     }
     if (vdd_max >= 1.2 && vdd_max <= 6.5) {
         for (int u = 0; u <= N; u++) {
@@ -147,12 +168,26 @@ b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out)
                 rk[u] = 2;
         }
         *rail_kind_out = rk;
+        int is_single = (vss_min >= -1.0e-6);
+        if (single_supply_out) *single_supply_out = is_single;
+#if NGSPICE_OPT_GENERAL
+        if (is_single) {
+            unsigned char *rfl = exp_rail_flags_ensure((const void *)ckt, N + 1, vdd_max);
+            if (rfl) {
+                for (int u = 1; u <= N; u++) {
+                    if (vterm[u])
+                        rfl[u] |= 4u;
+                }
+            }
+        }
+#endif
     } else {
         free(rk);
         vdd_max = 0.0;
     }
     free(known);
     free(nv);
+    free(vterm);
     return vdd_max;
 }
 
@@ -499,7 +534,8 @@ b4_lut2d_eval_core(
 
     v8d vbd = vbs - vds;
     v8d vgb = vgs - vbs;
-    v8d vm_type = b_unit->type; /* m === 1.0 on all LUT-eligible unit digital cells */
+    v8d vm = b_unit->m;
+    v8d vm_type = vm * b_unit->type;
 
     dyn->von      = v_vth0s;
     dyn->base_vds = dyn->last_vds = vds;
@@ -518,20 +554,20 @@ b4_lut2d_eval_core(
     dyn->Csdb = -(Cgdb + Cddb + Cbdb);
     dyn->Cssb = -(Cgsb + Cdsb + Cbsb);
 
-    dyn->mdc44 = Id_d;
-    dyn->mdc46 = Id_g;
+    dyn->mdc44 = vm * Id_d;
+    dyn->mdc46 = vm * Id_g;
     dyn->mdc48 = z0;
-    dyn->mdc47 = Id_d + Id_g;
+    dyn->mdc47 = vm * (Id_d + Id_g);
 
-    dyn->mdc58 = Ib_d;
-    dyn->mdc59 = Ib_g;
+    dyn->mdc58 = vm * Ib_d;
+    dyn->mdc59 = vm * Ib_g;
     dyn->mdc61 = z0;
-    dyn->mdc60 = -(Ib_d + Ib_g);
+    dyn->mdc60 = -vm * (Ib_d + Ib_g);
 
-    dyn->mdc51 = Id_d + Ib_d;
-    dyn->mdc52 = -(Id_g + Ib_g);
+    dyn->mdc51 = vm * (Id_d + Ib_d);
+    dyn->mdc52 = -vm * (Id_g + Ib_g);
     dyn->mdc55 = z0;
-    dyn->mdc53 = Id_d + Id_g + Ib_d + Ib_g;
+    dyn->mdc53 = vm * (Id_d + Id_g + Ib_d + Ib_g);
 
     v8d rhsd = vm_type * (Id_d * vds + Id_g * vgs - Id);
     v8d rhsb = vm_type * (Ib_d * vds + Ib_g * vgs - Ib);
@@ -700,7 +736,8 @@ b4_lut2d_eval_core_rhs_only(
 
     v8d vbd = vbs - vds;
     v8d vgb = vgs - vbs;
-    v8d vm_type = b_unit->type;
+    v8d vm = b_unit->m;
+    v8d vm_type = vm * b_unit->type;
 
     dyn->von      = v_vth0s;
     dyn->base_vds = dyn->last_vds = vds;
@@ -719,20 +756,20 @@ b4_lut2d_eval_core_rhs_only(
     dyn->Csdb = -(Cgdb + Cddb + Cbdb);
     dyn->Cssb = -(Cgsb + Cdsb + Cbsb);
 
-    dyn->mdc44 = Id_d;
-    dyn->mdc46 = Id_g;
+    dyn->mdc44 = vm * Id_d;
+    dyn->mdc46 = vm * Id_g;
     dyn->mdc48 = z0;
-    dyn->mdc47 = Id_d + Id_g;
+    dyn->mdc47 = vm * (Id_d + Id_g);
 
-    dyn->mdc58 = Ib_d;
-    dyn->mdc59 = Ib_g;
+    dyn->mdc58 = vm * Ib_d;
+    dyn->mdc59 = vm * Ib_g;
     dyn->mdc61 = z0;
-    dyn->mdc60 = -(Ib_d + Ib_g);
+    dyn->mdc60 = -vm * (Ib_d + Ib_g);
 
-    dyn->mdc51 = Id_d + Ib_d;
-    dyn->mdc52 = -(Id_g + Ib_g);
+    dyn->mdc51 = vm * (Id_d + Ib_d);
+    dyn->mdc52 = -vm * (Id_g + Ib_g);
     dyn->mdc55 = z0;
-    dyn->mdc53 = Id_d + Id_g + Ib_d + Ib_g;
+    dyn->mdc53 = vm * (Id_d + Id_g + Ib_d + Ib_g);
 
     v8d rhsd = vm_type * (Id_d * vds + Id_g * vgs - Id);
     v8d rhsb = vm_type * (Ib_d * vds + Ib_g * vgs - Ib);
