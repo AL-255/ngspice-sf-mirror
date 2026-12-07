@@ -6075,19 +6075,25 @@ static void klu_jit_scan_and_scale_units_rel_avx512
             __m512d diff = _mm512_abs_pd (_mm512_sub_pd (cd, od)) ;
             __m512d thr  = _mm512_mul_pd (_mm512_abs_pd (od), vrel) ;
             unsigned int sig = neq & (~(unsigned int) _mm512_cmp_pd_mask (diff, thr, _CMP_LE_OQ) & 0xFFu) ;
-            while (sig)
+            if (sig)
             {
-                int lane = __builtin_ctz (sig) ;
-                sig &= sig - 1u ;
-                int idx = p + lane ;
-                double c = Az [idx] ;
-                az_prev [idx] = c ;
-                double sv = (has_scale || is_fp32) ? (c * az_scale [idx]) : c ;
-                if (is_fp32) az_scaled_f32 [idx] = (float) sv ;
-                else         az_scaled [idx]     = sv ;
-                uint16_t u = umap [idx] ;
-                if (u < KLU_JIT_MAX_UNITS)
-                    dw [u >> 6] |= (1ULL << (u & 63)) ;
+                __mmask8 msig = (__mmask8) sig ;
+                _mm512_mask_storeu_epi64 ((void *) (prev_u64 + p), msig, cur) ;
+                __m512d svd = (has_scale || is_fp32)
+                    ? _mm512_mul_pd (cd, _mm512_loadu_pd (az_scale + p))
+                    : cd ;
+                if (is_fp32)
+                    _mm256_mask_storeu_ps (az_scaled_f32 + p, msig, _mm512_cvtpd_ps (svd)) ;
+                else
+                    _mm512_mask_storeu_pd (az_scaled + p, msig, svd) ;
+                while (sig)
+                {
+                    int lane = __builtin_ctz (sig) ;
+                    sig &= sig - 1u ;
+                    uint16_t u = umap [p + lane] ;
+                    if (u < KLU_JIT_MAX_UNITS)
+                        dw [u >> 6] |= (1ULL << (u & 63)) ;
+                }
             }
         }
     }

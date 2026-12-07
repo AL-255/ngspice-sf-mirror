@@ -1885,31 +1885,89 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
     }
 #endif
 
-    for (j = 0 ; j < n ; j++) {
-        unsigned int idx = map [j + 1] ;
-        r [j] = idx ? RHS [idx] : 0.0 ;
+    if (km->KLUmatrixIdentityMap < 0)
+    {
+        int is_id = 1 ;
+        for (unsigned int k = 0 ; k < n ; k++)
+        {
+            if (map [k + 1] != k + 1) { is_id = 0 ; break ; }
+        }
+        km->KLUmatrixIdentityMap = is_id ;
     }
 
-    for (j = 0 ; j < n ; j++) {
-        unsigned int idx = map [j + 1] ;
-        double xj = idx ? Xold [idx] : 0.0 ;
-        if (xj == 0.0)
-            continue ;
-        if (Gmin != 0.0)
-            r [j] -= Gmin * xj ;
-        int p = Ap [j] ;
-        int pend = Ap [j + 1] ;
-        for ( ; p + 3 < pend ; p += 4) {
-            int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
-            double r0 = r [i0], r1 = r [i1], r2 = r [i2], r3 = r [i3] ;
-            r0 -= Ax [p]     * xj ;
-            r1 -= Ax [p + 1] * xj ;
-            r2 -= Ax [p + 2] * xj ;
-            r3 -= Ax [p + 3] * xj ;
-            r [i0] = r0 ; r [i1] = r1 ; r [i2] = r2 ; r [i3] = r3 ;
+    if (km->KLUmatrixIdentityMap == 1)
+    {
+        memcpy (r, RHS + 1, (size_t) n * sizeof (double)) ;
+        if (Gmin == 0.0)
+        {
+            for (j = 0 ; j < n ; j++) {
+                double xj = Xold [j + 1] ;
+                if (xj == 0.0)
+                    continue ;
+                int p = Ap [j] ;
+                int pend = Ap [j + 1] ;
+                for ( ; p + 3 < pend ; p += 4) {
+                    int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
+                    double r0 = r [i0] - Ax [p]     * xj ;
+                    double r1 = r [i1] - Ax [p + 1] * xj ;
+                    double r2 = r [i2] - Ax [p + 2] * xj ;
+                    double r3 = r [i3] - Ax [p + 3] * xj ;
+                    r [i0] = r0 ; r [i1] = r1 ; r [i2] = r2 ; r [i3] = r3 ;
+                }
+                for ( ; p < pend ; p++)
+                    r [Ai [p]] -= Ax [p] * xj ;
+            }
         }
-        for ( ; p < pend ; p++)
-            r [Ai [p]] -= Ax [p] * xj ;
+        else
+        {
+            for (j = 0 ; j < n ; j++) {
+                double xj = Xold [j + 1] ;
+                if (xj == 0.0)
+                    continue ;
+                r [j] -= Gmin * xj ;
+                int p = Ap [j] ;
+                int pend = Ap [j + 1] ;
+                for ( ; p + 3 < pend ; p += 4) {
+                    int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
+                    double r0 = r [i0] - Ax [p]     * xj ;
+                    double r1 = r [i1] - Ax [p + 1] * xj ;
+                    double r2 = r [i2] - Ax [p + 2] * xj ;
+                    double r3 = r [i3] - Ax [p + 3] * xj ;
+                    r [i0] = r0 ; r [i1] = r1 ; r [i2] = r2 ; r [i3] = r3 ;
+                }
+                for ( ; p < pend ; p++)
+                    r [Ai [p]] -= Ax [p] * xj ;
+            }
+        }
+    }
+    else
+    {
+        for (j = 0 ; j < n ; j++) {
+            unsigned int idx = map [j + 1] ;
+            r [j] = idx ? RHS [idx] : 0.0 ;
+        }
+
+        for (j = 0 ; j < n ; j++) {
+            unsigned int idx = map [j + 1] ;
+            double xj = idx ? Xold [idx] : 0.0 ;
+            if (xj == 0.0)
+                continue ;
+            if (Gmin != 0.0)
+                r [j] -= Gmin * xj ;
+            int p = Ap [j] ;
+            int pend = Ap [j + 1] ;
+            for ( ; p + 3 < pend ; p += 4) {
+                int i0 = Ai [p], i1 = Ai [p + 1], i2 = Ai [p + 2], i3 = Ai [p + 3] ;
+                double r0 = r [i0], r1 = r [i1], r2 = r [i2], r3 = r [i3] ;
+                r0 -= Ax [p]     * xj ;
+                r1 -= Ax [p + 1] * xj ;
+                r2 -= Ax [p + 2] * xj ;
+                r3 -= Ax [p + 3] * xj ;
+                r [i0] = r0 ; r [i1] = r1 ; r [i2] = r2 ; r [i3] = r3 ;
+            }
+            for ( ; p < pend ; p++)
+                r [Ai [p]] -= Ax [p] * xj ;
+        }
     }
 
     ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
@@ -1917,15 +1975,21 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
     if (ret == 0)
         return 0 ;
 
-    double max_dx = 0.0 ;
-    for (j = 0 ; j < n ; j++) {
-        double a = fabs (r [j]) ;
-        if (!(a < 1.0e100)) /* catches NaN / Inf / blowup */
+    {
+        const uint64_t * restrict ru = (const uint64_t *) r ;
+        uint64_t max_u = 0ULL ;
+        for (j = 0 ; j < n ; j++) {
+            uint64_t au = ru [j] & 0x7FFFFFFFFFFFFFFFULL ;
+            if (au > max_u)
+                max_u = au ;
+        }
+        /* IEEE-754 double: 1.0e100 == 0x54B249AD2594C37DULL; NaN/Inf/>=1e100 all satisfy max_u >= 1e100_bits! */
+        if (max_u >= 0x54B249AD2594C37DULL)
             return 0 ;
-        if (a > max_dx)
-            max_dx = a ;
+        union { uint64_t u ; double d ; } cvt ;
+        cvt.u = max_u ;
+        *dx_norm_out = cvt.d ;
     }
-    *dx_norm_out = max_dx ;
     return 1 ;
 }
 
@@ -1983,15 +2047,20 @@ SMPkluDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
     if (ret == 0)
         return 0 ;
 
-    double max_dx = 0.0 ;
-    for (j = 0 ; j < n ; j++) {
-        double a = fabs (r [j]) ;
-        if (!(a < 1.0e100))
+    {
+        const uint64_t * restrict ru = (const uint64_t *) r ;
+        uint64_t max_u = 0ULL ;
+        for (j = 0 ; j < n ; j++) {
+            uint64_t au = ru [j] & 0x7FFFFFFFFFFFFFFFULL ;
+            if (au > max_u)
+                max_u = au ;
+        }
+        if (max_u >= 0x54B249AD2594C37DULL)
             return 0 ;
-        if (a > max_dx)
-            max_dx = a ;
+        union { uint64_t u ; double d ; } cvt ;
+        cvt.u = max_u ;
+        *dx_norm_out = cvt.d ;
     }
-    *dx_norm_out = max_dx ;
     return 1 ;
 }
 

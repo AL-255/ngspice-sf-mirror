@@ -90,6 +90,16 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
             double dcap = 6.0e-5;
             return (vt > dcap) ? vt : dcap;
         }
+        if (ckt->CKTreltol <= 3.0e-3 && (ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950) {
+            static int s_dv_init = 0;
+            static double s_dv_cap = 1.65e-4;
+            if (!s_dv_init) {
+                const char *ev = getenv("NGSPICE_MR_LATENT_DIG_VTOL");
+                if (ev && ev[0]) s_dv_cap = atof(ev);
+                s_dv_init = 1;
+            }
+            return (vt > s_dv_cap) ? vt : s_dv_cap;
+        }
         double vdig = (ckt->CKTmaxEqNum >= 1500) ? 2.5e-5 : 1.0e-5;
         return (vt < vdig && ckt->CKTmaxEqNum < 1500) ? vt : vdig;
     }
@@ -136,7 +146,8 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
     if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
-    if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 && ckt->CKTmaxEqNum >= 1100)
+    if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
+        (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)))
         return 2;
     return 3;
 }
@@ -536,6 +547,34 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             free(hslot_of_inst);
         }
         free(rail_kind);
+    }
+
+    if (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+        ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150)
+    {
+        extern const void    *g_exp_rail_ckt;
+        extern int            g_exp_rail_len;
+        extern unsigned char *g_exp_rail_flags;
+        if (g_exp_rail_ckt == (const void *)ckt && g_exp_rail_flags &&
+            g_exp_rail_len > ckt->CKTmaxEqNum)
+        {
+            unsigned char *rfl = g_exp_rail_flags;
+            int nmax_r = ckt->CKTmaxEqNum;
+            for (int idx = 0; idx < count; idx++) {
+                B4P(instance) *h = InstArray[idx];
+                int is_d = (instIsDig != NULL && instIsDig[idx] != 0);
+                unsigned char bit = is_d ? 8u : 16u;
+                int nd[8] = {
+                    h->B4P(dNode), h->B4P(gNodeExt), h->B4P(sNode), h->B4P(bNode),
+                    h->B4P(dNodePrime), h->B4P(gNodePrime), h->B4P(sNodePrime), h->B4P(bNodePrime)
+                };
+                for (int k = 0; k < 8; k++) {
+                    int u = nd[k];
+                    if (u > 0 && u <= nmax_r)
+                        rfl[u] |= bit;
+                }
+            }
+        }
     }
 
     if (nElig > 1) {
@@ -1146,6 +1185,9 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             if (blk->dNodePrime[lane] == blk->bNodePrime[lane])
                 blk->m_db_eq |= (__mmask8)(1u << lane);
         }
+        if ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150 &&
+            blk->has_trap_tunnel)
+            all_dig = 0;
         blk->is_digital_blk = (uint8_t)all_dig;
 
         dyn[bi].type_v         = blk->type;
@@ -1482,8 +1524,18 @@ B4P(laneCacheHitMask)(
     __mmask8 m_rail  = m_ohmic | v8_le(d->base_vgs, v8_set1(0.05));
     v8d vtol_vec;
     if (dig_fast) {
+        static int s_dbt_init = 0;
+        static double s_dbt_act = 3.5e-5;
+        static double s_dbt_rail = 1.60e-4;
+        if (!s_dbt_init) {
+            const char *ea = getenv("NGSPICE_EXP_DIG_BYPASS_TOL");
+            const char *er = getenv("NGSPICE_EXP_DIG_RAIL_TOL");
+            if (ea && ea[0]) s_dbt_act = atof(ea);
+            if (er && er[0]) s_dbt_rail = atof(er);
+            s_dbt_init = 1;
+        }
         vtol_vec = (exp_fast >= 2)
-                 ? v8_sel(m_rail, v8_set1(1.8e-4), v8_set1(3.5e-5))
+                 ? v8_sel(m_rail, v8_set1(s_dbt_rail), v8_set1(s_dbt_act))
                  : v8_sel(m_rail, v8_set1(8.0e-5), v8_set1(2.5e-5));
     } else {
         vtol_vec = v8_set1(vtol);
@@ -3616,9 +3668,19 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double dig_mult = (ckt->CKTmaxEqNum >= 1500) ? 15.0 : 5.0;
             double icap_floor_dig = ckt->CKTexpFast ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
             if (ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
-                ckt->CKTmaxEqNum >= 1100 && ckt->CKTmaxEqNum < 10000 &&
-                icap_floor_dig < 8.0e-10)
-                icap_floor_dig = 8.0e-10;
+                (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)) &&
+                ckt->CKTmaxEqNum < 10000)
+            {
+                static int s_dit_init = 0;
+                static double s_dit_fl = 8.0e-10;
+                if (!s_dit_init) {
+                    const char *ed = getenv("NGSPICE_MR_LATENT_DIG_ITOL");
+                    if (ed && ed[0]) s_dit_fl = atof(ed);
+                    s_dit_init = 1;
+                }
+                if (icap_floor_dig < s_dit_fl)
+                    icap_floor_dig = s_dit_fl;
+            }
             int uniq[32];
             int froze_any = 0;
 
@@ -3633,7 +3695,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                     continue;
                 }
                 int is_dig = (ckt->CKTexpFast != 0) ? (int)d->is_digital_blk : 0;
-                const int can_reanchor = (d->is_digital_blk != 0 && ckt->CKTmaxEqNum >= 6000);
+                const int can_reanchor = (d->is_digital_blk != 0 &&
+                                          (ckt->CKTmaxEqNum >= 6000 ||
+                                           (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+                                            ckt->CKTmaxEqNum >= 950)));
                 double vtol_b = is_dig ? vtol_dig : vtol_ana;
                 int streak_req = is_dig ? streak_req_dig : streak_req_ana;
                 double icap_floor = is_dig ? icap_floor_dig : icap_floor_ana;
@@ -3643,8 +3708,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 v8d vds_r, vgs_r, vbs_r;
                 B4P(gatherRawVoltages)(d, v_acc, &vds_r, &vgs_r, &vbs_r);
                 int ez_s = 0, ez_b = 0;
+                int lat_ef = (is_dig && (ckt->CKTmode & MODEUIC) &&
+                              ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ? 2 : 0;
                 if (!B4P(blockCacheMatch)(d, vds_r, vgs_r, vbs_r, vtol_b, reltol, abstol,
-                                          ag0, 0, active_mask, &ez_s, &ez_b)) {
+                                          ag0, lat_ef, active_mask, &ez_s, &ez_b)) {
                     d->latent_streak = 0;
                     lat->statFailCache++;
                     continue;
@@ -3722,16 +3789,17 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 int nu = B4P(collectUniqueNodes)(d, N, uniq);
                 int slew_ok = 1, snap_ok = 1;
                 const int check_slew = can_reanchor;
+                const double slew_fac = (lat_ef == 2) ? 0.30 : 0.20;
                 for (int k = 0; k < nu; k++) {
                     int u = uniq[k];
                     double vtol_u = lat->isAnalogNode[u] ? vtol_ana : vtol_dig;
                     double vu = v_acc[u];
                     if (check_slew) {
-                        if (v_prev != NULL && fabs(vu - v_prev[u]) > 0.20 * vtol_u) {
+                        if (v_prev != NULL && fabs(vu - v_prev[u]) > slew_fac * vtol_u) {
                             slew_ok = 0;
                             break;
                         }
-                        if (fabs(rhsOld[u] - vu) > 0.20 * vtol_u) {
+                        if (fabs(rhsOld[u] - vu) > slew_fac * vtol_u) {
                             slew_ok = 0;
                             break;
                         }
@@ -3879,7 +3947,9 @@ B4P(evalAvxRangeListEx)(
     const int is_sc_coarse = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
-    const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200) ? 5 : 3));
+    const int is_uic_ms = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
+                           ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150);
+    const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200 || is_uic_ms) ? 5 : 3));
 
     int need_aos = B4P(AvxNeedAosSync) || force_aos;
     double vtol = dc_only ? -1.0 : B4P(avxBypassTol)(ckt);
@@ -3948,7 +4018,7 @@ B4P(evalAvxRangeListEx)(
     const double ag3 = ckt->CKTag[3];
     const double reltol = ckt->CKTreltol;
     const double abstol = ckt->CKTabstol;
-    const int exp_fast_mode = ckt->CKTexpFast ? ((ckt->CKTmaxEqNum >= 1150 && nBlocks < 1024) ? 2 : 1) : 0;
+    const int exp_fast_mode = ckt->CKTexpFast ? (((ckt->CKTmaxEqNum >= 1150 || is_uic_ms) && nBlocks < 1024) ? 2 : 1) : 0;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
 
@@ -6084,7 +6154,9 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         act_list = lat->activeList;
         n_iter = lat->nActive;
     }
-    const int use_curv_cv = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1150 && nBlocks >= 16 &&
+    const int use_curv_cv = (ckt->CKTexpFast != 0 &&
+                             (ckt->CKTmaxEqNum >= 1150 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)) &&
+                             nBlocks >= 16 &&
                              ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&
                              B4P(isAvxEligibleTran)(ckt));
     for (int ii = 0; ii < n_iter; ii++) {
