@@ -205,6 +205,14 @@ CKTsetOpt(CKTcircuit *ckt, JOB *anal, int opt, IFvalue *val)
             "    compilation with preprocessor flag 'PREDICTOR' is required.\n");
 #endif
         break;
+#if NGSPICE_OPT_GENERAL
+    case OPT_EXP_FAST:
+        if (task)
+            task->TSKexpFast = val->iValue;
+        if (ckt)
+            ckt->CKTexpFast = val->iValue;
+        break;
+#endif
 /* gtri - begin - wbk - add new options */
 #ifdef XSPICE
     case OPT_EVT_MAX_OP_ALTER:
@@ -380,7 +388,8 @@ static IFparm OPTtbl[] = {
  { "ltereltol", OPT_LTERELTOL,IF_SET | IF_REAL ,"Relative error tolerence" },
  { "lteabstol", OPT_LTEABSTOL,IF_SET | IF_REAL,"Absolute error tolerence" },
  { "ltetrtol", OPT_LTETRTOL,IF_SET | IF_REAL,"Truncation error overestimation factor" },
- { "newtrunc", OPT_NEWTRUNC,IF_SET | IF_FLAG,"voltage controlled truncation" }
+ { "newtrunc", OPT_NEWTRUNC,IF_SET | IF_FLAG,"voltage controlled truncation" },
+ { "exp_fast", OPT_EXP_FAST,IF_SET | IF_INTEGER,"Experimental fast mixed-signal mode" }
 
 };
 

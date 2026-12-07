@@ -86,6 +86,9 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
         tsk->TSKlteAbstol       = def->TSKlteAbstol;
         tsk->TSKlteTrtol       = def->TSKlteTrtol;
         tsk->TSKnewtrunc       = def->TSKnewtrunc;
+#if NGSPICE_OPT_GENERAL
+        tsk->TSKexpFast        = def->TSKexpFast;
+#endif
     } else {
 #endif /*CDHW*/
 
@@ -142,6 +145,9 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
 #ifdef KLU
         tsk->TSKkluMODE         = CKTkluOFF;
         tsk->TSKkluMemGrowFactor = 1.2 ;
+#endif
+#if NGSPICE_OPT_GENERAL
+        tsk->TSKexpFast         = 0;
 #endif
 
 #if (1) /*CDHW*/

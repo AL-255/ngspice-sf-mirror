@@ -165,6 +165,60 @@ ta_sol_save(CKTcircuit *ckt, const double *sol, double dt_accepted)
 }
 
 static int
+ta_is_cmos_rc_circuit(CKTcircuit *ckt)
+{
+    if (!ckt || ckt->CKTsenInfo != NULL)
+        return 0;
+#ifdef XSPICE
+    if (ckt->evt && ckt->evt->counts.num_insts > 0)
+        return 0;
+#endif
+    int has_mos = 0;
+    for (int di = 0; di < DEVmaxnum; di++) {
+        if (!DEVices[di] || !ckt->CKThead[di])
+            continue;
+        const char *nm = DEVices[di]->DEVpublic.name;
+        if (!nm)
+            return 0;
+        if (strncmp(nm, "BSIM4", 5) == 0 || strncmp(nm, "BSIM3", 5) == 0) {
+            has_mos = 1;
+            continue;
+        }
+        if (strcmp(nm, "Resistor") == 0 ||
+            strcmp(nm, "Capacitor") == 0 ||
+            strcmp(nm, "Diode") == 0 ||
+            strcmp(nm, "Vsource") == 0 ||
+            strcmp(nm, "Isource") == 0 ||
+            strcmp(nm, "ASRC") == 0 ||
+            strcmp(nm, "VCVS") == 0 ||
+            strcmp(nm, "VCCS") == 0 ||
+            strcmp(nm, "CCCS") == 0 ||
+            strcmp(nm, "CCVS") == 0)
+            continue;
+        /* Reject inductive, transmission-line, switch, BJT, or other stateful devices */
+        return 0;
+    }
+    return has_mos;
+}
+
+static int
+ta_is_exp_fast(const CKTcircuit *ckt)
+{
+    if (ckt && ckt->CKTexpFast > 0)
+        return ckt->CKTexpFast;
+    const char *e = getenv("NGSPICE_EXP_FAST");
+    if (e && e[0] != '\0' && e[0] != '0')
+        return atoi(e);
+    int iv = 0;
+    if (cp_getvar("exp_fast", CP_NUM, &iv, 0) && iv > 0)
+        return iv;
+    bool bv = FALSE;
+    if (cp_getvar("exp_fast", CP_BOOL, &bv, 0) && bv)
+        return 1;
+    return 0;
+}
+
+static int
 ta_vsrc_rail_bounds(CKTcircuit *ckt, const double *x0, int size,
                     double *lo_out, double *hi_out)
 {
@@ -243,6 +297,115 @@ ta_pred_apply(CKTcircuit *ckt, int pred_mode)
 
     const double * restrict x1 = ckt->CKTtaSol[1];
     const double r1 = h / h1;
+
+    /* Dedicated CMOS inductor-free rail- & inflection-bounded 2nd-order predictor (pred_mode == 5) */
+    if (pred_mode == 5) {
+        double rail_lo = 0.0, rail_hi = 0.0;
+        const int has_rails = ta_vsrc_rail_bounds(ckt, x0, size, &rail_lo, &rail_hi);
+        const double v_span = has_rails ? (rail_hi - rail_lo) : 1.8;
+        const double dx_cap = (0.25 * v_span > 0.35) ? (0.25 * v_span) : 0.35;
+        const double margin = 0.08 * v_span; /* < 0.15V on 1.8V: prevents spurious pnjlim diode forward-bias */
+        const double tol_in = 0.02 * v_span;
+
+        if (ckt->CKTtaSolCount == 2 || ckt->CKTorder == 1 || h2 <= 0.0 || r1 > 2.0) {
+            const double r_eff = (r1 > 1.5) ? 1.5 : r1;
+#ifdef USE_OMP
+            #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
+            for (int k = 1; k <= size; k++) {
+                if (isFast && !isFast[k]) {
+                    pred[k] = rhsOld[k] = x0[k];
+                    continue;
+                }
+                double d0 = x0[k] - x1[k];
+                if (d0 == 0.0) {
+                    pred[k] = rhsOld[k] = x0[k];
+                    continue;
+                }
+                double dx = r_eff * d0;
+                if (isVolt[k]) {
+                    if (dx > dx_cap) dx = dx_cap;
+                    else if (dx < -dx_cap) dx = -dx_cap;
+                }
+                double v = x0[k] + dx;
+                if (has_rails && isVolt[k]) {
+                    if (x0[k] >= rail_lo - tol_in && x1[k] >= rail_lo - tol_in && v < rail_lo - margin)
+                        v = rail_lo - margin;
+                    if (x0[k] <= rail_hi + tol_in && x1[k] <= rail_hi + tol_in && v > rail_hi + margin)
+                        v = rail_hi + margin;
+                }
+                pred[k] = v;
+                rhsOld[k] = v;
+            }
+            return;
+        }
+
+        const double * restrict x2_m5 = ckt->CKTtaSol[2];
+        const double inv_h1_m5 = 1.0 / h1;
+        const double inv_h2_m5 = 1.0 / h2;
+        const double c_quad_m5 = h * (h + h1) / (h1 + h2);
+        const double r_entry_m5 = (r1 > 1.0) ? 0.5 : (0.5 * r1);
+#ifdef USE_OMP
+        #pragma omp parallel for schedule(static) num_threads(eff) if(par)
+#endif
+        for (int k = 1; k <= size; k++) {
+            if (isFast && !isFast[k]) {
+                pred[k] = rhsOld[k] = x0[k];
+                continue;
+            }
+            double d0 = x0[k] - x1[k];
+            double d1 = x1[k] - x2_m5[k];
+            if (d0 == 0.0 && d1 == 0.0) {
+                pred[k] = rhsOld[k] = x0[k];
+                continue;
+            }
+            double s0 = d0 * inv_h1_m5;
+            double s1 = d1 * inv_h2_m5;
+            double dx_lin = h * s0;
+            double dx;
+            if (s0 * s1 > 0.0) {
+                double dx_q = dx_lin + c_quad_m5 * (s0 - s1);
+                double as0 = fabs(s0), as1 = fabs(s1);
+                if (as0 >= as1) {
+                    double lim = 1.5 * fabs(dx_lin);
+                    dx = (fabs(dx_q) > lim) ? (1.5 * dx_lin) : dx_q;
+                } else if (as0 < 0.25 * as1) {
+                    if (dx_q * dx_lin < 0.0)
+                        dx = 0.0;
+                    else if (fabs(dx_q) > fabs(dx_lin))
+                        dx = dx_lin;
+                    else
+                        dx = dx_q;
+                } else {
+                    if (dx_lin > 0.0) {
+                        double lo = -0.25 * dx_lin;
+                        dx = (dx_q < lo) ? lo : ((dx_q > dx_lin) ? dx_lin : dx_q);
+                    } else {
+                        double hi = -0.25 * dx_lin;
+                        dx = (dx_q > hi) ? hi : ((dx_q < dx_lin) ? dx_lin : dx_q);
+                    }
+                }
+            } else if (s1 == 0.0) {
+                dx = r_entry_m5 * d0;
+            } else {
+                dx = 0.25 * dx_lin;
+            }
+            if (isVolt[k]) {
+                if (dx > dx_cap) dx = dx_cap;
+                else if (dx < -dx_cap) dx = -dx_cap;
+            }
+            double v = x0[k] + dx;
+            if (has_rails && isVolt[k]) {
+                if (x0[k] >= rail_lo - tol_in && x1[k] >= rail_lo - tol_in && v < rail_lo - margin)
+                    v = rail_lo - margin;
+                if (x0[k] <= rail_hi + tol_in && x1[k] <= rail_hi + tol_in && v > rail_hi + margin)
+                    v = rail_hi + margin;
+            }
+            pred[k] = v;
+            rhsOld[k] = v;
+        }
+        return;
+    }
 
     /* Dedicated MODEUIC rail-box + diode-safe slope-limited predictor (pred_mode == 4) */
     if (pred_mode == 4) {
@@ -1502,15 +1665,30 @@ DCtran(CKTcircuit *ckt,
     double newdelta;
     double *temp;
 #if NGSPICE_OPT_GENERAL
-    int ta_pred_mode = ta_get_env_int("NGSPICE_TA_PRED", 0);
+    int ta_pred_mode = ta_get_env_int("NGSPICE_TA_PRED", -1);
     int ta_ctrl_mode = ta_get_env_int("NGSPICE_TA_CTRL", 0);
     int ta_pi_mode   = ta_get_env_int("NGSPICE_TA_PI", ta_ctrl_mode ? 2 : 0);
     double ta_db_hi  = ta_get_env_double("NGSPICE_TA_DB", ta_ctrl_mode ? 1.35 : 0.0);
     if (ta_db_hi > 0.0 && ta_db_hi <= 1.0)
         ta_db_hi = 1.35; /* NGSPICE_TA_DB=1 -> default 1.35 */
     int ta_nl_mode   = ta_get_env_int("NGSPICE_TA_NL", ta_ctrl_mode ? 1 : 0);
-    int ta_bkpt_mode = ta_get_env_int("NGSPICE_TA_BKPT", 0);
+    int ta_bkpt_mode = ta_get_env_int("NGSPICE_TA_BKPT", -1);
     int ta_ord3_mode = ta_get_env_int("NGSPICE_TA_ORD3", 0);
+    int zr_ctrl_en   = !ta_get_env_int("NGSPICE_NO_ZR_CTRL", 0);
+    int zr_active    = 0;
+    int zr_vlsi      = 0;
+    int zr_hold_steps = 0;
+    int cf_wake_cooldown = 0;
+    int is_exp_fast  = ta_is_exp_fast(ckt);
+    int exp_quiet_streak = 0;
+    int exp_smooth_streak = 0;
+    double exp_quiet_time = 0.0;
+    double base_max_step = ckt->CKTmaxStep;
+    double eff_max_step  = ckt->CKTmaxStep;
+    double cached_vspan  = 1.8;
+    int cached_vspan_valid = 0;
+    ckt->CKTzrMaxGrow = 2.0;
+    ckt->CKTzrTrtolScale = 1.0;
     int ta_eff_maxord = ckt->CKTmaxOrder;
     /* PI / deadband / NL / breakpoint / order-3 state */
     int ta_pi_valid = 0;
@@ -1536,6 +1714,17 @@ DCtran(CKTcircuit *ckt,
     double super_lte_acc = ta_get_env_double("NGSPICE_SUPER_LTE_ACC", 0.82);
     int tran_trace = ta_get_env_int("NGSPICE_TRAN_TRACE", 0);
     int trace_rej_cnt = 0;
+    int diag_rej = ta_get_env_int("NGSPICE_DIAG_REJ", 0);
+    long d_rej_nc = 0, d_it_nc = 0, d_rej_nc_o1 = 0, d_rej_nc_o2 = 0;
+    long d_rej_nc_bk0 = 0, d_rej_nc_bk13 = 0, d_rej_nc_mid = 0;
+    long d_rej_lte = 0, d_it_lte = 0, d_rej_lte_o1 = 0, d_rej_lte_o2 = 0;
+    long d_rej_lte_bk0 = 0, d_rej_lte_bk13 = 0, d_rej_lte_mid = 0;
+    long d_lte_r85 = 0, d_lte_r75 = 0, d_lte_r50 = 0, d_lte_r25 = 0, d_lte_r00 = 0;
+    long d_rej_cf_nc = 0, d_it_cf_nc = 0, d_rej_cf_wake = 0, d_it_cf_wake = 0, d_rej_cf_lte = 0, d_it_cf_lte = 0;
+    long d_acc_maxdt = 0, d_acc_quiet2x = 0, d_ord_promo_calls = 0, d_ord_promo_ok = 0;
+    long d_acc_b12 = 0, d_it_b12 = 0, d_acc_b34 = 0, d_it_b34 = 0, d_acc_b58 = 0, d_it_b58 = 0;
+    long d_acc_b920 = 0, d_it_b920 = 0, d_acc_bgt20 = 0, d_it_bgt20 = 0;
+    int d_sample_cnt = 0;
     /* Optional binary transient checkpoint / resume state */
     const char *ckpt_in_env  = getenv("NGSPICE_TRAN_CKPT_IN");
     const char *ckpt_out_env = getenv("NGSPICE_TRAN_CKPT_OUT");
@@ -1868,6 +2057,19 @@ DCtran(CKTcircuit *ckt,
             }
             if (super_cts_ctrl > 0 && mat_sz_init >= 100000)
                 super_cts_active = 1;
+            if (zr_ctrl_en && !uic_large_stabilize && !super_cts_active && ta_is_cmos_rc_circuit(ckt)) {
+                zr_active = 1;
+                zr_vlsi   = (mat_sz_init >= 20000);
+                if (ta_pred_mode < 0)
+                    ta_pred_mode = (ckt->CKTreltol <= 2.0e-3) ? 5 : 0;
+                if (ta_bkpt_mode < 0)
+                    ta_bkpt_mode = 0;
+            } else {
+                if (ta_pred_mode < 0) ta_pred_mode = 0;
+                if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
+            }
+            base_max_step = ckt->CKTmaxStep;
+            eff_max_step  = base_max_step;
         }
 #endif
 
@@ -1883,6 +2085,17 @@ DCtran(CKTcircuit *ckt,
 #if NGSPICE_OPT_GENERAL
         if (super_cts_ctrl > 0 && SMPmatSize(ckt->CKTmatrix) >= 100000)
             super_cts_active = 1;
+        if (zr_ctrl_en && !uic_large_stabilize && !super_cts_active && ta_is_cmos_rc_circuit(ckt)) {
+            zr_active = 1;
+            zr_vlsi   = (SMPmatSize(ckt->CKTmatrix) >= 20000);
+            if (ta_pred_mode < 0) ta_pred_mode = (ckt->CKTreltol <= 2.0e-3) ? 5 : 0;
+            if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
+        } else {
+            if (ta_pred_mode < 0) ta_pred_mode = 0;
+            if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
+        }
+        base_max_step = ckt->CKTmaxStep;
+        eff_max_step  = base_max_step;
 #endif
         if(ckt->CKTminBreak == 0)
             ckt->CKTminBreak = ckt->CKTmaxStep * 5e-5;
@@ -1970,10 +2183,20 @@ DCtran(CKTcircuit *ckt,
     }
 #endif
 #if NGSPICE_OPT_GENERAL
-    if (ta_pred_mode > 0 || uic_large_stabilize || super_cts_active) {
+    if (ta_pred_mode > 0 || uic_large_stabilize || super_cts_active || zr_active || is_exp_fast) {
         const double *acc_sol = (ckt->CKTtime == 0.0 || ckt->CKTmrSubActive) ? ckt->CKTrhsOld : ckt->CKTrhs;
         ta_sol_save(ckt, acc_sol, (ckt->CKTtime == 0.0) ? 0.0 : olddelta);
+        if (!cached_vspan_valid && ckt->CKTtaSol[0]) {
+            double rlo = 0.0, rhi = 0.0;
+            if (ta_vsrc_rail_bounds(ckt, ckt->CKTtaSol[0], SMPmatSize(ckt->CKTmatrix), &rlo, &rhi))
+                cached_vspan = rhi - rlo;
+            cached_vspan_valid = 1;
+        }
     }
+    if (zr_hold_steps > 0 && ckt->CKTtime > 0.0)
+        zr_hold_steps--;
+    if (cf_wake_cooldown > 0 && ckt->CKTtime > 0.0)
+        cf_wake_cooldown--;
     if (uic_hold_steps > 0 && ckt->CKTtime > 0.0)
         uic_hold_steps--;
     if (uic_nc_cooldown > 0 && ckt->CKTtime > 0.0)
@@ -2041,6 +2264,33 @@ DCtran(CKTcircuit *ckt,
             fprintf(stdout, "\nNote: Autostop after %e s, all measurement conditions are fulfilled.\n", ckt->CKTtime);
 
         /* Final return from tran upon success */
+#if NGSPICE_OPT_GENERAL
+        if (diag_rej) {
+            fprintf(stdout,
+                    "[DIAG_REJ] acc=%d rej=%d tot_it=%d | "
+                    "NC=%ld(it=%ld,o1=%ld,o2=%ld,bk0=%ld,bk13=%ld,mid=%ld) | "
+                    "LTE=%ld(it=%ld,o1=%ld,o2=%ld,bk0=%ld,bk13=%ld,mid=%ld; r85=%ld,r75=%ld,r50=%ld,r25=%ld,r00=%ld) | "
+                    "CF(nc=%ld/%ld,wake=%ld/%ld,lte=%ld/%ld; full=%llu,micro=%llu,bursts=%llu,avgF=%.1f) | "
+                    "ACC(maxdt=%ld,quiet2x=%ld,promo=%ld/%ld; b1_2=%ld/%ld,b3_4=%ld/%ld,b5_8=%ld/%ld,b9_20=%ld/%ld,bgt20=%ld/%ld)\n",
+                    ckt->CKTstat->STATaccepted, ckt->CKTstat->STATrejected, ckt->CKTstat->STATnumIter,
+                    d_rej_nc, d_it_nc, d_rej_nc_o1, d_rej_nc_o2, d_rej_nc_bk0, d_rej_nc_bk13, d_rej_nc_mid,
+                    d_rej_lte, d_it_lte, d_rej_lte_o1, d_rej_lte_o2, d_rej_lte_bk0, d_rej_lte_bk13, d_rej_lte_mid,
+                    d_lte_r85, d_lte_r75, d_lte_r50, d_lte_r25, d_lte_r00,
+                    d_rej_cf_nc, d_it_cf_nc, d_rej_cf_wake, d_it_cf_wake, d_rej_cf_lte, d_it_cf_lte,
+#if defined(KLU)
+                    cf.stat_full_acc, cf.stat_micro_acc, cf.stat_bursts,
+                    cf.stat_bursts ? ((double)cf.stat_nf_sum / (double)cf.stat_bursts) : 0.0,
+#else
+                    0ULL, 0ULL, 0ULL, 0.0,
+#endif
+                    d_acc_maxdt, d_acc_quiet2x, d_ord_promo_ok, d_ord_promo_calls,
+                    d_acc_b12, d_it_b12, d_acc_b34, d_it_b34, d_acc_b58, d_it_b58,
+                    d_acc_b920, d_it_b920, d_acc_bgt20, d_it_bgt20);
+            extern void CKTtruncDiagDump(void);
+            CKTtruncDiagDump();
+            fflush(stdout);
+        }
+#endif
 #if defined(KLU) && NGSPICE_OPT_GENERAL
         mr_cf_cleanup(&cf, ckt);
 #endif
@@ -2146,7 +2396,11 @@ resume:
         SetAnalyse( "tran", (int)((ckt->CKTtime * 1000.) / ckt->CKTfinalTime + 0.5));
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    ckt->CKTdelta = MIN(ckt->CKTdelta, eff_max_step);
+#else
     ckt->CKTdelta = MIN(ckt->CKTdelta,ckt->CKTmaxStep);
+#endif
 
 #ifdef XSPICE
     /* Cut integration order if first timepoint after breakpoint */
@@ -2158,6 +2412,10 @@ resume:
         ta_pi_valid = 0;
         ta_steps_since_bkpt = 0;
         ta_steps_at_ord = 0;
+        exp_quiet_streak = 0;
+        exp_smooth_streak = 0;
+        exp_quiet_time = 0.0;
+        eff_max_step = base_max_step;
 #endif
     }
 #endif
@@ -2176,6 +2434,11 @@ resume:
         ta_just_rejected = 0;
         ta_steps_since_bkpt = 0;
         ta_steps_at_ord = 0;
+        exp_quiet_streak = 0;
+        exp_smooth_streak = 0;
+        exp_quiet_time = 0.0;
+        eff_max_step = base_max_step;
+        ckt->CKTdelta = MIN(ckt->CKTdelta, base_max_step);
 #endif
 #ifdef STEPDEBUG
         if( (ckt->CKTdelta > .1*ckt->CKTsaveDelta) ||
@@ -2419,7 +2682,7 @@ resume:
             cf.stat_full_acc++;
             ckt->CKTmrSubNeedSync = 0;
             if (!firsttime && ckt->CKTstat->STATaccepted >= 5 &&
-                ckt->CKTorder >= 2 && !at_or_hit_brk)
+                ckt->CKTorder >= 2 && !at_or_hit_brk && cf_wake_cooldown == 0)
             {
                 unsigned char * restrict is_f = ckt->CKTmrIsFast;
                 const unsigned char * restrict rail = cf.is_rail;
@@ -2531,7 +2794,7 @@ resume:
 #endif /* PREDICTOR */
 #if NGSPICE_OPT_GENERAL
         if (ta_pred_mode > 0 && (ckt->CKTmode & MODEINITPRED)) {
-            ta_pred_apply(ckt, ta_pred_mode);
+            ta_pred_apply(ckt, (zr_hold_steps > 0) ? 0 : ta_pred_mode);
             ckt->CKTtaPredActive = 1;
         } else if (uic_large_stabilize && (ckt->CKTmode & MODEINITPRED) && ckt->CKTtaSol[0]) {
             /* Prevent DEVpred from linearly extrapolating 2*3.3V - 0V = 6.6V
@@ -2575,8 +2838,12 @@ resume:
         }
 #endif
         /* Central solver step */
+#if NGSPICE_OPT_GENERAL
+        int d_it_before = ckt->CKTstat->STATnumIter;
+#endif
         converged = NIiter(ckt,ckt->CKTtranMaxIter);
 #if NGSPICE_OPT_GENERAL
+        int d_step_it = ckt->CKTstat->STATnumIter - d_it_before;
         ckt->CKTtaPredActive = 0;
 #endif
 
@@ -2628,8 +2895,11 @@ resume:
             if (cf.enabled && ckt->CKTmrSubActive) {
                 /* Micro-step failed convergence: immediately abort burst and retry
                  * as a full-circuit macro-sync step at the SAME delta & order! */
+                if (diag_rej) { d_rej_cf_nc++; d_it_cf_nc += d_step_it; }
                 mr_cf_exit_burst(ckt);
                 cf.stat_fallback_exits++;
+                if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
+                    cf_wake_cooldown = zr_vlsi ? 4 : 3;
                 ckt->CKTtime = ckt->CKTtime - ckt->CKTdelta;
                 ckt->CKTstat->STATrejected ++;
                 memcpy(ckt->CKTrhsOld, ckt->CKTmrVprev1, (size_t)cf.n_rhs * sizeof(double));
@@ -2643,6 +2913,24 @@ resume:
             redostep = 1;
 #endif
 #if NGSPICE_OPT_GENERAL
+            if (diag_rej) {
+                d_rej_nc++;
+                d_it_nc += d_step_it;
+                if (ckt->CKTorder == 1) d_rej_nc_o1++; else d_rej_nc_o2++;
+                if (ta_steps_since_bkpt == 0) d_rej_nc_bk0++;
+                else if (ta_steps_since_bkpt <= 3) d_rej_nc_bk13++;
+                else d_rej_nc_mid++;
+                if (d_sample_cnt < 24) {
+                    int tn = ckt->CKTtroubleNode;
+                    const char *tnm = (tn > 0) ? CKTnodName(ckt, tn) : "-";
+                    const char *enm = (ckt->CKTtroubleElt && ckt->CKTtroubleElt->GENname)
+                                      ? ckt->CKTtroubleElt->GENname : "-";
+                    fprintf(stdout, "[DIAG_SAMPLE] NC  t=%.6e dt=%.3e it=%d ord=%d bk=%d node=%s elt=%s\n",
+                            ckt->CKTtime, olddelta, d_step_it, ckt->CKTorder, ta_steps_since_bkpt,
+                            tnm ? tnm : "?", enm);
+                    d_sample_cnt++;
+                }
+            }
             if (tran_trace > 0 && trace_rej_cnt < 80) {
                 int tn = ckt->CKTtroubleNode;
                 const char *tnm = (tn > 0) ? CKTnodName(ckt, tn) : "-";
@@ -2669,11 +2957,18 @@ resume:
                         memcpy(ckt->CKTstate0, uic_init_state1,
                                (size_t)ckt->CKTnumStates * sizeof(double));
                 }
+            } else if (zr_active || ta_pred_mode > 0) {
+                /* Restore clean converged solution into CKTrhsOld so failed NR garbage never poisons retry! */
+                ta_copy_sol_to_rhsold(ckt);
+                zr_hold_steps = 1;
             }
+            exp_quiet_streak = 0;
+            exp_smooth_streak = 0;
+            eff_max_step = base_max_step;
             ta_pi_valid = 0;
             ta_just_rejected = 1;
             ta_steps_at_ord = 0;
-            if (!uic_large_stabilize && ta_nl_mode > 0 && ta_consec_noncon == 0 && !firsttime) {
+            if (!uic_large_stabilize && (ta_nl_mode > 0 || zr_active) && ta_consec_noncon == 0 && !firsttime) {
                 ckt->CKTdelta *= 0.25;
                 if (ckt->CKTorder > 2)
                     ckt->CKTorder = 2;
@@ -2729,8 +3024,11 @@ resume:
                 /* Pre-accept boundary guard: a fast boundary node moved > v_wake.
                  * Reject this micro-step BEFORE acceptance and re-solve the exact
                  * same timestep on the full circuit for zero phase/propagation lag. */
+                if (diag_rej) { d_rej_cf_wake++; d_it_cf_wake += d_step_it; }
                 mr_cf_exit_burst(ckt);
                 cf.stat_wake_exits++;
+                if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
+                    cf_wake_cooldown = zr_vlsi ? 4 : 3;
                 ckt->CKTtime = ckt->CKTtime - ckt->CKTdelta;
                 ckt->CKTstat->STATrejected ++;
                 memcpy(ckt->CKTrhsOld, ckt->CKTmrVprev1, (size_t)cf.n_rhs * sizeof(double));
@@ -2839,6 +3137,21 @@ resume:
 #endif
             }
             newdelta = ckt->CKTdelta;
+#if NGSPICE_OPT_GENERAL
+            {
+                int q_min_st = zr_vlsi ? 9 : 14;
+                double q_min_tm = zr_vlsi ? 1.6e-9 : 2.5e-9;
+                int quiet_ok = (is_exp_fast && exp_quiet_streak >= q_min_st &&
+                                exp_quiet_time >= q_min_tm && d_step_it <= 3 && !ta_just_rejected);
+                /* Only relax trtol after >= 30 ns unbroken quiescence (past any <28 ns ADC track window!),
+                 * or on settled VLSI digital plateaus (zr_vlsi) */
+                int post_track_hold = (quiet_ok && (zr_vlsi || exp_quiet_time >= 30.0e-9));
+                int sub_smooth = (is_exp_fast && base_max_step < 1.0e-10 &&
+                                  exp_smooth_streak >= 1 && d_step_it <= 3 && !ta_just_rejected);
+                ckt->CKTzrMaxGrow = post_track_hold ? 6.0 : (quiet_ok ? 3.8 : (sub_smooth ? 4.5 : 2.0));
+                ckt->CKTzrTrtolScale = post_track_hold ? 4.0 : 1.0;
+            }
+#endif
             /* Scan through all devices, estimate the truncation error,
                and reduce the time step, if necessary.*/
             error = CKTtrunc(ckt,&newdelta);
@@ -2847,7 +3160,18 @@ resume:
                 return(error);
             }
 #if NGSPICE_OPT_GENERAL
-            if (newdelta > (super_cts_active && ckt->CKTmaxStep >= 2.0e-10 ? super_lte_acc : 0.9) * ckt->CKTdelta) {
+            double lte_acc_ratio = 0.9;
+            if (super_cts_active && ckt->CKTmaxStep >= 2.0e-10)
+                lte_acc_ratio = super_lte_acc;
+            else if (zr_vlsi)
+                lte_acc_ratio = 0.80;
+            else if (is_exp_fast && base_max_step < 1.0e-10 && ckt->CKTreltol <= 2.0e-3)
+                lte_acc_ratio = 0.78;
+            else if (is_exp_fast && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3)
+                lte_acc_ratio = 0.78;
+            else if (zr_active && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3 && base_max_step >= 1.0e-10)
+                lte_acc_ratio = 0.85;
+            if (newdelta > lte_acc_ratio * ckt->CKTdelta) {
 #else
             if (newdelta > .9 * ckt->CKTdelta) {
 #endif
@@ -2887,6 +3211,9 @@ resume:
                     {
                         newdelta = ckt->CKTdelta;
                         ckt->CKTorder = 2;
+#if NGSPICE_OPT_GENERAL
+                        if (diag_rej) d_ord_promo_calls++;
+#endif
                         error = CKTtrunc(ckt, &newdelta);
                         if (error) {
                             UPDATE_STATS(DOING_TRAN);
@@ -2897,6 +3224,7 @@ resume:
                         }
 #if NGSPICE_OPT_GENERAL
                         else {
+                            if (diag_rej) d_ord_promo_ok++;
                             ta_pi_valid = 0;
                             ta_steps_at_ord = 0;
                         }
@@ -2947,6 +3275,17 @@ resume:
 #endif
                 /* time point OK  - 630 */
 #if NGSPICE_OPT_GENERAL
+                if (diag_rej) {
+                    if (ckt->CKTdelta >= 0.999 * ckt->CKTmaxStep) {
+                        d_acc_maxdt++;
+                        if (newdelta >= 1.99 * ckt->CKTdelta) d_acc_quiet2x++;
+                    }
+                    if (d_step_it <= 2) { d_acc_b12++; d_it_b12 += d_step_it; }
+                    else if (d_step_it <= 4) { d_acc_b34++; d_it_b34 += d_step_it; }
+                    else if (d_step_it <= 8) { d_acc_b58++; d_it_b58 += d_step_it; }
+                    else if (d_step_it <= 20) { d_acc_b920++; d_it_b920 += d_step_it; }
+                    else { d_acc_bgt20++; d_it_bgt20 += d_step_it; }
+                }
                 if (ta_pi_mode > 0 || ta_db_hi > 1.0 || ta_nl_mode > 0) {
                     double h_cur = ckt->CKTdelta;
                     double rho_raw = (h_cur > 0.0) ? (newdelta / h_cur) : 1.0;
@@ -3064,6 +3403,90 @@ resume:
                         }
                     }
                     ckt->CKTdelta = prop_d;
+                } else if (zr_active) {
+                    double h_cur = ckt->CKTdelta;
+                    double rho_raw = (h_cur > 0.0) ? (newdelta / h_cur) : 1.0;
+                    double prop_d = newdelta;
+
+                    /* Measure voltage activity in exp_fast mode */
+                    double step_dv_max = 0.0;
+                    int active_cnt = 0;
+                    if (is_exp_fast && base_max_step > 0.0) {
+                        int q_min_st = zr_vlsi ? 9 : 14;
+                        double q_min_tm = zr_vlsi ? 1.6e-9 : 2.5e-9;
+                        ta_measure_step_activity(ckt, 0.04 * cached_vspan, &step_dv_max, &active_cnt);
+                        double t_span = ckt->CKTfinalTime - ckt->CKTinitTime;
+                        double abs_cap = zr_vlsi
+                            ? ((t_span > 0.0) ? MIN(t_span / 24.0, 25.0 * base_max_step) : (25.0 * base_max_step))
+                            : ((t_span > 0.0) ? (t_span / 65.0) : (80.0 * base_max_step));
+                        if (d_step_it <= 3 && step_dv_max <= 0.008 * cached_vspan && rho_raw >= 1.80) {
+                            if (exp_quiet_streak < 128) exp_quiet_streak++;
+                            if (exp_smooth_streak < 128) exp_smooth_streak++;
+                            exp_quiet_time += h_cur;
+                        } else if (d_step_it <= 4 && step_dv_max <= 0.18 * cached_vspan && rho_raw >= 1.25) {
+                            exp_quiet_streak = 0;
+                            exp_quiet_time = 0.0;
+                            if (exp_smooth_streak < 128) exp_smooth_streak++;
+                        } else {
+                            exp_quiet_streak = 0;
+                            exp_quiet_time = 0.0;
+                            exp_smooth_streak = 0;
+                        }
+
+                        if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm) {
+                            /* Two-stage quiescence relaxation:
+                             * - Stage 1 (< 30 ns): gentle <= 15x ramp preserves sub-LSB sampling accuracy across <28 ns track windows!
+                             * - Stage 2 (>= 30 ns, or settled VLSI digital core): fast up-to-80x jump across dead hold plateaus! */
+                            double mult;
+                            if (zr_vlsi || exp_quiet_time >= 30.0e-9) {
+                                mult = 20.0 + 20.0 * (double)(exp_quiet_streak - q_min_st + 1);
+                                if (mult > 80.0) mult = 80.0;
+                            } else {
+                                mult = 3.0 + 4.0 * (double)(exp_quiet_streak - q_min_st + 1);
+                                if (mult > 15.0) mult = 15.0;
+                            }
+                            eff_max_step = MIN(mult * base_max_step, abs_cap);
+                        } else if (base_max_step < 1.0e-10 && exp_smooth_streak >= 1) {
+                            /* Sub-100 ps oversampled tstep (e.g. 50 ps ti12): relax up to 750 ps (LTE-bounded!) */
+                            double mult = 4.0 + 3.5 * (double)exp_smooth_streak;
+                            double cap_sub = MIN(15.0 * base_max_step, 7.5e-10);
+                            eff_max_step = MIN(mult * base_max_step, MIN(cap_sub, abs_cap));
+                        } else {
+                            /* Active switching at >= 100 ps (Ring VCO, active SAR bit trials): exact base_max_step! */
+                            eff_max_step = base_max_step;
+                        }
+                        if (eff_max_step < base_max_step)
+                            eff_max_step = base_max_step;
+                    } else {
+                        eff_max_step = base_max_step;
+                    }
+
+                    if (zr_vlsi) {
+                        /* Large digital VLSI (N >= 20k): prevent 16..22-iter post-rejection sawtooth
+                         * and stabilize active-wave ag0 for KLU LU reuse */
+                        if (ta_just_rejected && prop_d > h_cur)
+                            prop_d = h_cur;
+                        if (d_step_it >= 16) {
+                            double cap_i = 0.85 * h_cur;
+                            if (prop_d > cap_i) prop_d = cap_i;
+                        } else if (d_step_it >= 10) {
+                            if (prop_d > h_cur) prop_d = h_cur;
+                        } else if (d_step_it >= 4 && prop_d >= 0.92 * h_cur && prop_d <= 1.25 * h_cur &&
+                                   h_cur < 0.99 * eff_max_step) {
+                            prop_d = h_cur;
+                        }
+                    } else if (d_step_it >= 25) {
+                        /* Extreme Newton-overload guard ONLY (prevents 100-iter non-convergence blowups) */
+                        double cap_i = 0.75 * h_cur;
+                        if (prop_d > cap_i) prop_d = cap_i;
+                    }
+
+                    ta_just_rejected = 0;
+                    ta_rho_prev = (rho_raw < 0.2) ? 0.2 : ((rho_raw > 2.5) ? 2.5 : rho_raw);
+                    ta_pi_valid = 1;
+
+                    ta_h_ratio_prev = (h_cur > 0.0) ? (prop_d / h_cur) : 1.0;
+                    ckt->CKTdelta = prop_d;
                 } else {
                     ckt->CKTdelta = newdelta;
                 }
@@ -3118,10 +3541,13 @@ resume:
                 - redo the time
                 - apply the new (reduced) delta */
 #if defined(KLU) && NGSPICE_OPT_GENERAL
-                if (cf.enabled && ckt->CKTmrSubActive && newdelta <= 0.35 * ckt->CKTdelta) {
+                int was_cf_sub = (cf.enabled && ckt->CKTmrSubActive);
+                if (was_cf_sub && newdelta <= 0.35 * ckt->CKTdelta) {
                     /* Sharp local truncation cut during micro-burst: fall back to full step */
                     mr_cf_exit_burst(ckt);
                     cf.stat_fallback_exits++;
+                    if (is_exp_fast || ckt->CKTreltol <= 2.0e-3)
+                        cf_wake_cooldown = zr_vlsi ? 4 : 3;
                     memcpy(ckt->CKTrhsOld, ckt->CKTmrVprev1, (size_t)cf.n_rhs * sizeof(double));
                 }
 #endif
@@ -3132,6 +3558,28 @@ resume:
                 redostep = 1;
 #endif
 #if NGSPICE_OPT_GENERAL
+                if (diag_rej) {
+#if defined(KLU)
+                    if (was_cf_sub) { d_rej_cf_lte++; d_it_cf_lte += d_step_it; }
+#endif
+                    d_rej_lte++;
+                    d_it_lte += d_step_it;
+                    if (ckt->CKTorder == 1) d_rej_lte_o1++; else d_rej_lte_o2++;
+                    if (ta_steps_since_bkpt == 0) d_rej_lte_bk0++;
+                    else if (ta_steps_since_bkpt <= 3) d_rej_lte_bk13++;
+                    else d_rej_lte_mid++;
+                    double rr = (olddelta > 0.0) ? (newdelta / olddelta) : 0.0;
+                    if (rr > 0.85) d_lte_r85++;
+                    else if (rr > 0.75) d_lte_r75++;
+                    else if (rr > 0.50) d_lte_r50++;
+                    else if (rr > 0.25) d_lte_r25++;
+                    else d_lte_r00++;
+                    if (d_sample_cnt < 24) {
+                        fprintf(stdout, "[DIAG_SAMPLE] LTE t=%.6e dt=%.3e new_dt=%.3e(r=%.3f) it=%d ord=%d bk=%d\n",
+                                ckt->CKTtime, olddelta, newdelta, rr, d_step_it, ckt->CKTorder, ta_steps_since_bkpt);
+                        d_sample_cnt++;
+                    }
+                }
                 if (tran_trace > 0 && trace_rej_cnt < 80) {
                     fprintf(stderr,
                             "[TRACE_REJ_LTE] acc=%d rej=%d t=%.6e dt=%.3e new_dt=%.3e ord=%d\n",
@@ -3140,7 +3588,7 @@ resume:
                     fflush(stderr);
                     trace_rej_cnt++;
                 }
-                if (uic_large_stabilize) {
+                if (uic_large_stabilize || zr_active || ta_pred_mode > 0) {
                     ta_copy_sol_to_rhsold(ckt);
                 }
                 if (super_cts_active && super_cts_dt > 0.0 &&
@@ -3150,6 +3598,10 @@ resume:
                     if (newdelta > super_cts_dt)
                         newdelta = super_cts_dt;
                 }
+                exp_quiet_streak = 0;
+                exp_smooth_streak = 0;
+                exp_quiet_time = 0.0;
+                eff_max_step = base_max_step;
                 ta_pi_valid = 0;
                 ta_just_rejected = 1;
                 ta_steps_at_ord = 0;

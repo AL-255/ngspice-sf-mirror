@@ -2729,9 +2729,32 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
 }
 
 /*
- * 8-wide AVX-512 truncation error over AvxBlocks (zero AoS chase!).
- * Handles ord == 1 and ord == 2 when CKTterrCacheValid is set.
- * Returns -1 if not applicable (caller falls back to scalar), 0 if handled.
+ * Fast 8-lane load from scattered device state offsets without Zen 4/5 microcoded vgatherdpd.
+ */
+static inline v8d
+B4P(load_state_v8)(const double * restrict s, const int * restrict st, int qo, int nact)
+{
+    __attribute__((aligned(64))) double tmp[8];
+    if (__builtin_expect(nact == 8, 1)) {
+        tmp[0] = s[st[0] + qo];
+        tmp[1] = s[st[1] + qo];
+        tmp[2] = s[st[2] + qo];
+        tmp[3] = s[st[3] + qo];
+        tmp[4] = s[st[4] + qo];
+        tmp[5] = s[st[5] + qo];
+        tmp[6] = s[st[6] + qo];
+        tmp[7] = s[st[7] + qo];
+    } else {
+        for (int l = 0; l < 8; l++)
+            tmp[l] = (l < nact) ? s[st[l] + qo] : 0.0;
+    }
+    return v8_load(tmp);
+}
+
+/*
+ * 8-wide AVX-512 truncation error over AvxBlocks (zero AoS chase + exact d0_min early exit +
+ * microcode-free 4-pipe load + deferred c0/c1 load!).
+ * Handles ord == 1..3 when CKTterrCacheValid is set.
  */
 static inline double
 B4P(terrBlock8)(
@@ -2745,143 +2768,361 @@ B4P(terrBlock8)(
     v8d v_abstol, v8d v_reltol, v8d v_relInvD, v8d v_chgtol,
     v8d v_trtol, v8d v_tfac,
     v8d v_w0, v8d v_w1, v8d v_w2, v8d v_w3, v8d v_w4,
+    double num_min_over_tfac,
     double cur)
 {
     int nact = dyn->n_active;
     __mmask8 active_mask = (__mmask8)((1u << nact) - 1u);
-    double aq0[3][8], aq1[3][8], aq2[3][8], aq3[3][8], aq4[3][8], ac0[3][8], ac1[3][8];
+    const int * restrict st = dyn->stateBase;
+    static const int q_offs[3] = { 11, 13, 15 };
 
-    if (ord == 3) {
-        for (int lane = 0; lane < nact; lane++) {
-            int st = dyn->stateBase[lane];
-            aq0[0][lane] = s0[st + 11]; ac0[0][lane] = s0[st + 12];
-            aq0[1][lane] = s0[st + 13]; ac0[1][lane] = s0[st + 14];
-            aq0[2][lane] = s0[st + 15]; ac0[2][lane] = s0[st + 16];
-            aq1[0][lane] = s1[st + 11]; ac1[0][lane] = s1[st + 12];
-            aq1[1][lane] = s1[st + 13]; ac1[1][lane] = s1[st + 14];
-            aq1[2][lane] = s1[st + 15]; ac1[2][lane] = s1[st + 16];
-            aq2[0][lane] = s2[st + 11];
-            aq2[1][lane] = s2[st + 13];
-            aq2[2][lane] = s2[st + 15];
-            aq3[0][lane] = s3[st + 11];
-            aq3[1][lane] = s3[st + 13];
-            aq3[2][lane] = s3[st + 15];
-            aq4[0][lane] = s4[st + 11];
-            aq4[1][lane] = s4[st + 13];
-            aq4[2][lane] = s4[st + 15];
-        }
-        for (int lane = nact; lane < 8; lane++) {
-            for (int c = 0; c < 3; c++) {
-                aq0[c][lane] = aq0[c][0]; ac0[c][lane] = ac0[c][0];
-                aq1[c][lane] = aq1[c][0]; ac1[c][lane] = ac1[c][0];
-                aq2[c][lane] = aq2[c][0]; aq3[c][lane] = aq3[c][0];
-                aq4[c][lane] = aq4[c][0];
-            }
-        }
+    if (ord == 2) {
+        double d0_min = (cur < 1e70) ? (num_min_over_tfac / (cur * cur)) : -1.0;
+        v8d v_d0_min = v8_set1(d0_min);
         for (int c = 0; c < 3; c++) {
-            v8d q0 = v8_load(aq0[c]), q1 = v8_load(aq1[c]);
-            v8d c0 = v8_abs(v8_load(ac0[c])), c1 = v8_abs(v8_load(ac1[c]));
+            int qo = q_offs[c];
+            v8d q0 = B4P(load_state_v8)(s0, st, qo, nact);
+            v8d q1 = B4P(load_state_v8)(s1, st, qo, nact);
+            v8d q2 = B4P(load_state_v8)(s2, st, qo, nact);
+            v8d q3 = B4P(load_state_v8)(s3, st, qo, nact);
+            v8d ad0 = v8_abs(v_w0 * q0 + v_w1 * q1 + v_w2 * q2 + v_w3 * q3);
+            /* Exact lower-bound check: if no lane's |d0| exceeds d0_min(cur), del < cur is impossible! */
+            if (cur < 1e70 && !(v8_gt(ad0, v_d0_min) & active_mask))
+                continue;
+            v8d c0 = v8_abs(B4P(load_state_v8)(s0, st, qo + 1, nact));
+            v8d c1 = v8_abs(B4P(load_state_v8)(s1, st, qo + 1, nact));
             v8d volttol = v_abstol + v_reltol * v8_max(c0, c1);
             v8d qmax = v8_max(v8_abs(q0), v8_abs(q1));
             v8d chargetol = v_relInvD * v8_max(qmax, v_chgtol);
             v8d tol = v8_max(volttol, chargetol);
-            v8d d0 = v_w0 * q0 + v_w1 * q1 + v_w2 * v8_load(aq2[c])
-                   + v_w3 * v8_load(aq3[c]) + v_w4 * v8_load(aq4[c]);
-            v8d den = v8_max(v_abstol, v_tfac * v8_abs(d0));
+            v8d den = v8_max(v_abstol, v_tfac * ad0);
             v8d num = v_trtol * tol;
-            if (cur >= 1e150 || (v8_lt(num, v8_set1(cur * cur * cur) * den) & active_mask)) {
+            __mmask8 m_beat = (cur >= 1e150) ? active_mask : (v8_lt(num, v8_set1(cur * cur) * den) & active_mask);
+            if (m_beat) {
+                double del[8];
+                v8_store(del, v8_sqrt(num / den));
+                unsigned int mb = (unsigned int)m_beat;
+                while (mb) {
+                    int lane = __builtin_ctz(mb);
+                    mb &= mb - 1u;
+                    if (del[lane] < cur)
+                        cur = del[lane];
+                }
+                d0_min = (cur < 1e70) ? (num_min_over_tfac / (cur * cur)) : -1.0;
+                v_d0_min = v8_set1(d0_min);
+            }
+        }
+    } else if (ord == 1) {
+        double d0_min = (cur < 1e70) ? (num_min_over_tfac / cur) : -1.0;
+        v8d v_d0_min = v8_set1(d0_min);
+        for (int c = 0; c < 3; c++) {
+            int qo = q_offs[c];
+            v8d q0 = B4P(load_state_v8)(s0, st, qo, nact);
+            v8d q1 = B4P(load_state_v8)(s1, st, qo, nact);
+            v8d q2 = B4P(load_state_v8)(s2, st, qo, nact);
+            v8d ad0 = v8_abs(v_w0 * q0 + v_w1 * q1 + v_w2 * q2);
+            if (cur < 1e70 && !(v8_gt(ad0, v_d0_min) & active_mask))
+                continue;
+            v8d c0 = v8_abs(B4P(load_state_v8)(s0, st, qo + 1, nact));
+            v8d c1 = v8_abs(B4P(load_state_v8)(s1, st, qo + 1, nact));
+            v8d volttol = v_abstol + v_reltol * v8_max(c0, c1);
+            v8d qmax = v8_max(v8_abs(q0), v8_abs(q1));
+            v8d chargetol = v_relInvD * v8_max(qmax, v_chgtol);
+            v8d tol = v8_max(volttol, chargetol);
+            v8d den = v8_max(v_abstol, v_tfac * ad0);
+            v8d num = v_trtol * tol;
+            __mmask8 m_beat = (cur >= 1e150) ? active_mask : (v8_lt(num, v8_set1(cur) * den) & active_mask);
+            if (m_beat) {
+                double del[8];
+                v8_store(del, num / den);
+                unsigned int mb = (unsigned int)m_beat;
+                while (mb) {
+                    int lane = __builtin_ctz(mb);
+                    mb &= mb - 1u;
+                    if (del[lane] < cur)
+                        cur = del[lane];
+                }
+                d0_min = (cur < 1e70) ? (num_min_over_tfac / cur) : -1.0;
+                v_d0_min = v8_set1(d0_min);
+            }
+        }
+    } else {
+        double d0_min = (cur < 1e70) ? (num_min_over_tfac / (cur * cur * cur)) : -1.0;
+        v8d v_d0_min = v8_set1(d0_min);
+        for (int c = 0; c < 3; c++) {
+            int qo = q_offs[c];
+            v8d q0 = B4P(load_state_v8)(s0, st, qo, nact);
+            v8d q1 = B4P(load_state_v8)(s1, st, qo, nact);
+            v8d q2 = B4P(load_state_v8)(s2, st, qo, nact);
+            v8d q3 = B4P(load_state_v8)(s3, st, qo, nact);
+            v8d q4 = B4P(load_state_v8)(s4, st, qo, nact);
+            v8d ad0 = v8_abs(v_w0 * q0 + v_w1 * q1 + v_w2 * q2 + v_w3 * q3 + v_w4 * q4);
+            if (cur < 1e70 && !(v8_gt(ad0, v_d0_min) & active_mask))
+                continue;
+            v8d c0 = v8_abs(B4P(load_state_v8)(s0, st, qo + 1, nact));
+            v8d c1 = v8_abs(B4P(load_state_v8)(s1, st, qo + 1, nact));
+            v8d volttol = v_abstol + v_reltol * v8_max(c0, c1);
+            v8d qmax = v8_max(v8_abs(q0), v8_abs(q1));
+            v8d chargetol = v_relInvD * v8_max(qmax, v_chgtol);
+            v8d tol = v8_max(volttol, chargetol);
+            v8d den = v8_max(v_abstol, v_tfac * ad0);
+            v8d num = v_trtol * tol;
+            __mmask8 m_beat = (cur >= 1e150) ? active_mask : (v8_lt(num, v8_set1(cur * cur * cur) * den) & active_mask);
+            if (m_beat) {
                 double ratio[8];
                 v8_store(ratio, num / den);
-                for (int lane = 0; lane < nact; lane++) {
+                unsigned int mb = (unsigned int)m_beat;
+                while (mb) {
+                    int lane = __builtin_ctz(mb);
+                    mb &= mb - 1u;
                     double del = cbrt(ratio[lane]);
                     if (del < cur)
                         cur = del;
                 }
-            }
-        }
-    } else if (ord == 2) {
-        for (int lane = 0; lane < nact; lane++) {
-            int st = dyn->stateBase[lane];
-            aq0[0][lane] = s0[st + 11]; ac0[0][lane] = s0[st + 12];
-            aq0[1][lane] = s0[st + 13]; ac0[1][lane] = s0[st + 14];
-            aq0[2][lane] = s0[st + 15]; ac0[2][lane] = s0[st + 16];
-            aq1[0][lane] = s1[st + 11]; ac1[0][lane] = s1[st + 12];
-            aq1[1][lane] = s1[st + 13]; ac1[1][lane] = s1[st + 14];
-            aq1[2][lane] = s1[st + 15]; ac1[2][lane] = s1[st + 16];
-            aq2[0][lane] = s2[st + 11];
-            aq2[1][lane] = s2[st + 13];
-            aq2[2][lane] = s2[st + 15];
-            aq3[0][lane] = s3[st + 11];
-            aq3[1][lane] = s3[st + 13];
-            aq3[2][lane] = s3[st + 15];
-        }
-        for (int lane = nact; lane < 8; lane++) {
-            for (int c = 0; c < 3; c++) {
-                aq0[c][lane] = aq0[c][0]; ac0[c][lane] = ac0[c][0];
-                aq1[c][lane] = aq1[c][0]; ac1[c][lane] = ac1[c][0];
-                aq2[c][lane] = aq2[c][0]; aq3[c][lane] = aq3[c][0];
-            }
-        }
-        for (int c = 0; c < 3; c++) {
-            v8d q0 = v8_load(aq0[c]), q1 = v8_load(aq1[c]);
-            v8d c0 = v8_abs(v8_load(ac0[c])), c1 = v8_abs(v8_load(ac1[c]));
-            v8d volttol = v_abstol + v_reltol * v8_max(c0, c1);
-            v8d qmax = v8_max(v8_abs(q0), v8_abs(q1));
-            v8d chargetol = v_relInvD * v8_max(qmax, v_chgtol);
-            v8d tol = v8_max(volttol, chargetol);
-            v8d d0 = v_w0 * q0 + v_w1 * q1 + v_w2 * v8_load(aq2[c]) + v_w3 * v8_load(aq3[c]);
-            v8d den = v8_max(v_abstol, v_tfac * v8_abs(d0));
-            v8d num = v_trtol * tol;
-            if (cur >= 1e150 || (v8_lt(num, v8_set1(cur * cur) * den) & active_mask)) {
-                double del[8];
-                v8_store(del, v8_sqrt(num / den));
-                for (int lane = 0; lane < nact; lane++) {
-                    if (del[lane] < cur)
-                        cur = del[lane];
-                }
-            }
-        }
-    } else {
-        for (int lane = 0; lane < nact; lane++) {
-            int st = dyn->stateBase[lane];
-            aq0[0][lane] = s0[st + 11]; ac0[0][lane] = s0[st + 12];
-            aq0[1][lane] = s0[st + 13]; ac0[1][lane] = s0[st + 14];
-            aq0[2][lane] = s0[st + 15]; ac0[2][lane] = s0[st + 16];
-            aq1[0][lane] = s1[st + 11]; ac1[0][lane] = s1[st + 12];
-            aq1[1][lane] = s1[st + 13]; ac1[1][lane] = s1[st + 14];
-            aq1[2][lane] = s1[st + 15]; ac1[2][lane] = s1[st + 16];
-            aq2[0][lane] = s2[st + 11];
-            aq2[1][lane] = s2[st + 13];
-            aq2[2][lane] = s2[st + 15];
-        }
-        for (int lane = nact; lane < 8; lane++) {
-            for (int c = 0; c < 3; c++) {
-                aq0[c][lane] = aq0[c][0]; ac0[c][lane] = ac0[c][0];
-                aq1[c][lane] = aq1[c][0]; ac1[c][lane] = ac1[c][0];
-                aq2[c][lane] = aq2[c][0];
-            }
-        }
-        for (int c = 0; c < 3; c++) {
-            v8d q0 = v8_load(aq0[c]), q1 = v8_load(aq1[c]);
-            v8d c0 = v8_abs(v8_load(ac0[c])), c1 = v8_abs(v8_load(ac1[c]));
-            v8d volttol = v_abstol + v_reltol * v8_max(c0, c1);
-            v8d qmax = v8_max(v8_abs(q0), v8_abs(q1));
-            v8d chargetol = v_relInvD * v8_max(qmax, v_chgtol);
-            v8d tol = v8_max(volttol, chargetol);
-            v8d d0 = v_w0 * q0 + v_w1 * q1 + v_w2 * v8_load(aq2[c]);
-            v8d den = v8_max(v_abstol, v_tfac * v8_abs(d0));
-            v8d num = v_trtol * tol;
-            if (cur >= 1e150 || (v8_lt(num, v8_set1(cur) * den) & active_mask)) {
-                double del[8];
-                v8_store(del, num / den);
-                for (int lane = 0; lane < nact; lane++) {
-                    if (del[lane] < cur)
-                        cur = del[lane];
-                }
+                d0_min = (cur < 1e70) ? (num_min_over_tfac / (cur * cur * cur)) : -1.0;
+                v_d0_min = v8_set1(d0_min);
             }
         }
     }
     return cur;
+}
+
+typedef struct {
+    const void *head;
+    const void *ckt;
+    const void *dyn;
+    int nBlocks;
+    int nNodes;
+    int cap_blks;
+    int cap_nodes;
+    int cap_edges;
+    int last_acc_step;
+    double last_vtol;
+    int anchor_ready;
+    double max_evicted_dqb;
+    int *node_ptr;
+    int *node_idx;
+    double *v_anchor;
+    int *eval_step;
+    double *dq_bound;
+    uint8_t *dq_dirty;
+    uint8_t *in_win;
+    int *win_blks;
+    int n_win;
+    uint32_t *seen_gen;
+    uint32_t gen;
+    int hot_bi[32];
+    int n_hot;
+    int hot_cursor;
+} B4P(TruncFrontier);
+
+static B4P(TruncFrontier) B4P(s_trunc_front)[4];
+
+#if defined(__GNUC__)
+__attribute__((destructor))
+static void
+B4P(free_trunc_frontiers)(void)
+{
+    for (int s = 0; s < 4; s++) {
+        free(B4P(s_trunc_front)[s].node_ptr);
+        free(B4P(s_trunc_front)[s].node_idx);
+        free(B4P(s_trunc_front)[s].v_anchor);
+        free(B4P(s_trunc_front)[s].eval_step);
+        free(B4P(s_trunc_front)[s].dq_bound);
+        free(B4P(s_trunc_front)[s].dq_dirty);
+        free(B4P(s_trunc_front)[s].in_win);
+        free(B4P(s_trunc_front)[s].win_blks);
+        free(B4P(s_trunc_front)[s].seen_gen);
+        memset(&B4P(s_trunc_front)[s], 0, sizeof(B4P(s_trunc_front)[s]));
+    }
+}
+#endif
+
+/*
+ * Exact IEEE-754 upper bound on |q_k - q_st| across all 3 charges & active lanes when a block's
+ * terminal nodal voltages stay within +-0.25*vtol of v_anchor (|dvds|,|dvgs|,|dvbs| <= vtol):
+ *   |q_k - q_st| <= 1.25 * (2*(|C_tg| + |C_td|) + |C_ts|) * vtol + 4e-15 * |q_st|
+ */
+static inline double
+B4P(block_dq_bound)(const BSIM4Avx512Dyn * restrict d, double vtol)
+{
+    int nact = d->n_active;
+    __mmask8 active_mask = (__mmask8)((1u << nact) - 1u);
+    v8d v_two = v8_set1(2.0);
+    v8d cg = v_two * (v8_abs(d->Cggb) + v8_abs(d->Cgdb)) + v8_abs(d->Cgsb);
+    v8d cd = v_two * (v8_abs(d->Cdgb) + v8_abs(d->Cddb)) + v8_abs(d->Cdsb);
+    v8d cb = v_two * (v8_abs(d->Cbgb) + v8_abs(d->Cbdb)) + v8_abs(d->Cbsb);
+    v8d cmax = v8_max(cg, v8_max(cd, cb));
+    v8d qabs = v8_max(v8_abs(d->qg_st), v8_max(v8_abs(d->qd_st), v8_abs(d->qb_st)));
+    v8d dqv  = cmax * v8_set1(1.25 * vtol) + qabs * v8_set1(4.0e-15);
+    return _mm512_mask_reduce_max_pd(active_mask, (__m512d)dqv);
+}
+
+static inline double
+B4P(compute_dq_skip_limit)(double minStep, int ord, double abstol,
+                           double num_min, double num_min_over_tfac, double w_l1)
+{
+    if (!(minStep > 0.0 && minStep < 1.0e70) || !(w_l1 > 0.0))
+        return -1.0;
+    double step_pow = (ord == 2) ? (minStep * minStep)
+                    : ((ord == 1) ? minStep : (minStep * minStep * minStep));
+    if (!(step_pow > 0.0) || abstol * step_pow >= num_min)
+        return -1.0;
+    return (num_min_over_tfac / step_pow) / w_l1;
+}
+
+static B4P(TruncFrontier) *
+B4P(get_trunc_frontier)(const B4P(model) *head, const CKTcircuit *ckt,
+                        const BSIM4Avx512Dyn *dyn, int nBlocks, double vtol)
+{
+    int N = ckt->CKTmaxEqNum;
+    if (N <= 1)
+        return NULL;
+    int slot = -1, victim = 0;
+    int acc = ckt->CKTstat->STATaccepted;
+    for (int s = 0; s < 4; s++) {
+        if (B4P(s_trunc_front)[s].head == (const void *)head) {
+            slot = s;
+            break;
+        }
+        if (B4P(s_trunc_front)[s].head == NULL)
+            victim = s;
+    }
+    if (slot < 0)
+        slot = victim;
+    B4P(TruncFrontier) *f = &B4P(s_trunc_front)[slot];
+
+    if (nBlocks > f->cap_blks) {
+        int nc = (nBlocks < 256) ? 256 : (nBlocks + (nBlocks >> 2));
+        int *ne      = (int *)realloc(f->eval_step, (size_t)nc * sizeof(int));
+        double *ndq  = (double *)realloc(f->dq_bound,  (size_t)nc * sizeof(double));
+        uint8_t *ndd = (uint8_t *)realloc(f->dq_dirty, (size_t)nc * sizeof(uint8_t));
+        uint8_t *niw = (uint8_t *)realloc(f->in_win,   (size_t)nc * sizeof(uint8_t));
+        int *nwb     = (int *)realloc(f->win_blks,  (size_t)nc * sizeof(int));
+        uint32_t *ng = (uint32_t *)realloc(f->seen_gen, (size_t)nc * sizeof(uint32_t));
+        if (!ne || !ndq || !ndd || !niw || !nwb || !ng) {
+            if (ne)  f->eval_step = ne;
+            if (ndq) f->dq_bound  = ndq;
+            if (ndd) f->dq_dirty  = ndd;
+            if (niw) f->in_win    = niw;
+            if (nwb) f->win_blks  = nwb;
+            if (ng)  f->seen_gen  = ng;
+            return NULL;
+        }
+        f->eval_step = ne;
+        f->dq_bound  = ndq;
+        f->dq_dirty  = ndd;
+        f->in_win    = niw;
+        f->win_blks  = nwb;
+        f->seen_gen  = ng;
+        memset(f->seen_gen, 0, (size_t)nc * sizeof(uint32_t));
+        f->gen = 1;
+        f->cap_blks = nc;
+        f->head = NULL;
+    }
+    if (N + 2 > f->cap_nodes) {
+        int nn = (N + 2 < 512) ? 512 : (N + 2 + (N >> 2));
+        int *np    = (int *)realloc(f->node_ptr, (size_t)nn * sizeof(int));
+        double *nv = (double *)realloc(f->v_anchor, (size_t)nn * sizeof(double));
+        if (!np || !nv) {
+            if (np) f->node_ptr = np;
+            if (nv) f->v_anchor = nv;
+            return NULL;
+        }
+        f->node_ptr = np;
+        f->v_anchor = nv;
+        f->cap_nodes = nn;
+        f->head = NULL;
+    }
+
+    int need_csr = (f->head != (const void *)head || f->ckt != (const void *)ckt ||
+                    f->dyn != (const void *)dyn || f->nBlocks != nBlocks || f->nNodes != N);
+    if (need_csr) {
+        memset(f->node_ptr, 0, (size_t)(N + 2) * sizeof(int));
+        int uniq[32];
+        for (int bi = 0; bi < nBlocks; bi++) {
+            int nu = 0, nact = dyn[bi].n_active;
+            for (int l = 0; l < nact; l++) {
+                int nd[4] = {
+                    dyn[bi].dNodePrime[l], dyn[bi].gNodePrime[l],
+                    dyn[bi].sNodePrime[l], dyn[bi].bNodePrime[l]
+                };
+                for (int t = 0; t < 4; t++) {
+                    int u = nd[t];
+                    if (u <= 0 || u >= N) continue;
+                    int dup = 0;
+                    for (int k = 0; k < nu; k++) {
+                        if (uniq[k] == u) { dup = 1; break; }
+                    }
+                    if (!dup) uniq[nu++] = u;
+                }
+            }
+            for (int k = 0; k < nu; k++)
+                f->node_ptr[uniq[k] + 1]++;
+        }
+        for (int u = 1; u <= N; u++)
+            f->node_ptr[u] += f->node_ptr[u - 1];
+        int total_edges = f->node_ptr[N];
+        if (total_edges + 1 > f->cap_edges) {
+            int ne = (total_edges < 1024) ? 1024 : (total_edges + 64);
+            int *nidx = (int *)realloc(f->node_idx, (size_t)ne * sizeof(int));
+            if (!nidx)
+                return NULL;
+            f->node_idx = nidx;
+            f->cap_edges = ne;
+        }
+        int *cur_p = (int *)malloc((size_t)(N + 2) * sizeof(int));
+        if (!cur_p)
+            return NULL;
+        memcpy(cur_p, f->node_ptr, (size_t)(N + 1) * sizeof(int));
+        for (int bi = 0; bi < nBlocks; bi++) {
+            int nu = 0, nact = dyn[bi].n_active;
+            for (int l = 0; l < nact; l++) {
+                int nd[4] = {
+                    dyn[bi].dNodePrime[l], dyn[bi].gNodePrime[l],
+                    dyn[bi].sNodePrime[l], dyn[bi].bNodePrime[l]
+                };
+                for (int t = 0; t < 4; t++) {
+                    int u = nd[t];
+                    if (u <= 0 || u >= N) continue;
+                    int dup = 0;
+                    for (int k = 0; k < nu; k++) {
+                        if (uniq[k] == u) { dup = 1; break; }
+                    }
+                    if (!dup) uniq[nu++] = u;
+                }
+            }
+            for (int k = 0; k < nu; k++) {
+                int u = uniq[k];
+                f->node_idx[cur_p[u]++] = bi;
+            }
+        }
+        free(cur_p);
+    }
+
+    /* NOTE: Never reset on CKTtime rollback after a rejected step! Reset ONLY on new analysis (acc == 0 or acc < last_acc_step). */
+    if (need_csr || f->last_vtol != vtol || acc == 0 || ckt->CKTtime == 0.0 || acc < f->last_acc_step) {
+        f->head = (const void *)head;
+        f->ckt  = (const void *)ckt;
+        f->dyn  = (const void *)dyn;
+        f->nBlocks = nBlocks;
+        f->nNodes  = N;
+        f->last_vtol = vtol;
+        f->anchor_ready = 0;
+        f->max_evicted_dqb = 0.0;
+        for (int i = 0; i < nBlocks; i++) {
+            f->eval_step[i] = 0;
+            f->dq_bound[i]  = 1.0e30;
+            f->dq_dirty[i]  = 1;
+            f->in_win[i]    = 1;
+            f->win_blks[i]  = i;
+        }
+        f->n_win = nBlocks;
+        f->n_hot = 0;
+        f->hot_cursor = 0;
+    }
+    f->last_acc_step = acc;
+    return f;
 }
 
 int
@@ -2913,6 +3154,14 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
     v8d v_w3      = v8_set1(ord >= 2 ? w[3] : 0.0);
     v8d v_w4      = v8_set1(ord >= 3 ? w[4] : 0.0);
 
+    double tol_min = MAX(ckt->CKTabstol, ckt->CKTterrReltolInvDelta * ckt->CKTchgtol);
+    double num_min = ckt->CKTtrtol * tol_min;
+    double num_min_over_tfac = (ckt->CKTterrFactor > 0.0)
+        ? (num_min / ckt->CKTterrFactor) : 0.0;
+    double w_l1 = fabs(w[0]) + fabs(w[1]) + fabs(w[2])
+                + ((ord >= 2) ? fabs(w[3]) : 0.0)
+                + ((ord >= 3) ? fabs(w[4]) : 0.0);
+
     static int mr_trunc_init = 0, mr_trunc_en = 1;
     if (!mr_trunc_init) {
         const char *no_v = getenv("NGSPICE_NO_MR_TRUNC");
@@ -2925,7 +3174,10 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
             mr_trunc_en = 1;
         mr_trunc_init = 1;
     }
-    int active_cutoff = mr_trunc_en ? (ckt->CKTstat->STATaccepted - (ord + 2)) : -1000000;
+    int cur_acc = ckt->CKTstat->STATaccepted;
+    int active_cutoff = mr_trunc_en ? (cur_acc - (ord + 2)) : -1000000;
+    double vtol = B4P(avxBypassTol)(ckt);
+    const int allow_vsig_skip = (mr_trunc_en && vtol > 0.0 && vtol <= 1.0e-4 && ckt->CKTrhsOld != NULL);
 
     double minStep = *timeStep;
 #ifdef USE_OMP
@@ -2938,7 +3190,8 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                 continue;
             minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
                                       v_abstol, v_reltol, v_relInvD, v_chgtol,
-                                      v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+                                      v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4,
+                                      num_min_over_tfac, minStep);
         }
     } else
 #endif
@@ -2946,20 +3199,201 @@ B4P(truncAvx)(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
         const BSIM4AvxLatentState *lat = (const BSIM4AvxLatentState *)head->B4P(AvxLatent);
         const int *act_list = NULL;
         int n_iter = nBlocks;
+        int sub_mode = 0;
         if (ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
             act_list = lat->cfFastList;
             n_iter = lat->cfNFast;
+            sub_mode = 1;
         } else if (lat && lat->nFrozen > 0) {
             act_list = lat->activeList;
             n_iter = lat->nActive;
         }
-        for (int ii = 0; ii < n_iter; ii++) {
-            int bi = act_list ? act_list[ii] : ii;
-            if (mr_trunc_en && dyn[bi].phys_valid && dyn[bi].last_active_step < active_cutoff)
-                continue;
-            minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
-                                      v_abstol, v_reltol, v_relInvD, v_chgtol,
-                                      v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4, minStep);
+
+        B4P(TruncFrontier) *front = (allow_vsig_skip && nBlocks >= 1024)
+            ? B4P(get_trunc_frontier)(head, ckt, dyn, nBlocks, vtol) : NULL;
+
+        if (front && cur_acc >= 4) {
+            uint32_t gen = ++front->gen;
+            if (gen == 0) {
+                memset(front->seen_gen, 0, (size_t)front->cap_blks * sizeof(uint32_t));
+                gen = ++front->gen;
+            }
+            uint32_t * restrict seen = front->seen_gen;
+            int * restrict estep     = front->eval_step;
+            double * restrict dqb    = front->dq_bound;
+            uint8_t * restrict dqd   = front->dq_dirty;
+            uint8_t * restrict iwin  = front->in_win;
+            int * restrict wblks     = front->win_blks;
+            const double * restrict vcur = ckt->CKTrhsOld;
+            double * restrict vanc       = front->v_anchor;
+            const int N = front->nNodes;
+
+            if (!front->anchor_ready) {
+                memcpy(vanc, vcur, (size_t)N * sizeof(double));
+                for (int bi = 0; bi < nBlocks; bi++) {
+                    estep[bi] = cur_acc;
+                    dqd[bi]   = 1;
+                    iwin[bi]  = 1;
+                    wblks[bi] = bi;
+                }
+                front->n_win = nBlocks;
+                front->max_evicted_dqb = 0.0;
+                front->anchor_ready = 1;
+            } else {
+                /* Unit-stride AVX-512 nodal activity scan over 1..N-1 (zero 4.8KB dyn[] TLB misses!) */
+                const double thr = 0.25 * vtol;
+                const __m512d v_thr = _mm512_set1_pd(thr);
+                const __m512i v_abs_mask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+                const int * restrict nptr = front->node_ptr;
+                const int * restrict nidx = front->node_idx;
+                int u = 1;
+                for (; u + 8 <= N; u += 8) {
+                    __m512d vc = _mm512_loadu_pd(vcur + u);
+                    __m512d va = _mm512_loadu_pd(vanc + u);
+                    __m512d dv = (__m512d)_mm512_and_epi64(_mm512_castpd_si512(_mm512_sub_pd(vc, va)), v_abs_mask);
+                    __mmask8 mv = _mm512_cmp_pd_mask(dv, v_thr, _CMP_GT_OQ);
+                    if (mv) {
+                        unsigned int m = (unsigned int)mv;
+                        while (m) {
+                            int lane = __builtin_ctz(m);
+                            m &= m - 1u;
+                            int nu = u + lane;
+                            vanc[nu] = vcur[nu];
+                            for (int p = nptr[nu]; p < nptr[nu + 1]; p++) {
+                                int bi = nidx[p];
+                                estep[bi] = cur_acc;
+                                dqd[bi] = 1;
+                                if (!iwin[bi]) {
+                                    iwin[bi] = 1;
+                                    wblks[front->n_win++] = bi;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (; u < N; u++) {
+                    if (fabs(vcur[u] - vanc[u]) > thr) {
+                        vanc[u] = vcur[u];
+                        for (int p = nptr[u]; p < nptr[u + 1]; p++) {
+                            int bi = nidx[p];
+                            estep[bi] = cur_acc;
+                            dqd[bi] = 1;
+                            if (!iwin[bi]) {
+                                iwin[bi] = 1;
+                                wblks[front->n_win++] = bi;
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Phase 1: Evaluate the <= 32 Hot-Limiter blocks FIRST to lower minStep immediately! */
+            if (!sub_mode && front->n_hot > 0) {
+                for (int hk = 0; hk < front->n_hot; hk++) {
+                    int bi = front->hot_bi[hk];
+                    if (bi < 0 || bi >= nBlocks) continue;
+                    seen[bi] = gen;
+                    if (dyn[bi].latent_frozen) continue;
+                    minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
+                                              v_abstol, v_reltol, v_relInvD, v_chgtol,
+                                              v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4,
+                                              num_min_over_tfac, minStep);
+                }
+            }
+
+            double dq_skip_limit = B4P(compute_dq_skip_limit)(minStep, ord, ckt->CKTabstol,
+                                                              num_min, num_min_over_tfac, w_l1);
+
+            /* If a steep step jump temporarily drops dq_skip_limit below max_evicted_dqb, re-verify all */
+            if (dq_skip_limit < front->max_evicted_dqb) {
+                for (int ii = 0; ii < n_iter; ii++) {
+                    int bi = act_list ? act_list[ii] : ii;
+                    if (seen[bi] == gen) continue;
+                    if (dyn[bi].latent_frozen) continue;
+                    double prev_min = minStep;
+                    minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
+                                              v_abstol, v_reltol, v_relInvD, v_chgtol,
+                                              v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4,
+                                              num_min_over_tfac, minStep);
+                    if (minStep < prev_min) {
+                        int dup = 0;
+                        for (int hk = 0; hk < front->n_hot; hk++) {
+                            if (front->hot_bi[hk] == bi) { dup = 1; break; }
+                        }
+                        if (!dup) {
+                            if (front->n_hot < 32) front->hot_bi[front->n_hot++] = bi;
+                            else { front->hot_bi[front->hot_cursor] = bi; front->hot_cursor = (front->hot_cursor + 1) & 31; }
+                        }
+                    }
+                }
+            } else if (sub_mode) {
+                /* Micro-step fast partition: O(1) skip using iwin[] without touching 4.8KB dyn[]! */
+                for (int ii = 0; ii < n_iter; ii++) {
+                    int bi = act_list[ii];
+                    if (!iwin[bi] && dqb[bi] <= dq_skip_limit) continue;
+                    if (dyn[bi].latent_frozen) continue;
+                    minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
+                                              v_abstol, v_reltol, v_relInvD, v_chgtol,
+                                              v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4,
+                                              num_min_over_tfac, minStep);
+                }
+            } else {
+                /* Phase 2: O(K) Active-Window scan + lazy eviction of aged-out stationary blocks */
+                int w_out = 0;
+                int n_win = front->n_win;
+                for (int wi = 0; wi < n_win; wi++) {
+                    int bi = wblks[wi];
+                    if (estep[bi] < active_cutoff) {
+                        if (dqd[bi]) {
+                            dqb[bi] = dyn[bi].phys_valid ? B4P(block_dq_bound)(&dyn[bi], vtol) : 1.0e30;
+                            dqd[bi] = 0;
+                        }
+                        /* Only evict normal <= 2 pF MOSFET blocks (dqb <= 5e-18) so a few giant
+                         * decoupling moscap blocks stay in win_blks without triggering full-array fallback! */
+                        if (dqb[bi] <= dq_skip_limit && dqb[bi] <= 5.0e-18) {
+                            iwin[bi] = 0;
+                            if (dqb[bi] > front->max_evicted_dqb)
+                                front->max_evicted_dqb = dqb[bi];
+                            continue;
+                        }
+                    }
+                    wblks[w_out++] = bi;
+                    if (seen[bi] == gen || dyn[bi].latent_frozen)
+                        continue;
+                    double prev_min = minStep;
+                    minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
+                                              v_abstol, v_reltol, v_relInvD, v_chgtol,
+                                              v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4,
+                                              num_min_over_tfac, minStep);
+                    if (minStep < prev_min) {
+                        dq_skip_limit = B4P(compute_dq_skip_limit)(minStep, ord, ckt->CKTabstol,
+                                                                   num_min, num_min_over_tfac, w_l1);
+                        int dup = 0;
+                        for (int hk = 0; hk < front->n_hot; hk++) {
+                            if (front->hot_bi[hk] == bi) { dup = 1; break; }
+                        }
+                        if (!dup) {
+                            if (front->n_hot < 32) {
+                                front->hot_bi[front->n_hot++] = bi;
+                            } else {
+                                front->hot_bi[front->hot_cursor] = bi;
+                                front->hot_cursor = (front->hot_cursor + 1) & 31;
+                            }
+                        }
+                    }
+                }
+                front->n_win = w_out;
+            }
+        } else {
+            for (int ii = 0; ii < n_iter; ii++) {
+                int bi = act_list ? act_list[ii] : ii;
+                if (mr_trunc_en && dyn[bi].phys_valid && dyn[bi].last_active_step < active_cutoff)
+                    continue;
+                minStep = B4P(terrBlock8)(&dyn[bi], s0, s1, s2, s3, s4, ord,
+                                          v_abstol, v_reltol, v_relInvD, v_chgtol,
+                                          v_trtol, v_tfac, v_w0, v_w1, v_w2, v_w3, v_w4,
+                                          num_min_over_tfac, minStep);
+            }
         }
     }
 

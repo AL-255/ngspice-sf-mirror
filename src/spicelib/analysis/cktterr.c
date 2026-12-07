@@ -27,22 +27,24 @@ CKTterr(int qcap, CKTcircuit *ckt, double *timeStep)
         double reltol = ckt->CKTreltol;
         double abstol = ckt->CKTabstol;
         double q0 = s0[qcap], q1 = s1[qcap];
-        double c0 = fabs(s0[ccap]), c1 = fabs(s1[ccap]);
-        double aq0 = fabs(q0), aq1 = fabs(q1);
-        double qmax = MAX(aq0, aq1);
         int ord = ckt->CKTorder;
-
-        volttol = abstol + reltol * MAX(c0, c1);
-        chargetol = ckt->CKTterrReltolInvDelta * MAX(qmax, ckt->CKTchgtol);
-        tol = MAX(volttol, chargetol);
+        double cur = *timeStep;
 
         if (ord == 2) {
             d0 = w[0] * q0 + w[1] * q1
                + w[2] * ckt->CKTstates[2][qcap]
                + w[3] * ckt->CKTstates[3][qcap];
-            double den = MAX(abstol, ckt->CKTterrFactor * fabs(d0));
+            double tf = ckt->CKTterrFactor * fabs(d0);
+            double tol_min = MAX(abstol, ckt->CKTterrReltolInvDelta * ckt->CKTchgtol);
+            if (cur < 1e70 && MAX(abstol, tf) * (cur * cur) <= ckt->CKTtrtol * tol_min)
+                return;
+            double c0 = fabs(s0[ccap]), c1 = fabs(s1[ccap]);
+            double qmax = MAX(fabs(q0), fabs(q1));
+            volttol = abstol + reltol * MAX(c0, c1);
+            chargetol = ckt->CKTterrReltolInvDelta * MAX(qmax, ckt->CKTchgtol);
+            tol = MAX(volttol, chargetol);
+            double den = MAX(abstol, tf);
             double num = ckt->CKTtrtol * tol;
-            double cur = *timeStep;
             if (cur >= 1e150 || num < (cur * cur) * den) {
                 del = sqrt(num / den);
                 if (del < cur)
@@ -51,9 +53,17 @@ CKTterr(int qcap, CKTcircuit *ckt, double *timeStep)
             return;
         } else if (ord == 1) {
             d0 = w[0] * q0 + w[1] * q1 + w[2] * ckt->CKTstates[2][qcap];
-            double den = MAX(abstol, ckt->CKTterrFactor * fabs(d0));
+            double tf = ckt->CKTterrFactor * fabs(d0);
+            double tol_min = MAX(abstol, ckt->CKTterrReltolInvDelta * ckt->CKTchgtol);
+            if (cur < 1e70 && MAX(abstol, tf) * cur <= ckt->CKTtrtol * tol_min)
+                return;
+            double c0 = fabs(s0[ccap]), c1 = fabs(s1[ccap]);
+            double qmax = MAX(fabs(q0), fabs(q1));
+            volttol = abstol + reltol * MAX(c0, c1);
+            chargetol = ckt->CKTterrReltolInvDelta * MAX(qmax, ckt->CKTchgtol);
+            tol = MAX(volttol, chargetol);
+            double den = MAX(abstol, tf);
             double num = ckt->CKTtrtol * tol;
-            double cur = *timeStep;
             if (cur >= 1e150 || num < cur * den) {
                 del = num / den;
                 if (del < cur)
@@ -61,6 +71,11 @@ CKTterr(int qcap, CKTcircuit *ckt, double *timeStep)
             }
             return;
         } else {
+            double c0 = fabs(s0[ccap]), c1 = fabs(s1[ccap]);
+            double qmax = MAX(fabs(q0), fabs(q1));
+            volttol = abstol + reltol * MAX(c0, c1);
+            chargetol = ckt->CKTterrReltolInvDelta * MAX(qmax, ckt->CKTchgtol);
+            tol = MAX(volttol, chargetol);
             int i;
             d0 = w[0] * q0 + w[1] * q1;
             for (i = 2; i <= ord + 1; i++)

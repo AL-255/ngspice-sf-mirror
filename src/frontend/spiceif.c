@@ -530,6 +530,8 @@ if_option(CKTcircuit *ckt, char *name, enum cp_types type, void *value)
             pval.iValue = *((int *) value);
         else if (type == CP_REAL)
             pval.iValue = (int)floor((*(double *)value) + 0.5);
+        else if (type == CP_BOOL)
+            pval.iValue = *((bool *) value) ? 1 : 0;
         else
             goto badtype;
         break;

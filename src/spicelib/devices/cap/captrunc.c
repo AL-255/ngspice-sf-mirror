@@ -87,7 +87,8 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                 }
             }
 
-            const double cap_bound = (minStep < 2.0 * ckt->CKTdelta) ? minStep : (2.0 * ckt->CKTdelta);
+            const double max_grow_cap = (ckt->CKTzrMaxGrow >= 2.0) ? ckt->CKTzrMaxGrow : 2.0;
+            const double cap_bound = (minStep < max_grow_cap * ckt->CKTdelta) ? minStep : (max_grow_cap * ckt->CKTdelta);
             const double tol_min = (abstol > relInvD * chgtol) ? abstol : (relInvD * chgtol);
             const double num_min = trtol * tol_min;
             const double cb_pow = (ord == 3) ? (cap_bound * cap_bound * cap_bound)
@@ -111,14 +112,34 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                                 : ((ord == 2) ? (minStep * minStep) : minStep);
                 double B = num_min / (2.0 * tfac * step_pow);
 
+                /* 16-Node Hot-Limiter Frontier: evaluate recent step-limiting nodes FIRST
+                 * so minStep tightens immediately and raises pruning bound B before the N-node scan! */
+                static const void *s_cap_hot_model = NULL;
+                static const void *s_cap_hot_ckt   = NULL;
+                static int s_cap_hot_N = 0, s_cap_hot_cnt = 0, s_cap_hot_cur = 0, s_cap_last_acc = 0;
+                static int s_cap_hot_nodes[16];
+                if (s_cap_hot_model != (const void *)model || s_cap_hot_ckt != (const void *)ckt ||
+                    s_cap_hot_N != N || ckt->CKTstat->STATaccepted < s_cap_last_acc || ckt->CKTtime == 0.0)
+                {
+                    s_cap_hot_model = (const void *)model;
+                    s_cap_hot_ckt   = (const void *)ckt;
+                    s_cap_hot_N     = N;
+                    s_cap_hot_cnt   = 0;
+                    s_cap_hot_cur   = 0;
+                }
+                s_cap_last_acc = ckt->CKTstat->STATaccepted;
+
                 int sub_only = (ckt->CKTmrSubActive && ckt->CKTmrFastNodes && ckt->CKTmrSubNFast > 0);
+                int n_hot_eval = (!sub_only) ? s_cap_hot_cnt : 0;
                 int n_loop = sub_only ? ckt->CKTmrSubNFast : (N - 1);
-                for (int li = 0; li < n_loop; li++) {
-                    int node = sub_only ? ckt->CKTmrFastNodes[li] : (li + 1);
+                for (int pass = -n_hot_eval; pass < n_loop; pass++) {
+                    int node = (pass < 0) ? s_cap_hot_nodes[pass + n_hot_eval]
+                                          : (sub_only ? ckt->CKTmrFastNodes[pass] : (pass + 1));
                     if (node <= 0 || node >= N) continue;
                     if (cmax[node] * fabs(Dv[node]) <= B)
                         continue;
                     int p0 = ncptr[node], p1 = ncptr[node + 1];
+                    int tightened_here = 0;
                     for (int idx = p0; idx < p1; idx++) {
                         int k = ncidx[idx];
                         if (stamp[k] == gen) continue;
@@ -129,6 +150,8 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                         double d0 = C * (Dv[pn] - Dv[nn]);
                         double tf = tfac * fabs(d0);
                         double den = (abstol > tf) ? abstol : tf;
+                        if (den * ((ord == 2) ? (minStep * minStep) : ((ord == 1) ? minStep : (minStep * minStep * minStep))) <= num_min)
+                            continue;
                         double v0d = v0[pn] - v0[nn];
                         double v1d = v1[pn] - v1[nn];
                         double q0 = C * v0d;
@@ -157,6 +180,7 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                                 if (del < minStep) {
                                     minStep = del;
                                     B = num_min / (2.0 * tfac * minStep * minStep * minStep);
+                                    tightened_here = 1;
                                 }
                             }
                         } else if (ord == 2) {
@@ -165,6 +189,7 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                                 if (del < minStep) {
                                     minStep = del;
                                     B = num_min / (2.0 * tfac * minStep * minStep);
+                                    tightened_here = 1;
                                 }
                             }
                         } else {
@@ -173,8 +198,19 @@ CAPtrunc(GENmodel *inModel, CKTcircuit *ckt, double *timeStep)
                                 if (del < minStep) {
                                     minStep = del;
                                     B = num_min / (2.0 * tfac * minStep);
+                                    tightened_here = 1;
                                 }
                             }
+                        }
+                    }
+                    if (tightened_here && pass >= 0 && !sub_only) {
+                        int dup = 0;
+                        for (int hk = 0; hk < s_cap_hot_cnt; hk++) {
+                            if (s_cap_hot_nodes[hk] == node) { dup = 1; break; }
+                        }
+                        if (!dup) {
+                            if (s_cap_hot_cnt < 16) s_cap_hot_nodes[s_cap_hot_cnt++] = node;
+                            else { s_cap_hot_nodes[s_cap_hot_cur] = node; s_cap_hot_cur = (s_cap_hot_cur + 1) & 15; }
                         }
                     }
                 }
