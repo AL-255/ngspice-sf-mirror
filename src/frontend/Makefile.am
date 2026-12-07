@@ -151,6 +151,8 @@ libfte_la_SOURCES = \
     misccoms.h  \
     miscvars.c  \
     miscvars.h  \
+    mna_compiler.c \
+    mna_compiler.h \
     mw_coms.c   \
     mw_coms.h   \
     newcoms.c   \

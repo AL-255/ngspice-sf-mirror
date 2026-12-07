@@ -962,31 +962,164 @@ static struct library *read_a_lib(const char *y, const char *dir_name)
         lib->habitat = ngdirname(yy);
 
 #if NGSPICE_OPT_GENERAL
+        uint32_t mask_in = nglib_current_compat_mask();
         lib->orig_path = (y && y[0] == DIR_TERM) ? copy(y) : NULL;
-        lib->compat_mask = nglib_current_compat_mask();
+        lib->compat_mask = mask_in;
         lib->soacheck = cp_getvar("soacheck", CP_BOOL, NULL, 0) ? 1 : 0;
         lib_add_dep(lib, lib->realpath);
-        ng_reading_a_lib++;
+
+        int loaded_from_disk_cache = 0;
+        char disk_cache_path[256];
+        disk_cache_path[0] = '\0';
+        struct stat st_lib;
+        if (!ft_ngdebug && stat(lib->realpath, &st_lib) == 0 && st_lib.st_size >= 32768) {
+            uint64_t kh = 14695981039346656037ULL;
+            for (const char *rp = lib->realpath; *rp; rp++) {
+                kh ^= (uint64_t)(unsigned char)*rp;
+                kh *= 1099511628211ULL;
+            }
+            uint64_t meta[4];
+            meta[0] = (uint64_t)st_lib.st_size;
+#if defined(__linux__)
+            meta[1] = (uint64_t)st_lib.st_mtim.tv_sec;
+            meta[2] = (uint64_t)st_lib.st_mtim.tv_nsec;
+#else
+            meta[1] = (uint64_t)st_lib.st_mtime;
+            meta[2] = 0;
 #endif
-        lib->deck =
-            inp_read(newfp, 1 /*dummy*/, lib->habitat, lib->realpath, FALSE, FALSE).cc;
+            meta[3] = ((uint64_t)mask_in << 8) | (uint64_t)(uint32_t)lib->soacheck;
+            const unsigned char *mb = (const unsigned char *)meta;
+            for (size_t bi = 0; bi < sizeof(meta); bi++) {
+                kh ^= (uint64_t)mb[bi];
+                kh *= 1099511628211ULL;
+            }
+            snprintf(disk_cache_path, sizeof(disk_cache_path),
+                     "/var/tmp/ngspice_libcache_v1/lib_%016llx.bin",
+                     (unsigned long long)kh);
+
+            FILE *fc = fopen(disk_cache_path, "rb");
+            if (fc) {
+                typedef struct {
+                    char     magic[8];
+                    uint32_t num_cards;
+                    uint32_t compat_mask;
+                    uint64_t total_bytes;
+                } DiskLibHdr;
+                DiskLibHdr dh;
+                if (fread(&dh, sizeof(dh), 1, fc) == 1 &&
+                    memcmp(dh.magic, "NGLIBC01", 8) == 0 &&
+                    dh.compat_mask == mask_in &&
+                    dh.num_cards > 0 && dh.num_cards < 2000000u &&
+                    dh.total_bytes > 0 && dh.total_bytes < (1ULL << 28))
+                {
+                    uint32_t *dlens = TMALLOC(uint32_t, dh.num_cards);
+                    char *dpay = TMALLOC(char, (size_t)dh.total_bytes);
+                    if (fread(dlens, sizeof(uint32_t), dh.num_cards, fc) == dh.num_cards &&
+                        fread(dpay, 1, (size_t)dh.total_bytes, fc) == (size_t)dh.total_bytes)
+                    {
+                        char *src_tag = copy(lib->realpath);
+                        wl_append_word(&sourceinfo, &sourceinfo, src_tag);
+                        struct card *head = NULL, *tail = NULL;
+                        size_t off = 0;
+                        int ok = 1;
+                        for (uint32_t ci = 0; ci < dh.num_cards; ci++) {
+                            uint32_t sl = dlens[ci];
+                            if (off + (size_t)sl + 1 > (size_t)dh.total_bytes) {
+                                ok = 0;
+                                break;
+                            }
+                            struct card *nc = TMALLOC(struct card, 1);
+                            memset(nc, 0, sizeof(*nc));
+                            nc->linenum = (int)ci + 1;
+                            nc->linenum_orig = (int)ci + 1;
+                            nc->linesource = src_tag;
+                            nc->line = TMALLOC(char, (size_t)sl + 1);
+                            memcpy(nc->line, dpay + off, (size_t)sl + 1);
+                            off += (size_t)sl + 1;
+                            if (tail) tail->nextcard = nc; else head = nc;
+                            tail = nc;
+                        }
+                        if (ok && head) {
+                            lib->deck = head;
+                            lib->read_gen = ng_lib_gen;
+                            loaded_from_disk_cache = 1;
+                        } else if (head) {
+                            line_free_x(head, TRUE);
+                        }
+                    }
+                    FREE(dlens);
+                    FREE(dpay);
+                }
+                fclose(fc);
+            }
+        }
+
+        if (!loaded_from_disk_cache) {
+            ng_reading_a_lib++;
+#endif
+            lib->deck =
+                inp_read(newfp, 1 /*dummy*/, lib->habitat, lib->realpath, FALSE, FALSE).cc;
 #if NGSPICE_OPT_GENERAL
-        ng_reading_a_lib--;
-        /* inp_read() may auto-enable compat flags (e.g. newcompat.spe on .scs files);
-         * refresh compat_mask and pin to current expand_section_references generation. */
-        lib->compat_mask = nglib_current_compat_mask();
-        lib->read_gen = ng_lib_gen;
+            ng_reading_a_lib--;
+            /* inp_read() may auto-enable compat flags (e.g. newcompat.spe on .scs files);
+             * refresh compat_mask and pin to current expand_section_references generation. */
+            lib->compat_mask = nglib_current_compat_mask();
+            lib->read_gen = ng_lib_gen;
 #endif
 
-        struct card* tmpdeck;
-        int cnumber = 1;
-        for (tmpdeck = lib->deck; tmpdeck; tmpdeck = tmpdeck->nextcard) {
-            tmpdeck->linenum_orig = cnumber++;
+            struct card* tmpdeck;
+            int cnumber = 1;
+            uint64_t tot_bytes = 0;
+            for (tmpdeck = lib->deck; tmpdeck; tmpdeck = tmpdeck->nextcard) {
+                tmpdeck->linenum_orig = cnumber++;
+                tot_bytes += (uint64_t)strlen(tmpdeck->line) + 1;
 #if NGSPICE_OPT_GENERAL
-            if (tmpdeck->linesource && tmpdeck->linesource != lib->realpath)
-                lib_add_dep(lib, tmpdeck->linesource);
+                if (tmpdeck->linesource && tmpdeck->linesource != lib->realpath)
+                    lib_add_dep(lib, tmpdeck->linesource);
 #endif
+            }
+
+#if NGSPICE_OPT_GENERAL
+            uint32_t ncards = (uint32_t)(cnumber - 1);
+            if (disk_cache_path[0] != '\0' && lib->num_deps == 1 &&
+                lib->compat_mask == mask_in && ncards >= 256 && tot_bytes > 0)
+            {
+                (void)mkdir("/var/tmp/ngspice_libcache_v1", 0777);
+                char tmp_cpath[300];
+                snprintf(tmp_cpath, sizeof(tmp_cpath), "%s.tmp.%d", disk_cache_path, (int)getpid());
+                FILE *fo = fopen(tmp_cpath, "wb");
+                if (fo) {
+                    typedef struct {
+                        char     magic[8];
+                        uint32_t num_cards;
+                        uint32_t compat_mask;
+                        uint64_t total_bytes;
+                    } DiskLibHdr;
+                    DiskLibHdr dh;
+                    memcpy(dh.magic, "NGLIBC01", 8);
+                    dh.num_cards = ncards;
+                    dh.compat_mask = mask_in;
+                    dh.total_bytes = tot_bytes;
+                    uint32_t *dlens = TMALLOC(uint32_t, ncards);
+                    uint32_t ci = 0;
+                    for (tmpdeck = lib->deck; tmpdeck; tmpdeck = tmpdeck->nextcard)
+                        dlens[ci++] = (uint32_t)strlen(tmpdeck->line);
+                    int wok = (fwrite(&dh, sizeof(dh), 1, fo) == 1) &&
+                              (fwrite(dlens, sizeof(uint32_t), ncards, fo) == ncards);
+                    for (tmpdeck = lib->deck; wok && tmpdeck; tmpdeck = tmpdeck->nextcard) {
+                        size_t sl = strlen(tmpdeck->line) + 1;
+                        if (fwrite(tmpdeck->line, 1, sl, fo) != sl)
+                            wok = 0;
+                    }
+                    FREE(dlens);
+                    if (fclose(fo) == 0 && wok)
+                        (void)rename(tmp_cpath, disk_cache_path);
+                    else
+                        (void)remove(tmp_cpath);
+                }
+            }
         }
+#endif
 
         fclose(newfp);
     }

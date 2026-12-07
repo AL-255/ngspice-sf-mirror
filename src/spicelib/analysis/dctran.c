@@ -3913,7 +3913,9 @@ resume:
                                 exp_osc_streak = 0;
                                 exp_osc_active = 0;
                             }
-                        } else if (d_step_it <= 4 && step_dv_max <= 0.18 * cached_vspan && rho_raw >= 1.25) {
+                        } else if (d_step_it <= ((base_max_step < 1.0e-10) ? 6 : 4) &&
+                                   step_dv_max <= ((base_max_step < 1.0e-10) ? 0.34 : 0.18) * cached_vspan &&
+                                   rho_raw >= ((base_max_step < 1.0e-10) ? 1.15 : 1.25)) {
                             exp_quiet_streak = 0;
                             exp_quiet_time = 0.0;
                             if (exp_smooth_streak < 128) exp_smooth_streak++;
@@ -3946,7 +3948,8 @@ resume:
 
                         if (exp_osc_active) {
                             eff_max_step = osc_max_mult * base_max_step;
-                        } else if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm) {
+                        } else if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm &&
+                                   !(base_max_step >= 5.0e-9 && ckt->CKTreltol > 2.0e-3)) {
                             /* Two-stage quiescence relaxation:
                              * - Stage 1 (< 30 ns): gentle <= 15x ramp preserves sub-LSB sampling accuracy across <28 ns track windows!
                              * - Stage 2 (>= 30 ns, or settled VLSI digital core): fast up-to-80x jump across dead hold plateaus! */
@@ -3960,9 +3963,9 @@ resume:
                             }
                             eff_max_step = MIN(mult * base_max_step, abs_cap);
                         } else if (base_max_step < 1.0e-10 && exp_smooth_streak >= 1) {
-                            /* Sub-100 ps oversampled tstep (e.g. 50 ps ti12): relax up to 1.05 ns (LTE-bounded!) */
-                            double mult = 5.0 + 5.0 * (double)exp_smooth_streak;
-                            double cap_sub = MIN(21.0 * base_max_step, 1.05e-9);
+                            /* Sub-100 ps oversampled tstep (e.g. 50 ps ti12): relax up to 2.0 ns (LTE-bounded!) */
+                            double mult = 8.0 + 8.0 * (double)exp_smooth_streak;
+                            double cap_sub = MIN(40.0 * base_max_step, 2.0e-9);
                             eff_max_step = MIN(mult * base_max_step, MIN(cap_sub, abs_cap));
                         } else if (exp_noc_en && base_max_step >= 5.0e-9 && noc_late_mult > 1.0 &&
                                    noc_plat_start >= 0.0 && noc_plat_len > 0.0 &&

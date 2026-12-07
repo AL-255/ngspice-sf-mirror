@@ -113,6 +113,8 @@ CKTsetup(CKTcircuit *ckt)
      */
     ckt->prev_CKTlastNode = ckt->CKTlastNode;
 
+    extern double seconds(void);
+    double t_dev0 = seconds();
     for (i=0;i<DEVmaxnum;i++) {
         if ( DEVices[i] && DEVices[i]->DEVsetup && ckt->CKThead[i] ) {
             error = DEVices[i]->DEVsetup (matrix, ckt->CKThead[i], ckt,
@@ -120,6 +122,7 @@ CKTsetup(CKTcircuit *ckt)
             if(error) return(error);
         }
     }
+    double t_dev1 = seconds();
 
 #ifdef XSPICE
   /* gtri - begin - Setup for adding rshunt option resistors */
@@ -160,12 +163,18 @@ CKTsetup(CKTcircuit *ckt)
         fprintf (stdout, "Using KLU as Direct Linear Solver\n") ;
 
         /* Convert the COO Storage to CSC for KLU and Fill the Binding Table */
+        double t_coo0 = seconds();
         SMPconvertCOOtoCSC (matrix) ;
+        double t_coo1 = seconds();
 
         /* Assign the KLU Pointers */
         for (i = 0 ; i < DEVmaxnum ; i++)
             if (DEVices [i] && DEVices [i]->DEVbindCSC && ckt->CKThead [i])
                 DEVices [i]->DEVbindCSC (ckt->CKThead [i], ckt) ;
+        double t_coo2 = seconds();
+        if (getenv("NGSPICE_SETUP_PROF"))
+            fprintf(stderr, "[SETUP_PROF] cktsetup: devsetup=%.4fs coo2csc=%.4fs bindcsc=%.4fs states=%d\n",
+                    t_dev1 - t_dev0, t_coo1 - t_coo0, t_coo2 - t_coo1, ckt->CKTnumStates);
 
 #ifdef XSPICE
         if (ckt->enh->rshunt_data.num_nodes > 0) {
@@ -173,10 +182,8 @@ CKTsetup(CKTcircuit *ckt)
             nz = (size_t)ckt->CKTmatrix->SMPkluMatrix->KLUmatrixLinkedListNZ ;
             for(i = 0, node = ckt->CKTnodes; node; node = node->next) {
                 if((node->type == SP_VOLTAGE) && (node->number != 0)) {
-                    BindNode.COO = ckt->enh->rshunt_data.diag [i] ;
-                    BindNode.CSC = NULL ;
-                    BindNode.CSC_Complex = NULL ;
-                    matched = (BindElement *) bsearch (&BindNode, BindStruct, nz, sizeof (BindElement), BindCompare) ;
+                    (void) BindNode ;
+                    matched = klu_lookup_bind_element (ckt->enh->rshunt_data.diag [i], BindStruct, nz) ;
                     if (!matched) {
                         fprintf (stderr, "Error: Ptr %p not found in BindStruct Table\n", ckt->enh->rshunt_data.diag [i]) ;
                         ckt->enh->rshunt_data.diag[i] = NULL;

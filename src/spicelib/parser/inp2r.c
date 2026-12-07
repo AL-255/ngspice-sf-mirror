@@ -57,6 +57,50 @@ void INP2R(CKTcircuit *ckt, INPtables * tab, struct card *current)
             return;
         }
     }
+
+    /* Zero-malloc fast path for plain numeric resistors: Rname <n1> <n2> <val> */
+    if (!newcompat.lt) {
+        char *fline = current->line;
+        const char *t_name, *t_n1, *t_n2;
+        size_t l_name, l_n1, l_n2;
+        if (INPgetNetTokSlice(&fline, &t_name, &l_name, 1) == 0 && l_name > 0 && *fline != '\0' &&
+            INPgetNetTokSlice(&fline, &t_n1, &l_n1, 1) == 0 && l_n1 > 0 && *fline != '\0' &&
+            INPgetNetTokSlice(&fline, &t_n2, &l_n2, 1) == 0 && l_n2 > 0 && *fline != '\0')
+        {
+            while (*fline == ' ' || *fline == '\t')
+                fline++;
+            if ((*fline >= '0' && *fline <= '9') || *fline == '.' || *fline == '+' || *fline == '-') {
+                int ferr = 0;
+                double fval = INPevaluate(&fline, &ferr, 0);
+                if (ferr == 0) {
+                    while ((*fline >= 'a' && *fline <= 'z') || (*fline >= 'A' && *fline <= 'Z'))
+                        fline++;
+                    while (*fline == ' ' || *fline == '\t' || *fline == '\r' || *fline == '\n')
+                        fline++;
+                    if (*fline == '\0' || *fline == ';' || *fline == '$') {
+                        name = NULL;
+                        INPinsertSlice(t_name, l_name, tab, &name);
+                        INPtermInsertSlice(ckt, t_n1, l_n1, tab, &node1, NULL);
+                        INPtermInsertSlice(ckt, t_n2, l_n2, tab, &node2, NULL);
+                        type = mytype;
+                        if (!tab->defRmod) {
+                            IFnewUid(ckt, &uid, NULL, "R", UID_MODEL, NULL);
+                            IFC(newModel, (ckt, type, &(tab->defRmod), uid));
+                        }
+                        IFC(newInstance, (ckt, tab->defRmod, &fast, name));
+                        if (fast && fast->GENmodPtr) {
+                            ptemp.rValue = fval;
+                            (void)ft_sim->setInstanceParm(ckt, fast, 1 /* RES_RESIST */, &ptemp, NULL);
+                            IFC(bindNode, (ckt, fast, 1, node1));
+                            IFC(bindNode, (ckt, fast, 2, node2));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     line = current->line;
     INPgetNetTok(&line, &name, 1);			/* Rname */
     if (*line == '\0') {

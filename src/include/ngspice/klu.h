@@ -12,6 +12,9 @@
 extern "C" {
 #endif
 
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include "amd.h"
 #include "colamd.h"
 #include "btf.h"
@@ -974,7 +977,34 @@ typedef struct sKluLinkedListCOO {
     struct sKluLinkedListCOO *next ;
 } KluLinkedListCOO ;
 
+typedef struct sKluFlatCOO {
+    unsigned int row ;
+    unsigned int col ;
+    double *pointer ;
+    unsigned int group ;
+} KluFlatCOO ;
+
+#define KLU_COO_TOKEN_BASE ((double *)(uintptr_t)0x500000000000ULL)
+
 int BindCompare (const void *a, const void *b) ;
+
+static inline BindElement *
+klu_lookup_bind_element (double *coo_ptr, BindElement *BindStruct, size_t nz)
+{
+    uintptr_t u = (uintptr_t) coo_ptr ;
+    uintptr_t base = (uintptr_t) KLU_COO_TOKEN_BASE ;
+    if (u >= base && BindStruct != NULL) {
+        uintptr_t byte_off = u - base ;
+        size_t idx = (size_t) (byte_off / sizeof (double)) ;
+        if ((byte_off & (sizeof (double) - 1u)) == 0 && idx < nz && BindStruct [idx].COO == coo_ptr)
+            return &BindStruct [idx] ;
+    }
+    BindElement key ;
+    key.COO = coo_ptr ;
+    key.CSC = NULL ;
+    key.CSC_Complex = NULL ;
+    return (BindElement *) bsearch (&key, BindStruct, nz, sizeof (BindElement), BindCompare) ;
+}
 
 #ifdef CIDER
 int BindCompareKLUforCIDER (const void *a, const void *b) ;
@@ -1000,6 +1030,9 @@ typedef struct sKLUmatrix {
     unsigned int KLUmatrixNZ ;                      /* KLU nz */
     BindElement *KLUmatrixBindStructCOO ;           /* KLU COO Binding Structure */
     KluLinkedListCOO *KLUmatrixLinkedListCOO ;      /* KLU COO in Linked List Format for Initial Parsing */
+    KluFlatCOO *KLUmatrixFlatCOO ;                  /* O(1) Contiguous Indexed COO Arena */
+    unsigned int KLUmatrixFlatCap ;                 /* Capacity of KLUmatrixFlatCOO */
+    unsigned int KLUmatrixFlatMaxCol ;              /* Max col seen during SMPmakeElt */
 //    unsigned int *KLUmatrixNodeCollapsingOldToNew ; /* KLU Node Collapsing Mapping from New Node to Old Node */
     unsigned int *KLUmatrixNodeCollapsingNewToOld ; /* KLU Node Collapsing Mapping from New Node to Old Node */
     unsigned int KLUmatrixLinkedListNZ ;            /* KLU nz for the Initial Parsing */

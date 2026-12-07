@@ -17,6 +17,7 @@ Author: 1985 Wayne A. Christopher
 #include "ngspice/dvec.h"
 #include "ngspice/fteinp.h"
 #include "inp.h"
+#include "mna_compiler.h"
 
 #include "ngspice/osdiitf.h"
 #include "runcoms.h"
@@ -1159,6 +1160,7 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
 #endif
 
     double startTime, loadTime = 0., endTime;
+    double t_sc0 = 0.0, t_sc1 = 0.0, t_sc2 = 0.0;
 
 #ifdef HAS_PROGREP
     if (!comfile)
@@ -1174,7 +1176,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
        inp_source() called with fp: load circuit netlist from file, */
     /* called with *fp == NULL and intfile: we want to load circuit from circarray */
     if (fp || intfile) {
+        double t_ra0 = seconds();
         deck = inp_readall(fp, dir_name, filename, comfile, intfile, &expr_w_temper);
+        double t_ra1 = seconds();
 
         /* files starting with *ng_script are user supplied command files */
         if (deck && ciprefix("*ng_script", deck->line))
@@ -1184,6 +1188,10 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
         /* stored to new circuit ci_mcdeck in fcn */
             mc_deck = inp_deckcopy_oc(deck);
         }
+        double t_ra2 = seconds();
+        if (deck && !comfile && filename && getenv("NGSPICE_SETUP_PROF"))
+            fprintf(stderr, "[SETUP_PROF] file=%s readall=%.4fs mc_copy=%.4fs\n",
+                    filename, t_ra1 - t_ra0, t_ra2 - t_ra1);
     }
     /* called with *fp == NULL and not intfile: we want to reload circuit from mc_deck */
     else {
@@ -1580,6 +1588,7 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             /* Parsing the circuit 4.
                This is the next major step:
                Expand subcircuit macros and substitute numparams.*/
+            t_sc0 = seconds();
             if (!cp_getvar("nosubckt", CP_BOOL, NULL, 0))
                 if ((deck->nextcard = inp_subcktexpand(deck->nextcard)) == NULL) {
                     line_free(realdeck, TRUE);
@@ -1587,12 +1596,14 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                     tfree(tt);
                     return 1;
                 }
+            t_sc1 = seconds();
 
             /* replace agauss(x,y,z) in each b-line by suitable value, one for all */
             bool statlocal = cp_getvar("statlocal", CP_BOOL, NULL, 0);
             if (!statlocal) {
                 eval_agauss_all(deck);
             }
+            t_sc2 = seconds();
 
             /* Scan the deck again, now also adding .save commands to wl_first */
             for (dd = deck->nextcard; dd; dd = dd->nextcard) {
@@ -1709,14 +1720,6 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                options is loaded into circuit and freed when circuit is removed             */
             options = line_reverse(line_nconc(options, inp_deckcopy(com_options)));
 
-            /* List of all expressions found in instance and .model lines */
-            struct pt_temper *devtlist = NULL;
-            struct pt_temper *modtlist = NULL;
-
-            /* prepare parse trees from 'temper' expressions */
-            if (expr_w_temper)
-                inp_parse_temper(deck, &modtlist, &devtlist);
-
             /* replace agauss(x,y,z) in each b-line by suitable value */
             /* FIXME: This is for the local param setting (not yet implemented in
             inp_fix_agauss_in_param() for model parameters according to HSPICE manual)*/
@@ -1726,6 +1729,19 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             /* If user wants all currents saved (.options savecurrents), add .save 
             to wl_first with all terminal currents available on selected devices */
             wl_first = inp_savecurrents(deck, options, wl_first, controls);
+
+            /* Pre-Execution Netlist & Matrix Compiler (exact MNA graph contraction + exp_fast RC/CC pass) */
+            mna_compile_expanded_deck(deck, options, com_options, wl_first, controls);
+
+            /* List of all expressions found in instance and .model lines */
+            struct pt_temper *devtlist = NULL;
+            struct pt_temper *modtlist = NULL;
+
+            /* prepare parse trees from 'temper' expressions on surviving cards */
+            double t_tm0 = seconds();
+            if (expr_w_temper)
+                inp_parse_temper(deck, &modtlist, &devtlist);
+            double t_tm1 = seconds();
 #ifdef REM_UNUSED
             /* Circuit is flat, all numbers expanded.
                So again try to remove unused MOS models.
@@ -1734,11 +1750,35 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
            if (newcompat.hs || newcompat.spe)
               rem_unused_mos_models(deck->nextcard);
 #endif
+            double t_tm2 = seconds();
+            if (getenv("NGSPICE_SETUP_PROF")) {
+                int n_m=0, n_r=0, n_c=0, n_v=0, n_i=0, n_b=0, n_e=0, n_mod=0, n_tot=0;
+                for (struct card *cc = deck->nextcard; cc; cc = cc->nextcard) {
+                    char ch = cc->line[0];
+                    if (ch == '*' || ch == '\0') continue;
+                    n_tot++;
+                    if (ch == 'm' || ch == 'M') n_m++;
+                    else if (ch == 'r' || ch == 'R') n_r++;
+                    else if (ch == 'c' || ch == 'C') n_c++;
+                    else if (ch == 'v' || ch == 'V') n_v++;
+                    else if (ch == 'i' || ch == 'I') n_i++;
+                    else if (ch == 'b' || ch == 'B') n_b++;
+                    else if (ch == 'e' || ch == 'E') n_e++;
+                    else if (ciprefix(".model", cc->line)) n_mod++;
+                }
+                fprintf(stderr, "[SETUP_PROF] subckt=%.4fs agauss=%.4fs temper=%.4fs rem_mod=%.4fs | cards=%d (M=%d R=%d C=%d V=%d I=%d B=%d E=%d .model=%d)\n",
+                        t_sc1 - t_sc0, t_sc2 - t_sc1, t_tm1 - t_tm0, t_tm2 - t_tm1,
+                        n_tot, n_m, n_r, n_c, n_v, n_i, n_b, n_e, n_mod);
+            }
             /* Parsing the circuit 5.
                This is the next major step:
                load deck into ft_curckt -- the current circuit. */
+            double t_dd0 = seconds();
             if(inp_dodeck(deck, tt, wl_first, FALSE, options, filename) != 0)
                 return 1;
+            double t_dd1 = seconds();
+            if (getenv("NGSPICE_SETUP_PROF"))
+                fprintf(stderr, "[SETUP_PROF] dodeck=%.4fs\n", t_dd1 - t_dd0);
 
             if (ft_curckt) {
                 ft_curckt->devtlist = devtlist;

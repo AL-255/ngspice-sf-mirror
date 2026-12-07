@@ -259,6 +259,13 @@ BSIM4v6FastParseLine(BSIM4v6instance *here, char **line, double scale)
             *line = param_start;
             return -1;
         }
+        while ((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z'))
+            s++;
+        if (*s != '\0' && *s != ' ' && *s != '\t' && *s != ',' &&
+            *s != '\r' && *s != '\n' && *s != ';' && *s != '$') {
+            *line = param_start;
+            return -1;
+        }
 
         if (plen == 1) {
             char c = tolower_c(param_start[0]);
