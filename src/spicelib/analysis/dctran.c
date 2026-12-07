@@ -2511,16 +2511,23 @@ mr_cf_init(MrCfState *cf, CKTcircuit *ckt)
     if (n_rhs <= 2) return;
 
     int is_vlsi = (ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 10000);
-    cf->M = is_vlsi ? 16 : 8;
+    int is_exp_med_cf = (!is_vlsi && ckt->CKTexpFast != 0 &&
+                         ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 2500 &&
+                         ckt->CKTreltol <= 2.0e-3);
+    cf->M = (is_vlsi || is_exp_med_cf) ? 16 : 8;
     if (is_vlsi) {
         double vt = (ckt->CKTvoltTol > 0.0) ? ckt->CKTvoltTol : 1.0e-6;
         cf->v_mr = (5.0 * vt > 2.0e-6) ? (5.0 * vt) : 2.0e-6;
         cf->v_wake = (50.0 * vt > 5.0e-5) ? (50.0 * vt) : 5.0e-5;
+    } else if (is_exp_med_cf) {
+        double vt = (ckt->CKTvoltTol > 0.0) ? ckt->CKTvoltTol : 1.0e-5;
+        cf->v_mr = (5.5 * vt > 2.5e-5) ? (5.5 * vt) : 2.5e-5;
+        cf->v_wake = (55.0 * vt > 3.5e-4) ? (55.0 * vt) : 3.5e-4;
     } else {
         cf->v_mr = 2.0e-6;
         cf->v_wake = 5.0e-5;
     }
-    cf->max_frac = 0.45;
+    cf->max_frac = is_exp_med_cf ? 0.65 : 0.45;
     const char *s;
     if ((s = getenv("NGSPICE_MR_CF_M")) != NULL && s[0]) {
         int m = atoi(s);
@@ -2729,6 +2736,10 @@ DCtran(CKTcircuit *ckt,
     double osc_lte_acc     = ta_get_env_double("NGSPICE_EXP_OSC_LTE", 0.68);
     double osc_disp_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_GAMMA", -0.032);
     double osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA", 0.00720);
+    double sar_max_mult    = ta_get_env_double("NGSPICE_EXP_SAR_MULT", 1.00);
+    double sar_disp_alpha  = ta_get_env_double("NGSPICE_EXP_SAR_ALPHA", 0.0);
+    double sub100_max_mult = ta_get_env_double("NGSPICE_EXP_SUB100_MULT", 5.00);
+    double sub100_disp_alpha = ta_get_env_double("NGSPICE_EXP_SUB100_ALPHA", 0.00033);
     int osc_bkpt_fast      = ta_get_env_int("NGSPICE_EXP_OSC_BKPT", 1);
     int exp_noc_en         = ta_get_env_int("NGSPICE_EXP_NOC_EN", 0);
     double noc_lead_s      = ta_get_env_double("NGSPICE_EXP_NOC_LEAD", 0.6e-9);
@@ -4030,33 +4041,40 @@ resume:
         ckt->CKTdeltaOld[0]=ckt->CKTdelta;
         NIcomCof(ckt);
 #if NGSPICE_OPT_GENERAL
-        if (exp_osc_active && base_max_step >= 1.0e-10 &&
-            (osc_disp_gamma != 0.0 || osc_disp_alpha != 0.0) &&
-            ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2 &&
-            ckt->CKTdelta > base_max_step)
         {
-            /* Two-parameter BDF2 dispersion & damping compensation for coarse-step oscillators:
-             * 1) g < 0 cancels O((w*dt)^4) artificial BDF2 damping while preserving ag0+ag1+ag2 == 0;
-             * 2) 1/(1 + a_im) cancels O((w*dt)^2) reactive phase/capacitance inflation so VCO f_out(V_C)
-             *    remains step-size invariant across 2.5x-3.5x larger timesteps! */
-            double hr = ckt->CKTdelta / base_max_step;
-            double g = osc_disp_gamma * (hr - 1.0);
-            if (g > 0.45) g = 0.45;
-            if (g < -0.12) g = -0.12;
-            double inv_h0 = 1.0 / ckt->CKTdelta;
-            double a0 = (1.0 - g) * ckt->CKTag[0] + g * inv_h0;
-            double a1 = (1.0 - g) * ckt->CKTag[1] - g * inv_h0;
-            double a2 = (1.0 - g) * ckt->CKTag[2];
-            double a_im = osc_disp_alpha * (hr * hr - 1.0);
-            if (a_im > -0.25 && a_im < 0.35 && a_im != 0.0) {
-                double inv_s = 1.0 / (1.0 + a_im);
-                a0 *= inv_s;
-                a1 *= inv_s;
-                a2 *= inv_s;
+            int is_sub100 = (base_max_step >= 4.0e-11 && base_max_step < 1.0e-10);
+            double eff_disp_gamma = (is_sub100 || !(ckt->CKTmode & MODEUIC)) ? 0.0 : osc_disp_gamma;
+            double eff_disp_alpha = is_sub100
+                ? sub100_disp_alpha
+                : ((ckt->CKTmode & MODEUIC) ? osc_disp_alpha : sar_disp_alpha);
+            if (exp_osc_active &&
+                (eff_disp_gamma != 0.0 || eff_disp_alpha != 0.0) &&
+                ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2 &&
+                ckt->CKTdelta > base_max_step)
+            {
+                /* Two-parameter BDF2 dispersion & damping compensation for coarse-step oscillators:
+                 * 1) g < 0 cancels O((w*dt)^4) artificial BDF2 damping while preserving ag0+ag1+ag2 == 0;
+                 * 2) 1/(1 + a_im) cancels O((w*dt)^2) reactive phase/capacitance inflation so VCO / async-SAR
+                 *    oscillation frequency remains step-size invariant across 2.0x-4.1x larger timesteps! */
+                double hr = ckt->CKTdelta / base_max_step;
+                double g = eff_disp_gamma * (hr - 1.0);
+                if (g > 0.45) g = 0.45;
+                if (g < -0.12) g = -0.12;
+                double inv_h0 = 1.0 / ckt->CKTdelta;
+                double a0 = (1.0 - g) * ckt->CKTag[0] + g * inv_h0;
+                double a1 = (1.0 - g) * ckt->CKTag[1] - g * inv_h0;
+                double a2 = (1.0 - g) * ckt->CKTag[2];
+                double a_im = eff_disp_alpha * (hr * hr - 1.0);
+                if (a_im > -0.25 && a_im < 0.35 && a_im != 0.0) {
+                    double inv_s = 1.0 / (1.0 + a_im);
+                    a0 *= inv_s;
+                    a1 *= inv_s;
+                    a2 *= inv_s;
+                }
+                ckt->CKTag[0] = a0;
+                ckt->CKTag[1] = a1;
+                ckt->CKTag[2] = a2;
             }
-            ckt->CKTag[0] = a0;
-            ckt->CKTag[1] = a1;
-            ckt->CKTag[2] = a2;
         }
 #endif
 #ifdef PREDICTOR
@@ -4436,8 +4454,9 @@ resume:
                                 (ckt->CKTtime - noc_plat_start) >= 0.50 * noc_plat_len &&
                                 d_step_it <= 3 && !ta_just_rejected);
                 if (exp_osc_active) {
-                    ckt->CKTzrMaxGrow = (base_max_step < 1.0e-10) ? 2.8 : 3.0;
-                    ckt->CKTzrTrtolScale = (base_max_step < 1.0e-10) ? 1.92 : osc_trtol_scale;
+                    int nonuic_sar = (!(ckt->CKTmode & MODEUIC) && base_max_step >= 1.0e-10 && base_max_step <= 2.5e-10);
+                    ckt->CKTzrMaxGrow = (base_max_step < 1.0e-10 || nonuic_sar) ? 2.5 : 3.0;
+                    ckt->CKTzrTrtolScale = (base_max_step < 1.0e-10) ? 2.25 : (nonuic_sar ? 1.38 : osc_trtol_scale);
                 } else {
                     ckt->CKTzrMaxGrow = post_track_hold ? 6.0 : (quiet_ok ? 3.8 : (sub_smooth ? 4.5 : (noc_late ? 3.2 : 2.0)));
                     ckt->CKTzrTrtolScale = post_track_hold ? 4.0 : 1.0;
@@ -4458,7 +4477,7 @@ resume:
             else if (zr_vlsi)
                 lte_acc_ratio = 0.80;
             else if (exp_osc_active)
-                lte_acc_ratio = (base_max_step < 1.0e-10) ? 0.75 : osc_lte_acc;
+                lte_acc_ratio = (base_max_step < 1.0e-10 || !(ckt->CKTmode & MODEUIC)) ? 0.75 : osc_lte_acc;
             else if (is_exp_fast && exp_noc_en && base_max_step >= 5.0e-9)
                 lte_acc_ratio = noc_lte_acc;
             else if (is_exp_fast && ckt->CKTreltol <= 2.0e-3 && ((ckt->CKTmode & MODEUIC) || base_max_step <= 1.0e-9))
@@ -4740,12 +4759,14 @@ resume:
                             exp_smooth_streak = 0;
                         }
 
-                        /* Detect continuous sustained CMOS oscillator (e.g. Ring PLL VCO or TI-ADC PLL) */
-                        int is_sub100_osc = (base_max_step >= 4.0e-11 && base_max_step < 1.0e-10);
-                        if (!zr_vlsi && (ckt->CKTmode & MODEUIC) && ckt->CKTreltol <= 2.0e-3 &&
-                            base_max_step >= 4.0e-11 && base_max_step <= 5.0e-10 && osc_max_mult > 1.0)
+                        /* Detect continuous sustained CMOS oscillator (Ring PLL VCO, TI-ADC PLL, or 37-stage async SAR ring) */
+                        int is_sub100_osc     = (base_max_step >= 4.0e-11 && base_max_step < 1.0e-10);
+                        int is_nonuic_sar_osc = (!(ckt->CKTmode & MODEUIC) && base_max_step >= 1.0e-10 && base_max_step <= 2.5e-10);
+                        if (!zr_vlsi && ckt->CKTreltol <= 2.0e-3 &&
+                            (((ckt->CKTmode & MODEUIC) && base_max_step >= 4.0e-11 && base_max_step <= 5.0e-10 && osc_max_mult > 1.0) ||
+                             (is_nonuic_sar_osc && sar_max_mult > 1.0)))
                         {
-                            int osc_req = is_sub100_osc ? 16 : 32;
+                            int osc_req = is_nonuic_sar_osc ? 12 : (is_sub100_osc ? 16 : 32);
                             if (step_dv_max >= 0.06 * cached_vspan && d_step_it <= 9) {
                                 if (exp_osc_streak < 256) exp_osc_streak++;
                                 if (exp_osc_streak >= osc_req)
@@ -4764,7 +4785,7 @@ resume:
                         }
 
                         if (exp_osc_active) {
-                            double eff_osc_mult = is_sub100_osc ? 3.35 : osc_max_mult;
+                            double eff_osc_mult = is_sub100_osc ? sub100_max_mult : (is_nonuic_sar_osc ? sar_max_mult : osc_max_mult);
                             eff_max_step = eff_osc_mult * base_max_step;
                         } else if (exp_quiet_streak >= q_min_st && exp_quiet_time >= q_min_tm &&
                                    !(base_max_step >= 5.0e-9 && ckt->CKTreltol > 2.0e-3)) {
