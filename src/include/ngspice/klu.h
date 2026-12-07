@@ -1071,6 +1071,18 @@ typedef struct sKLUmatrix {
     int     KLUmatrixLatentOps ;
     int     KLUmatrixResCapHasLatent ;
 
+    /* Intra-timestep (same_step) incremental Ax/RHS snapshot state (Track 10) */
+    double *KLUmatrixAxStep0 ;
+    double *KLUmatrixRhsStep0 ;
+    int     KLUmatrixRhsStep0Len ;
+    int     KLUmatrixStep0Valid ;
+    int     KLUmatrixStep0HasAx ;
+    unsigned int KLUmatrixStep0JobEpoch ;
+    double  KLUmatrixStep0Time ;
+    double  KLUmatrixStep0Ag0 ;
+    double  KLUmatrixStep0Ag1 ;
+    double  KLUmatrixStep0Gmin ;
+
     /* Compound-fast active-submatrix KLU cache (NGSPICE_MR_COMPFAST) */
     struct sKLUsubCache *KLUmatrixSubCache ;
 

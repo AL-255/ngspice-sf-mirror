@@ -311,7 +311,11 @@ CAPaccept(CKTcircuit *ckt, GENmodel *inModel)
             memcpy(head->CAPmrQnode[1], head->CAPmrQnode[0], (size_t)(N + 1) * sizeof(double));
             memcpy(head->CAPmrQnode[2], head->CAPmrQnode[0], (size_t)(N + 1) * sizeof(double));
         }
-        head->CAPmrHistValid = 1;
+        head->CAPmrHistValid = (ckt->CKTexpFast && ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep < 1.0e-8) ? 1 : 0;
+        head->CAPcacheValid = 0;
+        head->CAPjobEpoch = ckt->CKTjobEpoch;
+        if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix)
+            ckt->CKTmatrix->SMPkluMatrix->KLUmatrixRhsCapValid = 0;
         return OK;
     }
 
@@ -525,28 +529,31 @@ CAPkluPrep(GENmodel *inModel, CKTcircuit *ckt)
     long mode = ckt->CKTmode;
     if (!(mode & (MODETRAN | MODEAC)))
         return 0;
+    CAPmodel *head = (CAPmodel *)inModel;
+#if NGSPICE_OPT_GENERAL
+    if (head->CAPjobEpoch != ckt->CKTjobEpoch) {
+        head->CAPcacheValid = 0;
+        head->CAPmrHistValid = 0;
+        head->CAPmrStateLazy = 0;
+        head->CAPmrIncrAge = 0;
+        head->CAPmrAcceptedSteps = 0;
+        head->CAPjobEpoch = ckt->CKTjobEpoch;
+        if (ckt->CKTmatrix && ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix)
+            ckt->CKTmatrix->SMPkluMatrix->KLUmatrixRhsCapValid = 0;
+    }
+#endif
     if ((mode & MODEINITTRAN) || (mode & MODEDC))
         return 0;
     if ((ckt->CKTintegrateMethod != GEAR && ckt->CKTintegrateMethod != TRAPEZOIDAL) ||
         !(ckt->CKTorder == 1 || ckt->CKTorder == 2 ||
           (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3)))
         return 0;
-    CAPmodel *head = (CAPmodel *)inModel;
     CAPensureFastCache(inModel, ckt);
     if (!head->CAPfastKluAxBase || head->CAPfastKluNz == 0)
         return 0;
 #if NGSPICE_OPT_GENERAL
     {
         KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
-        if (head->CAPjobEpoch != ckt->CKTjobEpoch) {
-            head->CAPcacheValid = 0;
-            head->CAPmrHistValid = 0;
-            head->CAPmrStateLazy = 0;
-            head->CAPmrIncrAge = 0;
-            head->CAPmrAcceptedSteps = 0;
-            head->CAPjobEpoch = ckt->CKTjobEpoch;
-            km->KLUmatrixRhsCapValid = 0;
-        }
         int nz = (int)km->KLUmatrixNZ;
         int n = head->CAPfastCount;
         if (n > 0 && head->CAPhotArr && head->CAPceqCache) {

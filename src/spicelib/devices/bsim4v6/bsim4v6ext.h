@@ -39,5 +39,8 @@ extern int BSIM4v6loadKluPar (GENmodel*, CKTcircuit*, double*, double*) ;
 extern int BSIM4v6convTestAvx(GENmodel*, CKTcircuit*);
 extern int BSIM4v6truncAvx(GENmodel*, CKTcircuit*, double*);
 extern void BSIM4v6freeAvxLatent(void*);
+extern int BSIM4v6canStep0Delta(GENmodel*, CKTcircuit*);
+extern int BSIM4v6loadKluParStep0Delta(GENmodel*, CKTcircuit*, double*, double*, int*);
+extern void BSIM4v6restampAvxStep0(GENmodel*, CKTcircuit*, double*, double*);
 extern int BSIM4v6AvxNeedAosSync;
 #endif

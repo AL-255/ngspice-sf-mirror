@@ -748,6 +748,14 @@ typedef struct __attribute__((aligned(64))) {
     uint64_t mask_bits;
 } BSIM4Avx512Inst;
 
+typedef struct __attribute__((aligned(64))) {
+    double st_rhsd[8], st_rhsg[8], st_rhsb[8], st_rhss[8];
+    double st_v34[8], st_v35[8], st_v36[8], st_v37[8];
+    double st_v44[8], st_v46[8], st_v47[8], st_v48[8];
+    double st_v51[8], st_v52[8], st_v53[8], st_v55[8];
+    double st_v58[8], st_v59[8], st_v60[8], st_v61[8];
+} BSIM4Avx512Stamps;
+
 /* Dynamic latent-partition state for BSIM4 AVX-512 companion freezing (NGSPICE_MR_LATENT) */
 typedef struct {
     int     nBlocks;
@@ -756,11 +764,14 @@ typedef struct {
     int     nFrozen;
     int     lastAccepted;
     double  lastGmin;
+    double  lastWakeAna;
+    double  lastWakeDig;
     int    *activeList;
     int    *activePos;
     int    *nodeBlkPtr;
     int    *nodeBlkIdx;
     double *vSnap;
+    double *wakeTol;
     int    *nodeFrozenCnt;
     unsigned long long statCalls;
     unsigned long long statFrozenSum;

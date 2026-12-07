@@ -280,6 +280,16 @@ void SMPconvertCOOtoCSC (SMPmatrix *Matrix)
         Matrix->SMPkluMatrix->KLUmatrixLatentCount = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixLatentOps = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixResCapHasLatent = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixAxStep0 = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsStep0 = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsStep0Len = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Valid = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0HasAx = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0JobEpoch = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Time = -1.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Ag0 = 0.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Ag1 = 0.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Gmin = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixSubCache = NULL ;
 
         /* Allocate the temporary COO Column Index */
@@ -668,6 +678,7 @@ SMPclear (SMPmatrix *Matrix)
 {
     if (Matrix->CKTkluMODE)
     {
+        Matrix->SMPkluMatrix->KLUmatrixStep0Valid = 0 ;
         if (Matrix->SMPkluMatrix->KLUmatrixNZ > 0)
             memset (Matrix->SMPkluMatrix->KLUmatrixAx, 0,
                     (size_t) Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
@@ -3533,6 +3544,16 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
         Matrix->SMPkluMatrix->KLUmatrixLatentCount = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixLatentOps = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixResCapHasLatent = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixAxStep0 = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsStep0 = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsStep0Len = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Valid = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0HasAx = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0JobEpoch = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Time = -1.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Ag0 = 0.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Ag1 = 0.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Gmin = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixSubCache = NULL ;
 
         /* Initialize the KLU Common Data Structure */
@@ -3607,6 +3628,16 @@ SMPnewMatrixKLUforCIDER (SMPmatrix *Matrix, int size, unsigned int KLUmatrixIsCo
         Matrix->SMPkluMatrix->KLUmatrixLatentCount = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixLatentOps = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixResCapHasLatent = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixAxStep0 = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsStep0 = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsStep0Len = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Valid = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0HasAx = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0JobEpoch = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Time = -1.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Ag0 = 0.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Ag1 = 0.0 ;
+        Matrix->SMPkluMatrix->KLUmatrixStep0Gmin = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixSubCache = NULL ;
 
         /* Initialize the KLU Common Data Structure */
@@ -3679,6 +3710,8 @@ SMPdestroy (SMPmatrix *Matrix)
         free (Matrix->SMPkluMatrix->KLUmatrixAxLatentCap) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentDC) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
@@ -3731,6 +3764,8 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
         free (Matrix->SMPkluMatrix->KLUmatrixAxLatentCap) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentDC) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;

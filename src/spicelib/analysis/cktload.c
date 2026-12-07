@@ -35,6 +35,14 @@ static int ZeroNoncurRow(SMPmatrix *matrix, CKTnode *nodes, int rownum);
 #if NGSPICE_OPT_GENERAL && defined(KLU) && defined(USE_OMP)
 extern void ngspice_note_circuit_work(const void *ckt, int work, int nz);
 extern int  ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work);
+#if NGSPICE_OPT_ZEN4
+extern int  BSIM4v5canStep0Delta(GENmodel *, CKTcircuit *);
+extern int  BSIM4v5loadKluParStep0Delta(GENmodel *, CKTcircuit *, double *, double *, int *);
+extern void BSIM4v5restampAvxStep0(GENmodel *, CKTcircuit *, double *, double *);
+extern int  BSIM4v6canStep0Delta(GENmodel *, CKTcircuit *);
+extern int  BSIM4v6loadKluParStep0Delta(GENmodel *, CKTcircuit *, double *, double *, int *);
+extern void BSIM4v6restampAvxStep0(GENmodel *, CKTcircuit *, double *, double *);
+#endif
 #endif
 
 // #define PER_DEVICE_STATS
@@ -59,6 +67,7 @@ CKTload(CKTcircuit *ckt)
 
     double gshunt;
     int num_nodes;
+    int rshunt_done = 0;
 
     /* gtri - begin - Put resistors to ground at all nodes */
 #endif
@@ -217,6 +226,7 @@ CKTload(CKTcircuit *ckt)
         int par_error = 0;
 
         if (tls_count > 0 && eff_tls > 1 && SMPkluEnsureTls(km, eff_tls, rhs_len)) {
+            km->KLUmatrixStep0Valid = 0;
             double * restrict ax_tls_base = km->KLUmatrixAxTls;
             double * restrict rhs_tls_base = km->KLUmatrixRhsTls;
             size_t ax_stride = km->KLUmatrixAxTlsStride;
@@ -303,6 +313,7 @@ CKTload(CKTcircuit *ckt)
                  !ckt->CKTmrSubActive && km->KLUmatrixLatentCount == 0 &&
                  (nz >= 65536 || state_work >= 4096))
         {
+            km->KLUmatrixStep0Valid = 0;
             /* Match circuit team size so pool->last_team never thrashes between cktload and DEVload! */
             int init_work = (nz / 16 > (int)state_work) ? (nz / 16) : (int)state_work;
             ngspice_note_circuit_work(ckt, init_work, nz);
@@ -360,7 +371,129 @@ CKTload(CKTcircuit *ckt)
             const double * restrict lat_rhs_dc  = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentDC : NULL;
             const double * restrict lat_rhs_cap = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentCap : NULL;
 
+#if NGSPICE_OPT_ZEN4
+            static int s_dev_init = 0;
+            static int s_step0_dis = 0;
+            static int s_idx_b4v5 = -2;
+            static int s_idx_b4v6 = -2;
+            static int s_idx_vsrc = -2;
+            static int s_idx_isrc = -2;
+            if (!s_dev_init) {
+                s_step0_dis = (getenv("NGSPICE_NO_STEP0") != NULL) ? 1 : 0;
+                for (int k = 0; k < DEVmaxnum; k++) {
+                    if (!DEVices[k] || !DEVices[k]->DEVpublic.name)
+                        continue;
+                    const char *nm = DEVices[k]->DEVpublic.name;
+                    if (strcmp(nm, "BSIM4v5") == 0) s_idx_b4v5 = k;
+                    else if (strcmp(nm, "BSIM4v6") == 0) s_idx_b4v6 = k;
+                    else if (strcmp(nm, "Vsource") == 0) s_idx_vsrc = k;
+                    else if (strcmp(nm, "Isource") == 0) s_idx_isrc = k;
+                }
+                s_dev_init = 1;
+            }
+            int step0_elig = (!s_step0_dis &&
+                              use_active && use_handled &&
+                              tls_count > 0 &&
+                              (ckt->CKTexpFast || size < 2500) &&
+                              (ckt->CKTmode & MODETRAN) &&
+                              !(ckt->CKTmode & (MODEDC | MODEINITTRAN | MODEINITSMSIG | MODEINITJCT | MODEINITFIX)) &&
+                              !ckt->CKTmrSubActive &&
+                              !ckt->CKTsenInfo &&
+                              !ckt->CKTbypass &&
+                              ckt->CKTdiagGmin == 0.0);
+#ifdef XSPICE
+            if (step0_elig && (ckt->CKTadevFlag || g_mif_info.circuit.init || g_mif_info.circuit.anal_init))
+                step0_elig = 0;
+#endif
+            if (step0_elig) {
+                for (int k = 0; k < tls_count; k++) {
+                    int di = tls_devs[k];
+                    int ok_d = 0;
+                    if (di == s_idx_b4v5)
+                        ok_d = BSIM4v5canStep0Delta(ckt->CKThead[di], ckt);
+                    else if (di == s_idx_b4v6)
+                        ok_d = BSIM4v6canStep0Delta(ckt->CKThead[di], ckt);
+                    if (!ok_d) { step0_elig = 0; break; }
+                }
+            }
+            int lin_src_devs[16], lin_src_count = 0;
+            int rem_nl_devs[64], rem_nl_count = 0;
+            int did_delta_eval = 0;
+            if (step0_elig) {
+                for (int ai = 0; ai < n_active; ai++) {
+                    int di = active_devs[ai];
+                    if (handled[di] || !DEVices[di]->DEVload) continue;
+                    if ((di == s_idx_vsrc || di == s_idx_isrc) && lin_src_count < 16)
+                        lin_src_devs[lin_src_count++] = di;
+                    else if (rem_nl_count < 64)
+                        rem_nl_devs[rem_nl_count++] = di;
+                    else {
+                        step0_elig = 0;
+                        break;
+                    }
+                }
+            }
+            if (step0_elig && !(ckt->CKTmode & MODEINITPRED) &&
+                km->KLUmatrixStep0Valid &&
+                km->KLUmatrixStep0JobEpoch == ckt->CKTjobEpoch &&
+                km->KLUmatrixStep0Time == ckt->CKTtime &&
+                km->KLUmatrixStep0Ag0 == cap_ag0 &&
+                km->KLUmatrixStep0Ag1 == ckt->CKTag[1] &&
+                km->KLUmatrixStep0Gmin == ckt->CKTgmin &&
+                km->KLUmatrixStep0HasAx == (rem_nl_count > 0 ? 1 : 0) &&
+                km->KLUmatrixRhsStep0 != NULL && km->KLUmatrixRhsStep0Len >= rhs_len &&
+                (!km->KLUmatrixStep0HasAx || km->KLUmatrixAxStep0 != NULL) &&
+                (!(cap_unit != NULL || want_latent) || km->KLUmatrixResCapValid))
+            {
+                double * restrict ax_s0 = km->KLUmatrixStep0HasAx ? km->KLUmatrixAxStep0 : ax_main;
+                double * restrict rhs_s0 = km->KLUmatrixRhsStep0;
+                int cancel_risk = 0;
+                for (int k = 0; k < tls_count; k++) {
+                    int di = tls_devs[k];
+                    if (di == s_idx_b4v5)
+                        error = BSIM4v5loadKluParStep0Delta(ckt->CKThead[di], ckt, ax_s0, rhs_s0, &cancel_risk);
+                    else
+                        error = BSIM4v6loadKluParStep0Delta(ckt->CKThead[di], ckt, ax_s0, rhs_s0, &cancel_risk);
+                    if (ckt->CKTnoncon)
+                        ckt->CKTtroubleNode = 0;
+                    if (error) return(error);
+                }
+                if (__builtin_expect(!cancel_risk, 1)) {
+                    if (km->KLUmatrixStep0HasAx) {
+                        memcpy(ax_main, ax_s0, (size_t)nz * sizeof(double));
+                        ax_main[nz] = 0.0;
+                    } else {
+                        ax_main[nz] = 0.0;
+                    }
+                    memcpy(rhs_main, rhs_s0, (size_t)rhs_len * sizeof(double));
+                    for (int k = 0; k < state_count; k++) {
+                        int di = state_devs[k];
+                        error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                        if (ckt->CKTnoncon)
+                            ckt->CKTtroubleNode = 0;
+                        if (error) return(error);
+                    }
+                    for (int k = 0; k < rem_nl_count; k++) {
+                        int di = rem_nl_devs[k];
+                        error = DEVices[di]->DEVload(ckt->CKThead[di], ckt);
+                        if (ckt->CKTnoncon)
+                            ckt->CKTtroubleNode = 0;
+                        if (error) return(error);
+                    }
+                    if (!ckt->CKTfromStash)
+                        ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+                    return(OK);
+                }
+                /* Clean refresh of Step0 without re-evaluating BSIM4 blocks */
+                km->KLUmatrixStep0Valid = 0;
+                did_delta_eval = 1;
+            }
+            if (!step0_elig)
+                km->KLUmatrixStep0Valid = 0;
+#endif
+
             if (ckt->CKTmrSubActive) {
+                km->KLUmatrixStep0Valid = 0;
                 SMPkluSubInitLoad(ckt->CKTmatrix, ax_main, rhs_main,
                                   res_base, cap_unit, cap_rhs,
                                   lat_dc, lat_cap, lat_rhs_dc, lat_rhs_cap,
@@ -443,6 +576,86 @@ CKTload(CKTcircuit *ckt)
             memset(rhs_main, 0, (size_t)rhs_len * sizeof(double));
 #endif
 
+#if NGSPICE_OPT_GENERAL && NGSPICE_OPT_ZEN4
+            if (step0_elig) {
+                if (did_delta_eval) {
+                    for (int k = 0; k < tls_count; k++) {
+                        int di = tls_devs[k];
+                        if (di == s_idx_b4v5)
+                            BSIM4v5restampAvxStep0(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                        else
+                            BSIM4v6restampAvxStep0(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                    }
+                } else {
+                    for (int k = 0; k < tls_count; k++) {
+                        int di = tls_devs[k];
+                        error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                        if (ckt->CKTnoncon)
+                            ckt->CKTtroubleNode = 0;
+                        if (error) return(error);
+                    }
+                }
+                for (int k = 0; k < state_count; k++) {
+                    int di = state_devs[k];
+                    error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                    if (ckt->CKTnoncon)
+                        ckt->CKTtroubleNode = 0;
+                    if (error) return(error);
+                }
+                for (int k = 0; k < lin_src_count; k++) {
+                    int di = lin_src_devs[k];
+                    error = DEVices[di]->DEVload(ckt->CKThead[di], ckt);
+                    if (ckt->CKTnoncon)
+                        ckt->CKTtroubleNode = 0;
+                    if (error) return(error);
+                }
+#ifdef XSPICE
+                if (ckt->enh->rshunt_data.enabled) {
+                    gshunt = ckt->enh->rshunt_data.gshunt;
+                    num_nodes = ckt->enh->rshunt_data.num_nodes;
+                    for (i = 0; i < num_nodes; i++)
+                        *(ckt->enh->rshunt_data.diag[i]) += gshunt;
+                    rshunt_done = 1;
+                }
+#endif
+                int need_ax_s0 = (rem_nl_count > 0) ? 1 : 0;
+                if (!km->KLUmatrixRhsStep0 || km->KLUmatrixRhsStep0Len < rhs_len) {
+                    free(km->KLUmatrixRhsStep0);
+                    km->KLUmatrixRhsStep0 = NULL;
+                    km->KLUmatrixRhsStep0Len = 0;
+                    if (posix_memalign((void **)&km->KLUmatrixRhsStep0, 128, (size_t)rhs_len * sizeof(double)) == 0)
+                        km->KLUmatrixRhsStep0Len = rhs_len;
+                }
+                if (need_ax_s0 && !km->KLUmatrixAxStep0) {
+                    if (posix_memalign((void **)&km->KLUmatrixAxStep0, 128, ((size_t)nz + 1) * sizeof(double)) != 0)
+                        km->KLUmatrixAxStep0 = NULL;
+                }
+                if (km->KLUmatrixRhsStep0 && (!need_ax_s0 || km->KLUmatrixAxStep0)) {
+                    memcpy(km->KLUmatrixRhsStep0, rhs_main, (size_t)rhs_len * sizeof(double));
+                    if (need_ax_s0) {
+                        memcpy(km->KLUmatrixAxStep0, ax_main, (size_t)nz * sizeof(double));
+                        km->KLUmatrixAxStep0[nz] = 0.0;
+                    }
+                    km->KLUmatrixStep0Valid = 1;
+                    km->KLUmatrixStep0HasAx = need_ax_s0;
+                    km->KLUmatrixStep0JobEpoch = ckt->CKTjobEpoch;
+                    km->KLUmatrixStep0Time  = ckt->CKTtime;
+                    km->KLUmatrixStep0Ag0   = cap_ag0;
+                    km->KLUmatrixStep0Ag1   = ckt->CKTag[1];
+                    km->KLUmatrixStep0Gmin  = ckt->CKTgmin;
+                } else {
+                    km->KLUmatrixStep0Valid = 0;
+                }
+                for (int k = 0; k < rem_nl_count; k++) {
+                    int di = rem_nl_devs[k];
+                    error = DEVices[di]->DEVload(ckt->CKThead[di], ckt);
+                    if (ckt->CKTnoncon)
+                        ckt->CKTtroubleNode = 0;
+                    if (error) return(error);
+                }
+                goto after_device_loads;
+            }
+#endif
             for (int k = 0; k < tls_count; k++) {
                 int di = tls_devs[k];
                 error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
@@ -570,7 +783,7 @@ after_device_loads:
     /* gtri - begin - Put resistors to ground at all nodes. */
     /* Value of resistor is set by new "rshunt" option.     */
 
-    if (ckt->enh->rshunt_data.enabled) {
+    if (!rshunt_done && ckt->enh->rshunt_data.enabled) {
         gshunt = ckt->enh->rshunt_data.gshunt;
         num_nodes = ckt->enh->rshunt_data.num_nodes;
         for (i = 0; i < num_nodes; i++) {
@@ -709,6 +922,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
     double startTime = ckt->CKTfromStash ? 0.0 : SPfrontEnd->IFseconds();
     int size = SMPmatSize(ckt->CKTmatrix);
     KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+    km->KLUmatrixStep0Valid = 0;
     int nz = (int)km->KLUmatrixNZ;
     int rhs_len = (int)km->KLUmatrixNrhs + 1;
     if (rhs_len < size + 1)

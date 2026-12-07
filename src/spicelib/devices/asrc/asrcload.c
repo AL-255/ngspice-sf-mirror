@@ -152,12 +152,56 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
             /*
              * Fill the vector of values from the previous solution
              */
-            for (i = 0; i < here->ASRCtree->numVars; i++)
+            int nvars_nl = here->ASRCtree->numVars;
+            for (i = 0; i < nvars_nl; i++)
                 asrc_vals[i] = ckt->CKTrhsOld[here->ASRCvars[i]];
 
-            if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &rhs, asrc_vals, asrc_derivs) != OK) {
-                fprintf(stderr, "    in line %s\n\n", here->gen.GENname);
-                return(E_BADPARM);
+#if NGSPICE_OPT_GENERAL
+            int hit_eval_cache = 0;
+            if (nvars_nl <= 8 && here->ASRCevalValid &&
+                !(ckt->CKTmode & MODEINITSMSIG) &&
+                here->ASRCevalTime == ckt->CKTtime &&
+                here->ASRCevalGmin == ckt->CKTgmin)
+            {
+                int ok_c = 1;
+                for (i = 0; i < nvars_nl; i++) {
+                    if (asrc_vals[i] != here->ASRCevalVals[i]) {
+                        ok_c = 0;
+                        break;
+                    }
+                }
+                if (ok_c) {
+                    for (i = 0; i < nvars_nl; i++)
+                        asrc_derivs[i] = here->ASRCevalDerivs[i];
+                    rhs = here->ASRCevalRhs;
+                    hit_eval_cache = 1;
+                }
+            }
+            if (!hit_eval_cache)
+#endif
+            {
+                if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &rhs, asrc_vals, asrc_derivs) != OK) {
+                    fprintf(stderr, "    in line %s\n\n", here->gen.GENname);
+                    return(E_BADPARM);
+                }
+#if NGSPICE_OPT_GENERAL
+                if (nvars_nl <= 8 && isfinite(rhs)) {
+                    int all_fin = 1;
+                    for (i = 0; i < nvars_nl; i++) {
+                        if (!isfinite(asrc_derivs[i])) { all_fin = 0; break; }
+                    }
+                    if (all_fin) {
+                        for (i = 0; i < nvars_nl; i++) {
+                            here->ASRCevalVals[i]   = asrc_vals[i];
+                            here->ASRCevalDerivs[i] = asrc_derivs[i];
+                        }
+                        here->ASRCevalRhs   = rhs;
+                        here->ASRCevalTime  = ckt->CKTtime;
+                        here->ASRCevalGmin  = ckt->CKTgmin;
+                        here->ASRCevalValid = 1;
+                    }
+                }
+#endif
             }
 
             /* The convergence test */
@@ -251,10 +295,50 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
                 }
                 for (int i = 0; i < nvars; i++)
                     asrc_vals[i] = xold[here->ASRCvars[i]];
-                if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &val,
-                                           asrc_vals, asrc_derivs) != OK)
+#if NGSPICE_OPT_GENERAL
+                int hit_eval_cache = 0;
+                if (nvars <= 8 && here->ASRCevalValid &&
+                    here->ASRCevalTime == ckt->CKTtime &&
+                    here->ASRCevalGmin == ckt->CKTgmin)
                 {
-                    return (-1);
+                    int ok_c = 1;
+                    for (int i = 0; i < nvars; i++) {
+                        if (asrc_vals[i] != here->ASRCevalVals[i]) {
+                            ok_c = 0;
+                            break;
+                        }
+                    }
+                    if (ok_c) {
+                        val = here->ASRCevalRhs;
+                        hit_eval_cache = 1;
+                    }
+                }
+                if (!hit_eval_cache)
+#endif
+                {
+                    if (here->ASRCtree->IFeval(here->ASRCtree, ckt->CKTgmin, &val,
+                                               asrc_vals, asrc_derivs) != OK)
+                    {
+                        return (-1);
+                    }
+#if NGSPICE_OPT_GENERAL
+                    if (nvars <= 8 && isfinite(val)) {
+                        int all_fin = 1;
+                        for (int i = 0; i < nvars; i++) {
+                            if (!isfinite(asrc_derivs[i])) { all_fin = 0; break; }
+                        }
+                        if (all_fin) {
+                            for (int i = 0; i < nvars; i++) {
+                                here->ASRCevalVals[i]   = asrc_vals[i];
+                                here->ASRCevalDerivs[i] = asrc_derivs[i];
+                            }
+                            here->ASRCevalRhs   = val;
+                            here->ASRCevalTime  = ckt->CKTtime;
+                            here->ASRCevalGmin  = ckt->CKTgmin;
+                            here->ASRCevalValid = 1;
+                        }
+                    }
+#endif
                 }
             }
             here->ASRCprev_value = val;
