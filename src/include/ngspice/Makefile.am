@@ -7,6 +7,7 @@ noinst_HEADERS = \
 	bdrydefs.h	\
 	bool.h		\
 	bsim4_avx512_core.h \
+	bsim4_avx512_fp32.h \
 	bsim4_avx512_glue.h \
     btf.h \
 	carddefs.h	\
