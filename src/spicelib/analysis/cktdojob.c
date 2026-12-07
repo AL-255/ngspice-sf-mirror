@@ -56,6 +56,12 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
     ckt->CKTindverbosity = task->TSKindverbosity;
     ckt->CKTxmu = task->TSKxmu;
     ckt->CKTbypass = task->TSKbypass;
+    ckt->CKTexpFast = task->TSKexpFast;
+    if (!ckt->CKTexpFast) {
+        const char *ef = getenv("NGSPICE_EXP_FAST");
+        if (ef && ef[0] && ef[0] != '0')
+            ckt->CKTexpFast = atoi(ef);
+    }
     ckt->CKTdcMaxIter = task->TSKdcMaxIter;
     ckt->CKTdcTrcvMaxIter = task->TSKdcTrcvMaxIter;
     ckt->CKTtranMaxIter = task->TSKtranMaxIter;

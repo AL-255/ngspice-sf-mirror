@@ -375,6 +375,7 @@ struct CKTcircuit {
     int CKTtaPredActive;
     int CKTtaLastIter;
 #endif
+    int CKTexpFast;
 };
 
 

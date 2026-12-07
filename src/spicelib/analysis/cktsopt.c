@@ -114,6 +114,9 @@ CKTsetOpt(CKTcircuit *ckt, JOB *anal, int opt, IFvalue *val)
     case OPT_BYPASS:
         task->TSKbypass = val->iValue;
         break;
+    case OPT_EXP_FAST:
+        task->TSKexpFast = val->iValue;
+        break;
     case OPT_INDVERBOSITY:
         task->TSKindverbosity = val->iValue;
         break;
@@ -380,7 +383,8 @@ static IFparm OPTtbl[] = {
  { "ltereltol", OPT_LTERELTOL,IF_SET | IF_REAL ,"Relative error tolerence" },
  { "lteabstol", OPT_LTEABSTOL,IF_SET | IF_REAL,"Absolute error tolerence" },
  { "ltetrtol", OPT_LTETRTOL,IF_SET | IF_REAL,"Truncation error overestimation factor" },
- { "newtrunc", OPT_NEWTRUNC,IF_SET | IF_FLAG,"voltage controlled truncation" }
+ { "newtrunc", OPT_NEWTRUNC,IF_SET | IF_FLAG,"voltage controlled truncation" },
+ { "exp_fast", OPT_EXP_FAST,IF_SET | IF_INTEGER,"Experimental fast mixed-signal simulation mode" }
 
 };
 

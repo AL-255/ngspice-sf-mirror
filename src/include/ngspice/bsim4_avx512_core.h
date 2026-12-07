@@ -560,6 +560,12 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t has_ud;
     uint8_t xpart_mode;    /* 0=all <0.5 (40/60), 1=all >0.5 (0/100), 2=all ==0.5 (50/50), 3=mixed */
     uint8_t has_trap_tunnel;
+    uint8_t is_digital_blk;
+    __mmask8 m_sb_eq;
+    __mmask8 m_db_eq;
+    __mmask8 m_lut_elig;
+    int16_t lutGeomId[8];
+    void   *lutSet;
 
     /* Per-lane scalar metadata for gather/scatter & state access */
     v8d vcrit_v;
@@ -588,12 +594,16 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t n_active;
     uint8_t m_has_dint;
     uint8_t m_has_sint;
+    uint8_t is_digital_blk;
+    uint8_t pending_lanes;
 
     /* Hot Level-1 / convTest / limiting fields */
     v8d von;
     v8d last_vds, last_vgs, last_vbs;
     v8d Idtot, cd_g, cd_d, cd_b;
     v8d Ibtot, cb_g, cb_d, cb_b;
+    v8d base_vds, base_vgs, base_vbs;
+    v8d base_Idtot, base_Ibtot;
 
     /* Level-1 cached matrix/RHS stamps (already multiplied by m) */
     double st_rhsd[8], st_rhsg[8], st_rhsb[8], st_rhss[8];
@@ -656,7 +666,7 @@ typedef struct __attribute__((aligned(64))) {
 #define B4_NUM_PARAM_V8   (offsetof(BSIM4Avx512Block, m_ngate_valid) / sizeof(v8d))
 #define B4_PARAM_PADDED   (((B4_NUM_PARAM_V8) + 7u) & ~7u)
 #define B4_NUM_MASKS      42
-#define B4_DYN_R1_VECS    32
+#define B4_DYN_R1_VECS    37
 #define B4_DYN_R2_VECS    43
 
 typedef struct __attribute__((aligned(64))) {
@@ -693,6 +703,8 @@ typedef struct {
     int                cfNeedsSync;
     int               *cfFastList;
     unsigned char     *cfIsFastBlk;
+    unsigned char     *isAnalogNode;
+    void              *lutSet;
 } BSIM4AvxLatentState;
 
 _Static_assert(offsetof(BSIM4Avx512Block, m_ngate_valid) % sizeof(v8d) == 0,
@@ -757,6 +769,52 @@ b4_transpose_8x8(
     dst[7] = _mm512_shuffle_f64x2(c3, c7, 0xdd);
 }
 
+/* Unaligned 8x8 AVX-512 double transpose for 32B-aligned 2D LUT corner pairs */
+static inline void
+b4_transpose_8x8_u(
+    const double * restrict r0, const double * restrict r1,
+    const double * restrict r2, const double * restrict r3,
+    const double * restrict r4, const double * restrict r5,
+    const double * restrict r6, const double * restrict r7,
+    v8d * restrict dst)
+{
+    v8d a0 = _mm512_loadu_pd(r0);
+    v8d a1 = _mm512_loadu_pd(r1);
+    v8d a2 = _mm512_loadu_pd(r2);
+    v8d a3 = _mm512_loadu_pd(r3);
+    v8d a4 = _mm512_loadu_pd(r4);
+    v8d a5 = _mm512_loadu_pd(r5);
+    v8d a6 = _mm512_loadu_pd(r6);
+    v8d a7 = _mm512_loadu_pd(r7);
+
+    v8d b0 = _mm512_unpacklo_pd(a0, a1);
+    v8d b1 = _mm512_unpackhi_pd(a0, a1);
+    v8d b2 = _mm512_unpacklo_pd(a2, a3);
+    v8d b3 = _mm512_unpackhi_pd(a2, a3);
+    v8d b4 = _mm512_unpacklo_pd(a4, a5);
+    v8d b5 = _mm512_unpackhi_pd(a4, a5);
+    v8d b6 = _mm512_unpacklo_pd(a6, a7);
+    v8d b7 = _mm512_unpackhi_pd(a6, a7);
+
+    v8d c0 = _mm512_shuffle_f64x2(b0, b2, 0x88);
+    v8d c1 = _mm512_shuffle_f64x2(b1, b3, 0x88);
+    v8d c2 = _mm512_shuffle_f64x2(b0, b2, 0xdd);
+    v8d c3 = _mm512_shuffle_f64x2(b1, b3, 0xdd);
+    v8d c4 = _mm512_shuffle_f64x2(b4, b6, 0x88);
+    v8d c5 = _mm512_shuffle_f64x2(b5, b7, 0x88);
+    v8d c6 = _mm512_shuffle_f64x2(b4, b6, 0xdd);
+    v8d c7 = _mm512_shuffle_f64x2(b5, b7, 0xdd);
+
+    dst[0] = _mm512_shuffle_f64x2(c0, c4, 0x88);
+    dst[1] = _mm512_shuffle_f64x2(c1, c5, 0x88);
+    dst[2] = _mm512_shuffle_f64x2(c2, c6, 0x88);
+    dst[3] = _mm512_shuffle_f64x2(c3, c7, 0x88);
+    dst[4] = _mm512_shuffle_f64x2(c0, c4, 0xdd);
+    dst[5] = _mm512_shuffle_f64x2(c1, c5, 0xdd);
+    dst[6] = _mm512_shuffle_f64x2(c2, c6, 0xdd);
+    dst[7] = _mm512_shuffle_f64x2(c3, c7, 0xdd);
+}
+
 /*
  * Fast Level-1 state sync helper: when a block (or subset of lanes in write_mask)
  * hits Level-1 with small nonzero dv, update CKTstate0 voltages & first-order
@@ -764,16 +822,35 @@ b4_transpose_8x8(
  * stay accurate to O(dv^2), without re-evaluating BSIM4 physics or stamps.
  */
 static inline void
+bsim4_avx512_update_conv_lin_mask(
+    BSIM4Avx512Dyn * restrict dyn,
+    v8d vds, v8d vgs, v8d vbs,
+    __mmask8 upd_mask)
+{
+    v8d dvds = vds - dyn->base_vds;
+    v8d dvgs = vgs - dyn->base_vgs;
+    v8d dvbs = vbs - dyn->base_vbs;
+    v8d id_lin = dyn->base_Idtot + dyn->cd_g * dvgs + dyn->cd_d * dvds + dyn->cd_b * dvbs;
+    v8d ib_lin = dyn->base_Ibtot + dyn->cb_g * dvgs + dyn->cb_d * dvds + dyn->cb_b * dvbs;
+    dyn->last_vds = v8_sel(upd_mask, vds, dyn->last_vds);
+    dyn->last_vgs = v8_sel(upd_mask, vgs, dyn->last_vgs);
+    dyn->last_vbs = v8_sel(upd_mask, vbs, dyn->last_vbs);
+    dyn->Idtot    = v8_sel(upd_mask, id_lin, dyn->Idtot);
+    dyn->Ibtot    = v8_sel(upd_mask, ib_lin, dyn->Ibtot);
+}
+
+static inline void
 bsim4_avx512_l1_sync_state_mask(
-    const BSIM4Avx512Dyn * restrict dyn,
+    BSIM4Avx512Dyn * restrict dyn,
     v8d vds, v8d vgs, v8d vbs,
     double ag0,
     double * restrict s0,
     __mmask8 write_mask)
 {
-    v8d dvds = vds - dyn->last_vds;
-    v8d dvgs = vgs - dyn->last_vgs;
-    v8d dvbs = vbs - dyn->last_vbs;
+    bsim4_avx512_update_conv_lin_mask(dyn, vds, vgs, vbs, write_mask);
+    v8d dvds = vds - dyn->base_vds;
+    v8d dvgs = vgs - dyn->base_vgs;
+    v8d dvbs = vbs - dyn->base_vbs;
     v8d dvgb = dvgs - dvbs;
     v8d dvbd = dvbs - dvds;
 
@@ -814,7 +891,7 @@ bsim4_avx512_l1_sync_state_mask(
 
 static inline void
 bsim4_avx512_l1_sync_state(
-    const BSIM4Avx512Dyn * restrict dyn,
+    BSIM4Avx512Dyn * restrict dyn,
     v8d vds, v8d vgs, v8d vbs,
     double ag0,
     double * restrict s0)
@@ -850,9 +927,10 @@ bsim4_avx512_integrate_and_assemble_mask(
     v8d dqg = v8_set1(0.0), dqd = v8_set1(0.0), dqb = v8_set1(0.0);
 
     if (has_dv) {
-        v8d dvds = vds - dyn->last_vds;
-        v8d dvgs = vgs - dyn->last_vgs;
-        v8d dvbs = vbs - dyn->last_vbs;
+        bsim4_avx512_update_conv_lin_mask(dyn, vds, vgs, vbs, write_mask);
+        v8d dvds = vds - dyn->base_vds;
+        v8d dvgs = vgs - dyn->base_vgs;
+        v8d dvbs = vbs - dyn->base_vbs;
         v8d dvgb = dvgs - dvbs;
         v8d dvbd = dvbs - dvds;
         dqg = dyn->Cggb * dvgb - dyn->Cgdb * dvbd - dyn->Cgsb * dvbs;
@@ -867,38 +945,80 @@ bsim4_avx512_integrate_and_assemble_mask(
         v8_store(lqg, dyn->qg_st + dqg);
         v8_store(lqd, dyn->qd_st + dqd);
 
-        unsigned int m = (unsigned int)write_mask;
-        while (m) {
-            int lane = __builtin_ctz(m);
-            m &= m - 1u;
+        if (__builtin_expect(write_mask == 0xFFu && is_gear2, 1)) {
+            for (int lane = 0; lane < 8; lane++) {
+                int st = dyn->stateBase[lane];
+                double qb = lqb[lane], qg = lqg[lane], qd = lqd[lane];
+                s0[st + 0]  = lvbd[lane];
+                s0[st + 1]  = lvbs[lane];
+                s0[st + 2]  = lvgs[lane];
+                s0[st + 3]  = lvds[lane];
+                s0[st + 11] = qb;
+                s0[st + 13] = qg;
+                s0[st + 15] = qd;
+                double hb = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                double hg = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                double hd = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+                a_hb[lane] = hb; a_hg[lane] = hg; a_hd[lane] = hd;
+                s0[st + 12] = a_cqb[lane] = hb + ag0 * qb;
+                s0[st + 14] = a_cqg[lane] = hg + ag0 * qg;
+                s0[st + 16] = a_cqd[lane] = hd + ag0 * qd;
+            }
+        } else {
+            unsigned int m = (unsigned int)write_mask;
+            while (m) {
+                int lane = __builtin_ctz(m);
+                m &= m - 1u;
+                int st = dyn->stateBase[lane];
+                double qb = lqb[lane], qg = lqg[lane], qd = lqd[lane];
+                s0[st + 0]  = lvbd[lane];
+                s0[st + 1]  = lvbs[lane];
+                s0[st + 2]  = lvgs[lane];
+                s0[st + 3]  = lvds[lane];
+                s0[st + 11] = qb;
+                s0[st + 13] = qg;
+                s0[st + 15] = qd;
+
+                double hb, hg, hd;
+                if (is_gear3) {
+                    hb = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                    hg = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                    hd = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15];
+                } else if (is_gear2) {
+                    hb = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+                    hg = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+                    hd = ag2 * s2[st + 15] + ag1 * s1[st + 15];
+                } else if (is_trap2) {
+                    hb = -s1[st + 12] * ag1 - ag0 * s1[st + 11];
+                    hg = -s1[st + 14] * ag1 - ag0 * s1[st + 13];
+                    hd = -s1[st + 16] * ag1 - ag0 * s1[st + 15];
+                } else {
+                    hb = ag1 * s1[st + 11];
+                    hg = ag1 * s1[st + 13];
+                    hd = ag1 * s1[st + 15];
+                }
+                a_hb[lane] = hb; a_hg[lane] = hg; a_hd[lane] = hd;
+                s0[st + 12] = a_cqb[lane] = hb + ag0 * qb;
+                s0[st + 14] = a_cqg[lane] = hg + ag0 * qg;
+                s0[st + 16] = a_cqd[lane] = hd + ag0 * qd;
+            }
+        }
+    } else if (__builtin_expect(write_mask == 0xFFu && is_gear2, 1)) {
+        for (int lane = 0; lane < 8; lane++) {
             int st = dyn->stateBase[lane];
-            double qb = lqb[lane], qg = lqg[lane], qd = lqd[lane];
-            s0[st + 0]  = lvbd[lane];
-            s0[st + 1]  = lvbs[lane];
-            s0[st + 2]  = lvgs[lane];
-            s0[st + 3]  = lvds[lane];
+            double qb = dyn->a_qb[lane];
+            double qg = dyn->a_qg[lane];
+            double qd = dyn->a_qd[lane];
+            s0[st + 0]  = dyn->a_vbd[lane];
+            s0[st + 1]  = dyn->a_vbs[lane];
+            s0[st + 2]  = dyn->a_vgs[lane];
+            s0[st + 3]  = dyn->a_vds[lane];
             s0[st + 11] = qb;
             s0[st + 13] = qg;
             s0[st + 15] = qd;
-
-            double hb, hg, hd;
-            if (is_gear3) {
-                hb = ag3 * s3[st + 11] + ag2 * s2[st + 11] + ag1 * s1[st + 11];
-                hg = ag3 * s3[st + 13] + ag2 * s2[st + 13] + ag1 * s1[st + 13];
-                hd = ag3 * s3[st + 15] + ag2 * s2[st + 15] + ag1 * s1[st + 15];
-            } else if (is_gear2) {
-                hb = ag2 * s2[st + 11] + ag1 * s1[st + 11];
-                hg = ag2 * s2[st + 13] + ag1 * s1[st + 13];
-                hd = ag2 * s2[st + 15] + ag1 * s1[st + 15];
-            } else if (is_trap2) {
-                hb = -s1[st + 12] * ag1 - ag0 * s1[st + 11];
-                hg = -s1[st + 14] * ag1 - ag0 * s1[st + 13];
-                hd = -s1[st + 16] * ag1 - ag0 * s1[st + 15];
-            } else {
-                hb = ag1 * s1[st + 11];
-                hg = ag1 * s1[st + 13];
-                hd = ag1 * s1[st + 15];
-            }
+            double hb = ag2 * s2[st + 11] + ag1 * s1[st + 11];
+            double hg = ag2 * s2[st + 13] + ag1 * s1[st + 13];
+            double hd = ag2 * s2[st + 15] + ag1 * s1[st + 15];
             a_hb[lane] = hb; a_hg[lane] = hg; a_hd[lane] = hd;
             s0[st + 12] = a_cqb[lane] = hb + ag0 * qb;
             s0[st + 14] = a_cqg[lane] = hg + ag0 * qg;
@@ -964,6 +1084,12 @@ bsim4_avx512_integrate_and_assemble_mask(
     v8_store(dyn->st_rhsg, mceqqg);
     v8_store(dyn->st_rhsb, dyn->mdc_rhsb - mceqqb);
     v8_store(dyn->st_rhss, dyn->mdc_rhss + mceqqg + mceqqb + mceqqd);
+
+    /* When reusing cached physics on a full-block L2 hit at identical ag0,
+     * all 16 matrix stamps st_v34..st_v61 are already bit-exact in dyn! */
+    __mmask8 full_mask = (__mmask8)((1u << dyn->n_active) - 1u);
+    if (has_dv && write_mask == full_mask && dyn->stamp_valid && dyn->last_ag0 == ag0)
+        return;
 
     v8d v34 = dyn->Cggb * vm_ag0;
     v8d v35 = dyn->Cgdb * vm_ag0;
@@ -1054,9 +1180,9 @@ bsim4_avx512_eval_block(
     v8d vgd = vgs - vds;
     v8d vgb = vgs - vbs;
 
-    dyn->last_vds = vds;
-    dyn->last_vgs = vgs;
-    dyn->last_vbs = vbs;
+    dyn->base_vds = dyn->last_vds = vds;
+    dyn->base_vgs = dyn->last_vgs = vgs;
+    dyn->base_vbs = dyn->last_vbs = vbs;
 
     /* ===================================================================== */
     /* 1. Source/Drain Junction Diodes (dioMod == 1)                         */
@@ -2721,6 +2847,8 @@ bsim4_avx512_eval_block(
         v8d cbd_f  = -gbd - (Gbd + Ggidld) + Ggislg + Ggislb + Ggisls;
         v8d cbd_r  = -gbd + (Gbb + Ggislb) + (Gbg + Ggislg) + (Gbd + Ggisld - Ggidls);
         dyn->cb_d  = v8_sel(m_fwd, cbd_f, cbd_r);
+        dyn->base_Idtot = dyn->Idtot;
+        dyn->base_Ibtot = dyn->Ibtot;
     }
 
     /* Only scatter 24 AoS instance fields when explicitly requested (e.g., .save @m[...]) */

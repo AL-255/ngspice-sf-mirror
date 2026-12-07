@@ -42,6 +42,7 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
         tsk->TSKindverbosity    = def->TSKindverbosity;
         tsk->TSKxmu             = def->TSKxmu;
         tsk->TSKbypass          = def->TSKbypass;
+        tsk->TSKexpFast         = def->TSKexpFast;
         tsk->TSKdcMaxIter       = def->TSKdcMaxIter;
         tsk->TSKdcTrcvMaxIter   = def->TSKdcTrcvMaxIter;
         tsk->TSKtranMaxIter     = def->TSKtranMaxIter;
@@ -103,6 +104,7 @@ CKTnewTask(CKTcircuit *ckt, TSKtask **taskPtr, IFuid taskName, TSKtask **defPtr)
         tsk->TSKnewtrunc        = 0;
         tsk->TSKtrtol           = 7.;
         tsk->TSKbypass          = 0;
+        tsk->TSKexpFast         = 0;
         tsk->TSKtranMaxIter     = 10;
         tsk->TSKdcMaxIter       = 100;
         tsk->TSKdcTrcvMaxIter   = 50;

@@ -34,6 +34,7 @@ struct TSKtask {
 #endif
 
     int TSKbypass;
+    int TSKexpFast;
     int TSKdcMaxIter;       /* iteration limit for dc op.  (itl1) */
     int TSKdcTrcvMaxIter;   /* iteration limit for dc tran. curv (itl2) */
     int TSKtranMaxIter;     /* iteration limit for each timepoint for tran*/
