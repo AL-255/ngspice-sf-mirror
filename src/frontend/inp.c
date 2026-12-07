@@ -57,6 +57,9 @@ Author: 1985 Wayne A. Christopher
 #endif
 
 static struct card *com_options = NULL;
+#if NGSPICE_OPT_GENERAL
+int ng_source_skip_deck_copies = 0;
+#endif
 static struct card *mc_deck = NULL;
 static struct card *recent_deck = NULL;
 
@@ -1306,8 +1309,11 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
             comfile = TRUE;
         /* save a copy of the deck for later reloading with 'mc_source' */
         if (deck && !comfile) {
-        /* stored to new circuit ci_mcdeck in fcn */
+#if NGSPICE_OPT_GENERAL
+            mc_deck = ng_source_skip_deck_copies ? NULL : inp_deckcopy_oc(deck);
+#else
             mc_deck = inp_deckcopy_oc(deck);
+#endif
         }
         double t_ra2 = s_setup_prof ? seconds() : 0.0;
         if (s_setup_prof && deck && !comfile && filename)
@@ -1384,7 +1390,11 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
            Check for .option cshunt=val and set a global variable cshunt_value */
         eval_opt(options);
         /* copy a deck before subckt substitution. */
+#if NGSPICE_OPT_GENERAL
+        realdeck = ng_source_skip_deck_copies ? NULL : inp_deckcopy(deck);
+#else
         realdeck = inp_deckcopy(deck);
+#endif
 
         /* Save the title before INPgetTitle gets it. */
         tt = copy(deck->line);

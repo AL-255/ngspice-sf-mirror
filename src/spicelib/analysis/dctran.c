@@ -816,16 +816,17 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     memset(step_is_be, 0, sizeof(step_is_be));
     int n_steps = 0;
     double dt_ramp = t2_step - t1_step;
-    const int n_ramp_steps = probe_only ? 2 : 4;
+    const int fast_lti = (probe_only && ckt->CKTexpFast);
+    const int n_ramp_steps = probe_only ? (fast_lti ? 1 : 2) : 4;
     double h1 = dt_ramp / (double)n_ramp_steps;
     for (int s = 0; s < n_ramp_steps; s++)
         step_dt[n_steps++] = h1;
 
     double t_after_ramp = t2_step;
     double rem_after_ramp = ckt->CKTfinalTime - t_after_ramp;
-    const int n_act_steps = probe_only ? 22 : 34;
-    const int n_tail_steps = probe_only ? 20 : 32;
-    double span2 = (double)n_act_steps * ckt->CKTstep;
+    const int n_act_steps = probe_only ? (fast_lti ? 14 : 20) : 34;
+    const int n_tail_steps = probe_only ? (fast_lti ? 11 : 18) : 32;
+    double span2 = fast_lti ? (20.0 * ckt->CKTstep) : ((double)n_act_steps * ckt->CKTstep);
     if (span2 >= 0.90 * rem_after_ramp) {
         int ns2 = probe_only ? 32 : 48;
         if (use_trap) {
@@ -956,8 +957,12 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         if (probe_only) {
             if (fabs(dx_cur[peq0]) > 0.035)
                 return 0;
-            int probe_near_inf = (t_cur > t2_step + 4.0 * ckt->CKTstep &&
-                                  fabs(dx_cur[peq0] - dx_inf[peq0]) <= 6.0e-6);
+            const double p_settle_tol = fast_lti ? 3.5e-5 : 1.5e-5;
+            const double i_settle_tol = fast_lti ? 1.8e-4 : 8.5e-5;
+            const double min_settle_t = t2_step + (fast_lti ? 3.0 : 4.0) * ckt->CKTstep;
+            int probe_near_inf = (t_cur > min_settle_t &&
+                                  fabs(dx_cur[peq0] - dx_inf[peq0]) <= p_settle_tol &&
+                                  fabs(dx_cur[peq0] - dx_prev1[peq0]) <= p_settle_tol);
             double max_rem = 0.0;
             if (probe_near_inf) {
                 for (int i = 0; i < n; i++) {
@@ -985,8 +990,8 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
             dx_prev2 = dx_prev1;
             dx_prev1 = dx_cur;
             dx_cur   = tmp_rot;
-            if (probe_near_inf && max_rem <= 4.0e-5) {
-                if (prev_settled) {
+            if (probe_near_inf && max_rem <= i_settle_tol) {
+                if (prev_settled || fast_lti) {
                     double pv_inf = x0[peq0 + 1] + gamma[peq0] * dx_inf[peq0];
                     if (pv_inf > ckt->CKTprobeResMax)
                         ckt->CKTprobeResMax = pv_inf;

@@ -1957,6 +1957,19 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
                     struct card *m_prev = cc;
                     struct card *mp = cc->nextcard;
                     while (mp) {
+                        if (m_ctrl_d == 0 && m_sub_d == 0 && mp->compmod == -77) {
+                            mp->compmod = 0;
+                            struct card *nxt = mp->nextcard;
+                            m_prev->nextcard = nxt;
+                            mp->nextcard = NULL;
+                            if (detached_models_tail)
+                                detached_models_tail->nextcard = mp;
+                            else
+                                detached_models_head = mp;
+                            detached_models_tail = mp;
+                            mp = nxt;
+                            continue;
+                        }
                         const char *ls = skip_ws(mp->line);
                         if (ciprefix(".control", ls)) { m_ctrl_d++; m_prev = mp; mp = mp->nextcard; continue; }
                         if (ciprefix(".endc", ls)) { if (m_ctrl_d > 0) m_ctrl_d--; m_prev = mp; mp = mp->nextcard; continue; }
@@ -2290,11 +2303,6 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             detached_ctrl_anchor->nextcard = detached_ctrl_head;
             detached_ctrl_anchor = NULL;
         }
-        if (detached_models_head && detached_models_tail) {
-            detached_models_tail->nextcard = cc->nextcard;
-            cc->nextcard = detached_models_head;
-            detached_models_head = detached_models_tail = NULL;
-        }
 #endif
 
         /* get max. line length and number of lines in input deck,
@@ -2320,6 +2328,18 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
             if (no_braces < braces_per_line)
                 no_braces = braces_per_line;
         }
+
+#if NGSPICE_OPT_GENERAL
+        if (detached_models_head && detached_models_tail) {
+            for (struct card *dm = detached_models_head; dm; dm = dm->nextcard)
+                dm->linenum = ++dynmaxline;
+            if (max_line_length < 4096)
+                max_line_length = 4096;
+            detached_models_tail->nextcard = cc->nextcard;
+            cc->nextcard = detached_models_head;
+            detached_models_head = detached_models_tail = NULL;
+        }
+#endif
 
         if (ft_ngdebug) {
             FILE *fd = fopen("debug-out.txt", "w");

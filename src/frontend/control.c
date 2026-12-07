@@ -28,6 +28,26 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 extern struct dbcomm *dbs;
 extern void NIresetwarnmsg(void);
 extern int ft_find_analysis(char *name);
+extern int ng_source_skip_deck_copies;
+
+static bool
+control_ast_needs_deck_copy(const struct control *root)
+{
+    for (const struct control *c = root; c; c = c->co_next) {
+        if (c->co_text && c->co_text->wl_word) {
+            const char *w = c->co_text->wl_word;
+            if (strcasecmp(w, "mc_source") == 0 || strcasecmp(w, "reset") == 0 ||
+                strcasecmp(w, "rset") == 0 || strcasecmp(w, "alterparam") == 0 ||
+                strcasecmp(w, "listing") == 0 || strcasecmp(w, "edit") == 0)
+                return TRUE;
+        }
+        if (c->co_children && control_ast_needs_deck_copy(c->co_children))
+            return TRUE;
+        if (c->co_elseblock && control_ast_needs_deck_copy(c->co_elseblock))
+            return TRUE;
+    }
+    return FALSE;
+}
 extern bool com_let_resolve_fast_lhs(char *lhs, struct dvec **out_vec, bool *out_has_idx, int *out_idx);
 extern bool com_let_fast_line(char *line);
 extern bool com_alter_try_fast_wl(wordlist *wl);
@@ -822,8 +842,19 @@ docommand_try_fast(struct control *bl)
         (cname[0] == 's' || cname[0] == 'S') && strcasecmp(cname, "source") == 0 &&
         bl->co_text->wl_next->wl_word != NULL && bl->co_text->wl_next->wl_word[0] != ';')
     {
+        static const struct control *s_checked_root = NULL;
+        static bool s_needs_copy = TRUE;
+        const struct control *cur_root = (stackp >= 0 && stackp < CONTROLSTACKSIZE) ? control[stackp] : NULL;
+        if (cur_root != NULL && cur_root != s_checked_root) {
+            s_checked_root = cur_root;
+            s_needs_copy = control_ast_needs_deck_copy(cur_root);
+        }
+        int prev_skip = ng_source_skip_deck_copies;
+        if (cur_root != NULL && !s_needs_copy && !ft_ngdebug)
+            ng_source_skip_deck_copies = 1;
         ng_cmd_fast_clean = 0;
         command->co_func(bl->co_text->wl_next);
+        ng_source_skip_deck_copies = prev_skip;
         if (bl->co_vlink2_clean || ng_cmd_fast_clean)
             ng_skip_vlink2_gc = 1;
         cp_periodic();

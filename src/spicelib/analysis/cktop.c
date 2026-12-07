@@ -104,7 +104,7 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
             double saved_reltol = ckt->CKTreltol;
             double saved_vntol  = ckt->CKTvoltTol;
             double saved_abstol = ckt->CKTabstol;
-            double wmult = 0.50;
+            double wmult = ckt->CKTexpFast ? 1.50 : 0.55;
             ckt->CKTreltol  = saved_reltol * wmult;
             ckt->CKTvoltTol = saved_vntol  * wmult;
             ckt->CKTabstol  = saved_abstol * wmult;
@@ -136,13 +136,16 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
 #endif
 #if NGSPICE_OPT_GENERAL
         int cold_op_lim = iterlim;
+        int cold_cap = ckt->CKTexpFast ? 24 : 28;
+        int use_exact_cap = 0;
         if ((firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
             ckt->CKTnumGminSteps >= 1 && !ckt->CKTsenInfo &&
-            ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && cold_op_lim > 12)
+            ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && cold_op_lim > cold_cap)
         {
-            cold_op_lim = 12;
+            cold_op_lim = cold_cap;
+            use_exact_cap = 1;
         }
-        converged = NIiter(ckt, cold_op_lim);
+        converged = NIiter(ckt, use_exact_cap ? -cold_op_lim : cold_op_lim);
 #else
         converged = NIiter (ckt, iterlim);
 #endif
@@ -306,9 +309,12 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
 
     factor = ckt->CKTgminFactor;
 #if NGSPICE_OPT_GENERAL
-    int fast_tiny_cmos = (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 256 && !ckt->CKTsenInfo);
-#endif
+    int fast_tiny_cmos = (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && !ckt->CKTsenInfo);
+    int on_first_gmin_step = 1;
+    OldGmin = fast_tiny_cmos ? 1e-3 : 1e-2;
+#else
     OldGmin = 1e-2;
+#endif
     ckt->CKTdiagGmin = OldGmin / factor;
     gtarget = MAX (ckt->CKTgmin, ckt->CKTgshunt);
 
@@ -322,11 +328,14 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
         if (fast_tiny_cmos && ckt->CKTdiagGmin > 1.05 * gtarget)
         {
             double sr = ckt->CKTreltol, sv = ckt->CKTvoltTol, sa = ckt->CKTabstol;
-            ckt->CKTreltol  = sr * 8.0;
-            ckt->CKTvoltTol = sv * 8.0;
-            ckt->CKTabstol  = sa * 20.0;
-            int step_cap = (ckt->CKTdcTrcvMaxIter > 20 && ckt->CKTmode == continuemode)
-                           ? 20 : ckt->CKTdcTrcvMaxIter;
+            double rmult = ckt->CKTexpFast ? 12.0 : 10.0;
+            double amult = ckt->CKTexpFast ? 30.0 : 25.0;
+            ckt->CKTreltol  = sr * rmult;
+            ckt->CKTvoltTol = sv * rmult;
+            ckt->CKTabstol  = sa * amult;
+            int max_sc = 28;
+            int step_cap = (ckt->CKTdcTrcvMaxIter > max_sc && ckt->CKTmode == continuemode)
+                           ? -max_sc : ckt->CKTdcTrcvMaxIter;
             converged = NIiter(ckt, step_cap);
             ckt->CKTreltol  = sr;
             ckt->CKTvoltTol = sv;
@@ -337,6 +346,9 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
         iters = ckt->CKTstat->STATnumIter - iters;
 
         if (converged == 0) {
+#if NGSPICE_OPT_GENERAL
+            on_first_gmin_step = 0;
+#endif
             ckt->CKTmode = continuemode;
             if (ft_ngdebug)
                 SPfrontEnd->IFerrorf (ERR_INFO, "One successful gmin step");
@@ -382,6 +394,18 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
                 ckt->CKTdiagGmin /= factor;
             }
         } else {
+#if NGSPICE_OPT_GENERAL
+            if (fast_tiny_cmos && on_first_gmin_step && OldGmin < 1e-2) {
+                on_first_gmin_step = 0;
+                OldGmin = 1e-2;
+                factor = ckt->CKTgminFactor;
+                ckt->CKTdiagGmin = OldGmin / factor;
+                for (n = ckt->CKTnodes; n; n = n->next)
+                    ckt->CKTrhsOld[n->number] = 0;
+                memset(ckt->CKTstate0, 0, (size_t)ckt->CKTnumStates * sizeof(double));
+                continue;
+            }
+#endif
             if (factor < 1.00005) {
                 if (ft_ngdebug)
                     SPfrontEnd->IFerrorf (ERR_WARNING, "Last gmin step failed");

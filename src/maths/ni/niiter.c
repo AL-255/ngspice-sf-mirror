@@ -402,7 +402,13 @@ NIiter(CKTcircuit *ckt, int maxIter)
     }
 #endif
 
-    /* some convergence issues that get resolved by increasing max iter */
+    /* some convergence issues that get resolved by increasing max iter
+     * (negative maxIter encodes an explicit caller-requested hard iteration cap) */
+#if NGSPICE_OPT_GENERAL
+    if (maxIter < 0)
+        maxIter = -maxIter;
+    else
+#endif
     if (maxIter < 100)
         maxIter = 100;
 

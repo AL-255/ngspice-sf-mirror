@@ -1126,6 +1126,7 @@ typedef struct {
     uint32_t  base_hash;
     uint32_t  card_idx;
     uint8_t   has_expr;
+    uint8_t   is_flat_mos_bin;
 } NgModelSpan;
 
 typedef struct {
@@ -1354,12 +1355,34 @@ ng_deck_index_build(NgDeckIndex *idx)
                     uint8_t hexpr = (strchr(s, '{') != NULL || strchr(s, '\'') != NULL) ? 1 : 0;
                     if (hexpr)
                         idx->any_model_expr = 1;
+                    uint8_t flat_mos_bin = 0;
+                    if (!hexpr && dot && dot > nm && dot[1] != '\0' && idx->lens[i] > 256) {
+                        int all_dig = 1;
+                        for (const char *q = dot + 1; *q; q++) {
+                            if (!isdigit_c(*q)) { all_dig = 0; break; }
+                        }
+                        if (all_dig) {
+                            const char *ts = pe;
+                            while (*ts == ' ' || *ts == '\t') ts++;
+                            bool is_mos = (ciprefix("nmos", ts) || ciprefix("pmos", ts)) &&
+                                          (ts[4] <= ' ' || ts[4] == '(');
+                            if (is_mos && !ng_line_has_ako(s + 6) &&
+                                strstr(s, "temper") == NULL && strstr(s, "gauss") == NULL &&
+                                strstr(s, "unif") == NULL && strstr(s, "limit") == NULL &&
+                                (strstr(s, "level = 54") != NULL || strstr(s, "level=54") != NULL ||
+                                 strstr(s, "level = 14") != NULL || strstr(s, "level=14") != NULL))
+                            {
+                                flat_mos_bin = 1;
+                            }
+                        }
+                    }
                     idx->models[mid].name = nm;
                     idx->models[mid].name_hash = ng_fnv1a_lower(nm, nl);
                     idx->models[mid].base = base;
                     idx->models[mid].base_hash = bh;
                     idx->models[mid].card_idx = i;
                     idx->models[mid].has_expr = hexpr;
+                    idx->models[mid].is_flat_mos_bin = flat_mos_bin;
                     idx->card_kind[i] = 2;
                     idx->card_aux_id[i] = mid;
                     if (idx->num_head_cards >= head_cap) {
@@ -1880,6 +1903,8 @@ ng_deck_index_splice_multi(struct card *deck_root,
                         (m->base && ng_tokset_has(tsp, m->base, m->base_hash)))
                     {
                         struct card *nc = ng_materialize_one_card(idx, i, src_tags[k], &lnum);
+                        if (m->is_flat_mos_bin)
+                            nc->compmod = -77;
                         if (tail) tail->nextcard = nc; else head = nc;
                         tail = nc;
                     }
@@ -2405,11 +2430,20 @@ inp_optimize_zero_switch_subckts(struct card *working)
             const char *l = c->line;
             if (!l || *l == '*' || *l == '\0')
                 continue;
-            if (strstr(l, "@m.") != NULL || strstr(l, "#branch") != NULL ||
-                strstr(l, "savecurrents") != NULL ||
-                strstr(l, "defad") != NULL || strstr(l, "defas") != NULL ||
-                strstr(l, "defpd") != NULL || strstr(l, "defps") != NULL ||
-                strstr(l, "defnrd") != NULL || strstr(l, "defnrs") != NULL)
+            int has_special = 0;
+            for (const char *p = l; *p; p++) {
+                unsigned char ch = (unsigned char)*p;
+                if (ch == '@' || ch == '#') { has_special = 1; break; }
+                unsigned char lc = ch | 0x20u;
+                if (lc == 'd' && (p[1] | 0x20u) == 'e' && (p[2] | 0x20u) == 'f') { has_special = 1; break; }
+                if (lc == 's' && (p[1] | 0x20u) == 'a' && (p[2] | 0x20u) == 'v' && (p[3] | 0x20u) == 'e') { has_special = 1; break; }
+            }
+            if (has_special &&
+                (strstr(l, "@m.") != NULL || strstr(l, "#branch") != NULL ||
+                 strstr(l, "savecurrents") != NULL ||
+                 strstr(l, "defad") != NULL || strstr(l, "defas") != NULL ||
+                 strstr(l, "defpd") != NULL || strstr(l, "defps") != NULL ||
+                 strstr(l, "defnrd") != NULL || strstr(l, "defnrs") != NULL))
                 return;
         }
 

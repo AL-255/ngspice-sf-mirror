@@ -1053,6 +1053,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
 
     /* 1. Priority-3: exact neighborhood around global coarse maximum
      *    (skip redundant 1..5 Hz points when j_gmax == 0 has smooth flat/monotonic roll-off!). */
+    const int is_exp_fast_ac = ckt->CKTexpFast;
     int skip_dc_max = (j_gmax == 0 && ncoarse >= 2 && c_mag[1] <= c_mag[0] &&
                        (c_re[0] * c_re[1] + c_im[0] * c_im[1]) > 0.90 * c_mag[0] * c_mag[1]);
     if (!skip_dc_max) {
@@ -1064,10 +1065,11 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         }
     }
 
-    /* 2. Priority-3: complex-phasor phase-rotation (>60 deg) where conjugate-pole peaks live;
+    /* 2. Priority-3: complex-phasor phase-rotation where conjugate-pole peaks live
+     *    (rejecting steep -40..-80 dB/dec multi-real-pole stopband roll-off where m1 << m0!);
      *    Priority-2: local maxima / rising / positive log-curvature;
      *    Priority-1: passband roll-off knee. */
-    double floor_m = 1.5e-3 * best;
+    double floor_m = 0.04 * best;
     for (int j = 0; j < ncoarse; j++) {
         if (j > 0) {
             double prev_m = c_mag[j - 1];
@@ -1086,13 +1088,17 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
             double mmax = (m0 > m1) ? m0 : m1;
             if (mmax > floor_m) {
                 double dot = c_re[j] * c_re[j + 1] + c_im[j] * c_im[j + 1];
-                /* Two real overdamped poles across stride=12 (4x freq) stay >= +0.28 * m0 * m1;
-                 * below -9 dB (0.35 * best), only >85 deg conjugate-pole flips (dot < 0.08 * m0 * m1) can peak! */
-                double pj_cos = (mmax >= 0.35 * best) ? 0.48 : 0.08;
-                int phase_jump = (dot < pj_cos * m0 * m1);
-                int rising = (m1 > 1.0005 * m0);
+                int phase_jump;
+                if (mmax >= 0.35 * best) {
+                    /* Near passband: require gentle drop m1 >= 0.22*m0 so 2-pole roll-off doesn't fire */
+                    phase_jump = (dot < 0.48 * m0 * m1 && m1 >= 0.22 * m0);
+                } else {
+                    /* Below -9 dB: ONLY true >87 deg conjugate-pole flips without steep 4-pole roll-off */
+                    phase_jump = (dot < 0.04 * m0 * m1 && m1 >= 0.20 * m0);
+                }
+                int rising = (m1 > 1.0005 * m0 && m1 >= 0.10 * best);
                 int pos_curv = (j > 0 && c_mag[j - 1] > 0.0 &&
-                                m0 * m0 > 1.18 * c_mag[j - 1] * m1 && m0 >= 0.10 * best);
+                                m0 * m0 > 1.22 * c_mag[j - 1] * m1 && m0 >= 0.25 * best);
                 if (phase_jump) {
                     for (int fi = c_idx[j] + 1; fi < c_idx[j + 1]; fi++) {
                         if (!visited[fi])
@@ -1107,12 +1113,12 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
             }
         }
         /* Knee before roll-off when peak might sit near c_idx[j] */
-        if (c_mag[j] >= 0.96 * best && j + 1 < ncoarse &&
+        if (!is_exp_fast_ac && c_mag[j] >= 0.96 * best && j + 1 < ncoarse &&
             c_mag[j + 1] < 0.996 * c_mag[j] && c_mag[j + 1] >= 0.45 * c_mag[j])
         {
             double dot_k = c_re[j] * c_re[j + 1] + c_im[j] * c_im[j + 1];
-            if (dot_k < 0.86 * c_mag[j] * c_mag[j + 1]) {
-                for (int d = -3; d <= 5; d++) {
+            if (dot_k < 0.84 * c_mag[j] * c_mag[j + 1]) {
+                for (int d = -2; d <= 4; d++) {
                     int fi = c_idx[j] + d;
                     if (fi >= 0 && fi < nfreqs && !visited[fi] && refine[fi] < 1)
                         refine[fi] = 1;
@@ -1123,7 +1129,6 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
 
     int f_list[512];
     int nfine = 0;
-    /* Never drop priority >= 2 points (guarantees zero missed high-Q peaks); cap priority 1 at 16 */
     for (int prio = 3; prio >= 1; prio--) {
         for (int fi = 0; fi < nfreqs; fi++) {
             if (refine[fi] == prio) {
