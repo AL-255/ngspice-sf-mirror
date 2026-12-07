@@ -81,6 +81,12 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
     }
     if (has_ov) return ov;
     double vt = ckt->CKTvoltTol;
+    if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 2.0e-3 &&
+        ckt->CKTmaxEqNum >= 1200 && ckt->CKTmaxEqNum < 10000)
+    {
+        double dcap = 6.0e-5;
+        return (vt > dcap) ? vt : dcap;
+    }
     double vcap = (ckt->CKTmaxEqNum >= 10000) ? 1.0e-4 : 1.0e-5;
     return (vt < vcap) ? vt : vcap;
 }
@@ -118,8 +124,8 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
         init = 1;
     }
     if (has_ov) return req;
-    (void)ckt;
-    (void)is_digital_blk;
+    if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 2.0e-3 && ckt->CKTmaxEqNum >= 1200)
+        return 2;
     return 3;
 }
 
@@ -3266,7 +3272,10 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double reltol = ckt->CKTreltol;
             double abstol = ckt->CKTabstol;
             double icap_floor_ana = B4P(mrLatentItol)(ckt);
-            double icap_floor_dig = icap_floor_ana;
+            double icap_floor_dig = (ckt->CKTexpFast && ckt->CKTreltol <= 2.0e-3 &&
+                                     ckt->CKTmaxEqNum >= 1200 && ckt->CKTmaxEqNum < 10000 &&
+                                     icap_floor_ana < 8.0e-10)
+                                  ? 8.0e-10 : icap_floor_ana;
             int uniq[32];
 
             for (int ai = lat->nActive - 1; ai >= 0; ai--) {
