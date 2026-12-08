@@ -3,6 +3,7 @@
 
 #include "ngspice/evt.h"
 #include "ngspice/evtproto.h"
+#include "ngspice/hash.h"
 
 
 static void Evt_Node_destroy(Evt_Node_Info_t *info, Evt_Node_t *node);
@@ -290,6 +291,19 @@ Evt_Job_destroy(Evt_Ckt_Data_t* evt, Evt_Job_t *job)
 static void
 Evt_Info_destroy(Evt_Info_t *info)
 {
+    if (info->inst_hash) {
+        nghash_free((NGHASHPTR)info->inst_hash, NULL, NULL);
+        info->inst_hash = NULL;
+    }
+    if (info->node_hash) {
+        nghash_free((NGHASHPTR)info->node_hash, NULL, NULL);
+        info->node_hash = NULL;
+    }
+    info->inst_tail = NULL;
+    info->node_tail = NULL;
+    info->port_tail = NULL;
+    info->output_tail = NULL;
+
     Evt_Inst_Info_t *inst = info->inst_list;
 
     while (inst) {

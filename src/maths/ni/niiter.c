@@ -1381,7 +1381,9 @@ NIiter(CKTcircuit *ckt, int maxIter)
             if (ckt->CKTnoncon != 0 && ckt->CKTexpFast &&
                 (ckt->CKTmode & MODETRAN) && (ckt->CKTmode & MODEUIC) &&
                 !(ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX)) &&
-                ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1200 && iterno >= 13)
+                ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1200) ||
+                 (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1200)) &&
+                iterno >= 13)
             {
                 const int nmax_d = ckt->CKTmaxEqNum;
                 double * restrict rn_d = ckt->CKTrhs;

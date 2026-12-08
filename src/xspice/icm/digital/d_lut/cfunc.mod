@@ -194,33 +194,54 @@ void cm_d_lut(ARGS)
 
     /*** Calculate new output value based on inputs and table ***/
 
-    *out = ZERO;
-    j = 1;
-    idx = 0;
-    for (i = 0; i < size; i++) {
+    {
+        int unk_mask = 0;
+        *out = ZERO;
+        j = 1;
+        idx = 0;
+        for (i = 0; i < size; i++) {
 
-        /* make sure this input isn't floating... */
-        if (PORT_NULL(in) == FALSE) {
+            /* make sure this input isn't floating... */
+            if (PORT_NULL(in) == FALSE) {
 
-            /* use inputs to find index into lookup table */
-            if ((input = INPUT_STATE(in[i])) == UNKNOWN) {
+                /* use inputs to find index into lookup table */
+                input = INPUT_STATE(in[i]);
+                if (input == UNKNOWN) {
+                    unk_mask |= j;
+                }
+                else if (input == ONE) {
+                    idx += j;
+                }
+                j <<= 1;
+            }
+            else {
+                /* at least one port is floating...output is unknown */
                 *out = UNKNOWN;
+                unk_mask = -1;
                 break;
             }
-            else if (input == ONE) {
-                idx += j;
+        }
+
+        if (unk_mask == 0) {
+            *out = lookup_table[idx];
+        }
+        else if (unk_mask > 0 && size <= 10) {
+            Digital_State_t first_v = lookup_table[idx];
+            *out = first_v;
+            if (first_v != UNKNOWN) {
+                int sub = unk_mask;
+                for (; sub > 0; sub = (sub - 1) & unk_mask) {
+                    if (lookup_table[idx | sub] != first_v) {
+                        *out = UNKNOWN;
+                        break;
+                    }
+                }
             }
-            j <<= 1;
         }
         else {
-            /* at least one port is floating...output is unknown */
             *out = UNKNOWN;
-            break;
         }
     }
-
-    if (*out != UNKNOWN)
-       *out = lookup_table[idx];
 
     /*** Determine analysis type and output appropriate values ***/
 

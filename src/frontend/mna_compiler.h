@@ -21,4 +21,9 @@ void mna_compile_expanded_deck(struct card *deck_head,
                                const wordlist *wl_first,
                                const wordlist *controls);
 
+/* Returns non-zero when exp_fast is requested (NGSPICE_EXP_FAST env, .options / control 'option exp_fast'). */
+int mna_detect_exp_fast(const struct card *options,
+                        const struct card *com_options,
+                        const wordlist *controls);
+
 #endif /* NGSPICE_MNA_COMPILER_H */

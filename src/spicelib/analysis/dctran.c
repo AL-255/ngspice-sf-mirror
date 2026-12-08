@@ -1229,14 +1229,20 @@ ta_sol_save(CKTcircuit *ckt, const double *sol, double dt_accepted)
         ckt->CKTtaSolCount++;
 }
 
+static int ta_is_exp_fast(const CKTcircuit *ckt);
+
 static int
 ta_is_cmos_rc_circuit(CKTcircuit *ckt)
 {
     if (!ckt || ckt->CKTsenInfo != NULL)
         return 0;
+    int exp_fast_evt = 0;
 #ifdef XSPICE
-    if (ckt->evt && ckt->evt->counts.num_insts > 0)
-        return 0;
+    if (ckt->evt && ckt->evt->counts.num_insts > 0) {
+        if (!ta_is_exp_fast(ckt))
+            return 0;
+        exp_fast_evt = 1;
+    }
 #endif
     int has_mos = 0;
     for (int di = 0; di < DEVmaxnum; di++) {
@@ -1259,6 +1265,15 @@ ta_is_cmos_rc_circuit(CKTcircuit *ckt)
             strcmp(nm, "VCCS") == 0 ||
             strcmp(nm, "CCCS") == 0 ||
             strcmp(nm, "CCVS") == 0)
+            continue;
+        if (exp_fast_evt &&
+            (strcmp(nm, "adc_bridge") == 0 ||
+             strcmp(nm, "dac_bridge") == 0 ||
+             strcmp(nm, "d_lut") == 0 ||
+             strcmp(nm, "d_dff") == 0 ||
+             strcmp(nm, "d_dlatch") == 0 ||
+             strcmp(nm, "d_pullup") == 0 ||
+             strcmp(nm, "d_pulldown") == 0))
             continue;
         /* Reject inductive, transmission-line, switch, BJT, or other stateful devices */
         return 0;
@@ -2999,6 +3014,12 @@ DCtran(CKTcircuit *ckt,
     double osc_lock_tfrac  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_TFRAC", 0.44);
     double osc_lock_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_GAMMA", osc_disp_gamma);
     double osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA", osc_disp_alpha);
+#ifdef XSPICE
+    if (is_exp_fast && ckt->evt && ckt->evt->counts.num_insts > 0) {
+        osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA_EVT", 0.00735);
+        osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA_EVT", osc_disp_alpha);
+    }
+#endif
     int osc_bkpt_fast      = ta_get_env_int("NGSPICE_EXP_OSC_BKPT", 1);
     int osc_max_iter       = ta_get_env_int("NGSPICE_OSC_MAX_ITER", 48);
     int exp_noc_en         = ta_get_env_int("NGSPICE_EXP_NOC_EN", 0);
@@ -4169,7 +4190,7 @@ resume:
 
             /* If any instances have forced an earlier
                next analog time, cut the delta */
-            if(ckt->CKTbreaks[0] < g_mif_info.breakpoint.current)
+            if(!ckt->CKTexpFast && ckt->CKTbreaks[0] < g_mif_info.breakpoint.current)
                 if(ckt->CKTbreaks[0] > ckt->CKTtime + ckt->CKTminBreak)
                     g_mif_info.breakpoint.current = ckt->CKTbreaks[0];
             if(g_mif_info.breakpoint.current < ckt->CKTtime + ckt->CKTdelta) {
@@ -4655,6 +4676,12 @@ resume:
                  and reduce delta accordingly, thenm redo the step, to bound the error. */
             if (firsttime) {
                 UIC_INIT_CLEANUP();
+#if defined(XSPICE)
+                if (ckt->CKTexpFast && ckt->evt->counts.num_hybrids > 0) {
+                    g_mif_info.circuit.evt_step = ckt->CKTtime;
+                    EVTcall_hybrids(ckt);
+                }
+#endif
 #ifdef WANT_SENSE2
                 if(ckt->CKTsenInfo && (ckt->CKTsenInfo->SENmode & TRANSEN)){
                     save1 = ckt->CKTmode;

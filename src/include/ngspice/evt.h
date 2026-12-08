@@ -89,6 +89,7 @@ struct Evt_Node_Cb {
 struct Evt_Node_Info {
     Evt_Node_Info_t   *next;           /* the next in the linked list */
     char              *name;           /* Name of node in deck */
+    int               node_index;      /* 0-based index in node_list */
     int               udn_index;       /* Index of the node type */
     Mif_Boolean_t     invert;          /* True if need to make inverted copy */
     Mif_Boolean_t     save;            /* Save data for this node */
@@ -102,6 +103,7 @@ struct Evt_Node_Info {
 struct Evt_Inst_Info {
     Evt_Inst_Info_t         *next;      /* the next in the linked list */
     MIFinstance             *inst_ptr;  /* Pointer to MIFinstance struct for this instance */
+    int                     inst_index; /* 0-based index in inst_list */
 };
 
 struct Evt_Info {
@@ -109,6 +111,12 @@ struct Evt_Info {
     Evt_Node_Info_t    *node_list;      /* static info about event nodes */
     Evt_Port_Info_t    *port_list;      /* static info about event ports */
     Evt_Output_Info_t  *output_list;    /* static info about event outputs */
+    Evt_Inst_Info_t    *inst_tail;      /* tail of inst_list for O(1) append */
+    Evt_Node_Info_t    *node_tail;      /* tail of node_list for O(1) append */
+    Evt_Port_Info_t    *port_tail;      /* tail of port_list for O(1) append */
+    Evt_Output_Info_t  *output_tail;    /* tail of output_list for O(1) append */
+    void               *inst_hash;      /* NGHASHPTR MIFinstance* -> Evt_Inst_Info_t* */
+    void               *node_hash;      /* NGHASHPTR name -> Evt_Node_Info_t* */
     MIFinstance        **hybrids;       /* vector of inst pointers for hybrids */
     Evt_Inst_Info_t    **inst_table;    /* vector of pointers to elements in inst_list */
     Evt_Node_Info_t    **node_table;    /* vector of pointers to elements in node_list */

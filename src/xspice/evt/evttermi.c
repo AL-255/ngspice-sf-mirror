@@ -60,6 +60,7 @@ NON-STANDARD FEATURES
 
 #include "ngspice/mifproto.h"
 #include "ngspice/evtproto.h"
+#include "ngspice/hash.h"
 
 
 static void EVTinst_insert(
@@ -183,40 +184,46 @@ static void EVTinst_insert(
     int             index;
 
     Evt_Inst_Info_t *inst;
-    Evt_Inst_Info_t **inst_ptr;
+    Evt_Info_t      *info = &ckt->evt->info;
 
     NG_IGNORE(err_msg);
 
-
-    /* Scan list of instances in event structure to see if already there */
-    /* and get the index */
-    found = MIF_FALSE;
-    index = 0;
-    inst = ckt->evt->info.inst_list;
-    inst_ptr  = &(ckt->evt->info.inst_list);
-
-    while(inst) {
-        if(inst->inst_ptr == fast) {
-            found = MIF_TRUE;
-            break;
+    /* Fast path: consecutive ports of the same instance hit inst_tail in O(1) */
+    if (info->inst_tail && info->inst_tail->inst_ptr == fast) {
+        inst = info->inst_tail;
+        found = MIF_TRUE;
+        index = inst->inst_index;
+    } else {
+        if (!info->inst_hash) {
+            NGHASHPTR h = nghash_init_pointer(256);
+            nghash_unique(h, TRUE);
+            info->inst_hash = h;
         }
-        else {
-            index++;
-            inst_ptr = &(inst->next);
-            inst = inst->next;
+        inst = (Evt_Inst_Info_t *)nghash_find((NGHASHPTR)info->inst_hash, fast);
+        if (inst) {
+            found = MIF_TRUE;
+            index = inst->inst_index;
+        } else {
+            found = MIF_FALSE;
+            index = 0;
         }
     }
-
 
     /* If not found, create a new entry in list and increment the */
     /* instance count in the event structure */
     if(! found) {
-        *inst_ptr = TMALLOC(Evt_Inst_Info_t, 1);
-        inst = *inst_ptr;
+        inst = TMALLOC(Evt_Inst_Info_t, 1);
         inst->next = NULL;
         inst->inst_ptr = fast;
         index = ckt->evt->counts.num_insts;
         (ckt->evt->counts.num_insts)++;
+        inst->inst_index = index;
+        if (info->inst_tail)
+            info->inst_tail->next = inst;
+        else
+            info->inst_list = inst;
+        info->inst_tail = inst;
+        nghash_insert((NGHASHPTR)info->inst_hash, fast, inst);
     }
 
     /* Record the inst index in the MIFinstance structure and return it */
@@ -254,7 +261,7 @@ static void EVTnode_insert(
     int             index;
 
     Evt_Node_Info_t *node;
-    Evt_Node_Info_t **node_ptr;
+    Evt_Info_t      *info = &ckt->evt->info;
 
     Evt_Inst_Index_t *inst;
     Evt_Inst_Index_t **inst_ptr;
@@ -293,25 +300,20 @@ static void EVTnode_insert(
     /* Find/create entry in event-driven node list */
     /* ******************************************* */
 
-    /* Scan list of nodes in event structure to see if already there */
-    /* and get the index */
-    found = MIF_FALSE;
-    index = 0;
-    node = ckt->evt->info.node_list;
-    node_ptr  = &(ckt->evt->info.node_list);
-
-    while(node) {
-        if(strcmp(node_name, node->name) == 0) {
-            found = MIF_TRUE;
-            break;
-        }
-        else {
-            index++;
-            node_ptr = &(node->next);
-            node = node->next;
-        }
+    /* O(1) hash lookup of node_name in event node table */
+    if (!info->node_hash) {
+        NGHASHPTR h = nghash_init(256);
+        nghash_unique(h, TRUE);
+        info->node_hash = h;
     }
-
+    node = (Evt_Node_Info_t *)nghash_find((NGHASHPTR)info->node_hash, node_name);
+    if (node) {
+        found = MIF_TRUE;
+        index = node->node_index;
+    } else {
+        found = MIF_FALSE;
+        index = 0;
+    }
 
     /* If found, verify that connection type is same as type of node */
     if(found) {
@@ -324,8 +326,7 @@ static void EVTnode_insert(
     /* If not found, create a new entry in list and increment the */
     /* node count in the event structure */
     if(! found) {
-        *node_ptr = TMALLOC(Evt_Node_Info_t, 1);
-        node = *node_ptr;
+        node = TMALLOC(Evt_Node_Info_t, 1);
         node->next = NULL;
         node->name = MIFcopy(node_name);
         node->udn_index = udn_index;
@@ -333,6 +334,13 @@ static void EVTnode_insert(
         node->cbs = NULL;
         index = ckt->evt->counts.num_nodes;
         (ckt->evt->counts.num_nodes)++;
+        node->node_index = index;
+        if (info->node_tail)
+            info->node_tail->next = node;
+        else
+            info->node_list = node;
+        info->node_tail = node;
+        nghash_insert((NGHASHPTR)info->node_hash, node->name, node);
     }
 
 
@@ -412,30 +420,22 @@ static void EVTport_insert(
 {
 
     Evt_Port_Info_t     *port;
-    Evt_Port_Info_t     **port_ptr;
+    Evt_Info_t          *info = &ckt->evt->info;
 
     int                 index;
 
     NG_IGNORE(err_msg);
 
-    /* Find the end of the port info list */
-    port = ckt->evt->info.port_list;
-    port_ptr = &(ckt->evt->info.port_list);
-
-    index = 0;
-    while(port) {
-        port_ptr = &(port->next);
-        port = port->next;
-        index++;
-    }
-
-
-    /* Update the port count and create a new entry in the list */
-
+    /* O(1) tail append to port info list */
+    index = ckt->evt->counts.num_ports;
     (ckt->evt->counts.num_ports)++;
 
-    *port_ptr = TMALLOC(Evt_Port_Info_t, 1);
-    port = *port_ptr;
+    port = TMALLOC(Evt_Port_Info_t, 1);
+    if (info->port_tail)
+        info->port_tail->next = port;
+    else
+        info->port_list = port;
+    info->port_tail = port;
 
     /* Fill in the elements */
     port->next = NULL;
@@ -476,30 +476,22 @@ static void EVToutput_insert(
     char        **err_msg)        /* Error message text if any */
 {
     Evt_Output_Info_t     *output;
-    Evt_Output_Info_t     **output_ptr;
+    Evt_Info_t            *info = &ckt->evt->info;
 
     int                   index;
 
     NG_IGNORE(err_msg);
 
-    /* Find the end of the port info list */
-    output = ckt->evt->info.output_list;
-    output_ptr = &(ckt->evt->info.output_list);
-
-    index = 0;
-    while(output) {
-        output_ptr = &(output->next);
-        output = output->next;
-        index++;
-    }
-
-
-    /* Update the port count and create a new entry in the list */
-
+    /* O(1) tail append to output info list */
+    index = ckt->evt->counts.num_outputs;
     (ckt->evt->counts.num_outputs)++;
 
-    *output_ptr = TMALLOC(Evt_Output_Info_t, 1);
-    output = *output_ptr;
+    output = TMALLOC(Evt_Output_Info_t, 1);
+    if (info->output_tail)
+        info->output_tail->next = output;
+    else
+        info->output_list = output;
+    info->output_tail = output;
 
     /* Fill in the elements */
     output->next = NULL;

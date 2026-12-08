@@ -44,6 +44,7 @@ NON-STANDARD FEATURES
 
 #include "ngspice/evtproto.h"
 #include "ngspice/evtshared.h"
+#include "ngspice/hash.h"
 
 #include <time.h>
 
@@ -246,6 +247,10 @@ static int get_index(
     if (!ckt) {
         fprintf(cp_err, "Error: no circuit loaded.\n");
         return(-1);
+    }
+    if (ckt->evt && ckt->evt->info.node_hash) {
+        node = (Evt_Node_Info_t *)nghash_find((NGHASHPTR)ckt->evt->info.node_hash, node_name);
+        return node ? node->node_index : -1;
     }
     node = ckt->evt->info.node_list;
 

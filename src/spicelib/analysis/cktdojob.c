@@ -87,7 +87,7 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
     /* Lower value of trtol to give smaller stepsize and more accuracy,
        but only if there are 'A' devices in the circuit,
        may be overridden by 'set xtrtol=newval' */
-    if (ckt->CKTadevFlag && (ckt->CKTtrtol > 1)) {
+    if (ckt->CKTadevFlag && (ckt->CKTtrtol > 1) && !task->TSKexpFast) {
         int newtol;
         if (cp_getvar("xtrtol", CP_NUM, &newtol, 0)) {
             printf("Override trtol to %d for xspice 'A' devices\n", newtol);

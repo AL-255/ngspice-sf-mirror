@@ -1788,6 +1788,9 @@ translate(struct card *deck, struct subs *sss_invoked, char *formal, int flen,
                         translate_inst_name_len(bufp, scname, scname_len, name, NULL);
                         got_vnam = FALSE;
                     }
+                    else if (cieq(name, "null")) {
+                        bxx_put_cstring(bufp, "null");
+                    }
                     else {
                         /* must be a node name at this point, so translate it */
                         translate_node_name_len(bufp, scname, scname_len, name, NULL);

@@ -49,6 +49,7 @@ NON-STANDARD FEATURES
 
 #include <stdio.h>
 #include "ngspice/inpdefs.h"
+#include "ngspice/hash.h"
 #include "ngspice/devdefs.h"
 #include "ngspice/ifsim.h"
 #include "ngspice/cpstd.h"
@@ -64,6 +65,7 @@ NON-STANDARD FEATURES
 /*  This is the table of all models known to the program.  
     It is now defined in inpmkmod.c.      */
 extern INPmodel *modtab;
+extern NGHASHPTR modtabhash;
 
 /*
 MIFgetMod
@@ -123,15 +125,16 @@ char *MIFgetMod(
     }
     --------------------------*/
 
-    /* loop through modtable looking for this model (*name) */
-    for (modtmp = modtab; modtmp != NULL; modtmp = modtmp->INPnextModel) {
-
-#ifdef TRACE
-      /* SDB debug statement */
-      printf("In MIFgetMod, checking model against stored model = %s . . .\n", modtmp->INPmodName);
-#endif
-
-        if (strcmp(modtmp->INPmodName, name) == 0) {
+    /* O(1) hash lookup in modtabhash first, falling back to linear modtab scan */
+    modtmp = modtabhash ? (INPmodel *)nghash_find(modtabhash, name) : NULL;
+    if (!modtmp) {
+        for (modtmp = modtab; modtmp != NULL; modtmp = modtmp->INPnextModel) {
+            if (strcmp(modtmp->INPmodName, name) == 0)
+                break;
+        }
+    }
+    if (modtmp != NULL) {
+        {
 
 #ifdef TRACE
 	/* SDB debug statement */

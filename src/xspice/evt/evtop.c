@@ -116,6 +116,41 @@ int EVTop(
     /* Alternate between event-driven and analog solutions until */
     /* there are no changed event-driven outputs */
 
+    if (ckt->CKTexpFast) {
+        /* Solve analog DCOP first so adc_bridge inputs reflect true t=0 biases
+         * (e.g. phi_s=VDD gating off asynchronous SAR ring oscillators) before
+         * zero-delay event propagation runs. */
+        converged = CKTop(ckt, firstmode, continuemode, max_iter);
+        if (converged != 0)
+            return(converged);
+        ckt->CKTmode = continuemode;
+        EVTcall_hybrids(ckt);
+        for (;;) {
+            converged = EVTiter(ckt);
+            if (converged != 0)
+                return(converged);
+            if (!(firstmode & MODEUIC)) {
+                ckt->CKTmode = continuemode;
+                converged = NIiter(ckt, max_iter);
+                if (converged != 0) {
+                    converged = CKTop(ckt, firstmode, continuemode, max_iter);
+                    if (converged != 0)
+                        return(converged);
+                }
+            }
+            ckt->CKTmode = continuemode;
+            EVTcall_hybrids(ckt);
+            (ckt->evt->data.statistics->op_alternations)++;
+            if (!ckt->evt->options.op_alternate ||
+                ckt->evt->queue.output.num_changed == 0 ||
+                (firstmode & MODEUIC))
+                return(0);
+            if (ckt->evt->data.statistics->op_alternations >=
+                    ckt->evt->limits.max_op_alternations)
+                return(0);
+        }
+    }
+
     firstime = MIF_TRUE;
     for(;;) {
 

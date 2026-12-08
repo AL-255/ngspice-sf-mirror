@@ -827,6 +827,16 @@ detect_exp_fast_and_opts(const struct card *options,
     return exp_fast;
 }
 
+int
+mna_detect_exp_fast(const struct card *options,
+                    const struct card *com_options,
+                    const wordlist *controls)
+{
+    double csh = 0.0, rtol = 1e-3;
+    int savec = 0;
+    return detect_exp_fast_and_opts(options, com_options, controls, &csh, &rtol, &savec);
+}
+
 static void
 scan_text_for_refs(const char *text, StrSet *prot_nodes, StrSet *prot_devs, int bare_tokens_are_sigs)
 {
@@ -1604,7 +1614,10 @@ mna_compile_expanded_deck(struct card *deck_head,
             continue;
         n_cards++;
         char c0 = (char)tolower((unsigned char)l[0]);
-        if (c0 == 'a' || c0 == 'n' || c0 == 'k' || c0 == 'p' || c0 == 'y')
+        if (c0 == 'a') {
+            if (strstr(l, "__msd") == NULL)
+                has_exotic_devs = 1;
+        } else if (c0 == 'n' || c0 == 'k' || c0 == 'p' || c0 == 'y')
             has_exotic_devs = 1;
         else if (c0 == '.') {
             if (ciprefix(".ac", l) || ciprefix(".pz", l) || ciprefix(".noise", l) ||
@@ -1755,6 +1768,31 @@ mna_compile_expanded_deck(struct card *deck_head,
             }
             if (nt_e == 2)
                 scan_text_for_refs(cur, &prot_nodes, &prot_devs, 0);
+        } else if (c0 == 'a') {
+            const char *cur = l;
+            StrSlice td, tn;
+            if (next_spice_tok(&cur, &td)) {
+                while (next_spice_tok(&cur, &tn)) {
+                    const char *next_cur = cur;
+                    StrSlice tpeek;
+                    if (!next_spice_tok(&next_cur, &tpeek))
+                        break; /* last token on A card is model name */
+                    if (tn.len == 1 && (tn.p[0] == '[' || tn.p[0] == ']' || tn.p[0] == '~'))
+                        continue;
+                    if (tn.p[0] == '%') {
+                        next_spice_tok(&cur, &tn);
+                        continue;
+                    }
+                    if (!slice_eq_cstr_ci(tn, "null")) {
+                        if (tn.p[0] == '~' && tn.len > 1) {
+                            StrSlice inner = { tn.p + 1, tn.len - 1 };
+                            strset_add_slice(&prot_nodes, inner);
+                        } else {
+                            strset_add_slice(&prot_nodes, tn);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1772,6 +1810,8 @@ mna_compile_expanded_deck(struct card *deck_head,
         if (!l || l[0] == '*' || l[0] == '\0' || l[0] == '.')
             continue;
         char c0 = (char)tolower((unsigned char)l[0]);
+        if (c0 == 'a')
+            continue;
         int nterms = card_terminal_count_fast(l, c0, &all_models);
         if (nterms <= 0 || nterms > 7)
             continue;

@@ -465,7 +465,9 @@ CKTload(CKTcircuit *ckt)
                               !ckt->CKTbypass &&
                               ckt->CKTdiagGmin == 0.0);
 #ifdef XSPICE
-            if (step0_elig && (ckt->CKTadevFlag || g_mif_info.circuit.init || g_mif_info.circuit.anal_init))
+            if (step0_elig && ((!ckt->CKTexpFast && ckt->CKTadevFlag) ||
+                               ckt->enh->rshunt_data.enabled ||
+                               g_mif_info.circuit.init || g_mif_info.circuit.anal_init))
                 step0_elig = 0;
 #endif
             if (step0_elig) {
@@ -603,6 +605,10 @@ CKTload(CKTcircuit *ckt)
                             ckt->CKTtroubleNode = 0;
                         if (error) return(error);
                     }
+#ifdef XSPICE
+                    g_mif_info.circuit.init = MIF_FALSE;
+                    g_mif_info.circuit.anal_init = MIF_FALSE;
+#endif
                     if (!ckt->CKTfromStash)
                         ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
                     return(OK);

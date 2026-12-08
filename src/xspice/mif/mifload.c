@@ -355,7 +355,7 @@ MIFload(
                             } /* end switch on type of port */
 
                             /* If convergence limiting enabled, limit maximum input change */
-                            if(ckt->enh->conv_limit.enabled) {
+                            if(ckt->enh->conv_limit.enabled && !ckt->CKTexpFast) {
                                 /* compute the maximum the input is allowed to change */
                                 conv_limit = fabs(last_input) * ckt->enh->conv_limit.step;
                                 if(conv_limit < ckt->enh->conv_limit.abs_step)

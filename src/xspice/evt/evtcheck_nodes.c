@@ -19,6 +19,7 @@
 #include "ngspice/evt.h"
 #include "ngspice/evtudn.h"
 #include "ngspice/evtproto.h"
+#include "ngspice/hash.h"
 #include "ngspice/mif.h"
 #include "../../frontend/inpcom.h"
 #include "../../frontend/inp.h"
@@ -410,16 +411,8 @@ static const char *scan_devices(Evt_Node_Info_t   *event_node,
 
     left = event_node->num_outputs;
     if (left) {
-        Evt_Node_Info_t    *node;
         Evt_Output_Info_t  *oip;
-        int                 i, my_index;
-
-        /* Find the index of this node (not stored). */
-
-        for (my_index = 0, node = ckt->evt->info.node_list;
-             node != event_node;
-             ++my_index, node = node->next)
-            ;
+        int                 i, my_index = event_node->node_index;
 
         /* Scan output connections. */
 
@@ -709,16 +702,30 @@ bool Evtcheck_nodes(
     /* Try to create joining device if any analog node name matches
      * an event node. Failure is fatal.
      */
+    NGHASHPTR analog_hash = NULL;
+    if (ckt->evt->counts.num_nodes > 32 && ckt->CKTnodes) {
+        analog_hash = nghash_init(128);
+        nghash_unique(analog_hash, TRUE);
+        for (analog_node = ckt->CKTnodes; analog_node; analog_node = analog_node->next) {
+            if (analog_node->name)
+                nghash_insert(analog_hash, analog_node->name, analog_node);
+        }
+    }
 
     for (event_node = ckt->evt->info.node_list;
          event_node;
          event_node = event_node->next) {
-         for (analog_node = ckt->CKTnodes;
+         CKTnode *an_match = analog_hash
+             ? (CKTnode *)nghash_find(analog_hash, event_node->name)
+             : ckt->CKTnodes;
+         for (analog_node = an_match;
              analog_node;
-             analog_node = analog_node->next) {
+             analog_node = analog_hash ? NULL : analog_node->next) {
              int nl;
-             if (strcmp(event_node->name, analog_node->name) == 0) {
+             if (analog_hash || strcmp(event_node->name, analog_node->name) == 0) {
                  if (show == AB_OFF) {
+                     if (analog_hash)
+                         nghash_free(analog_hash, NULL, NULL);
                      FREE(errMsg);
                      errMsg = tprintf("Auto bridging is switched off "
                                       "but node %s is mixed-type.\n",
@@ -728,6 +735,8 @@ bool Evtcheck_nodes(
                  bridge = find_bridge(event_node, ckt, &bridge_list);
                  if (!bridge) {
                     /* Fatal, circuit cannot run. */
+                    if (analog_hash)
+                        nghash_free(analog_hash, NULL, NULL);
 
                     errMsg = tprintf("Can not insert bridge for mixed-type "
                                      "node %s\n",
@@ -779,6 +788,8 @@ bool Evtcheck_nodes(
              }
          }
     }
+    if (analog_hash)
+        nghash_free(analog_hash, NULL, NULL);
 
     /* Flush cards. */
 

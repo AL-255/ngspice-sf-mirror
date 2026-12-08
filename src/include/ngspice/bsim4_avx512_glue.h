@@ -88,7 +88,7 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
             return 1.0e-4;
         if (ckt->CKTreltol <= 3.0e-3 &&
             ((ckt->CKTmode & MODEUIC) || (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10)) &&
-            ckt->CKTmaxEqNum >= 950)
+            (ckt->CKTmaxEqNum >= 950 || ((ckt->CKTmode & MODEUIC) && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))
         {
             static int s_dv_init = 0;
             static double s_dv_cap = 1.65e-4;
@@ -150,7 +150,8 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
     if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
-        (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)))
+        (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) &&
+         (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))))
     {
         if (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
             ckt->CKTmaxEqNum >= 1150 && ckt->CKTmaxEqNum < 10000)
@@ -571,7 +572,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
     }
 
     if (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
-        ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150)
+        ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+         (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)))
     {
         extern const void    *g_exp_rail_ckt;
         extern int            g_exp_rail_len;
@@ -1206,7 +1208,10 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
             if (blk->dNodePrime[lane] == blk->bNodePrime[lane])
                 blk->m_db_eq |= (__mmask8)(1u << lane);
         }
-        if ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150 &&
+        if ((ckt->CKTmode & MODEUIC) &&
+            ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+             (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 &&
+              ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)) &&
             blk->has_trap_tunnel)
             all_dig = 0;
         blk->is_digital_blk = (uint8_t)all_dig;
@@ -3740,7 +3745,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double dig_mult = (ckt->CKTmaxEqNum >= 1500) ? 15.0 : 5.0;
             double icap_floor_dig = ckt->CKTexpFast ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
             if (ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
-                (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)) &&
+                (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) &&
+                 (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
                 ckt->CKTmaxEqNum < 10000)
             {
                 static int s_dit_init = 0;
@@ -3773,7 +3779,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 const int can_reanchor = (d->is_digital_blk != 0 &&
                                           (ckt->CKTmaxEqNum >= 6000 || is_sub500p_ms ||
                                            (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
-                                            ckt->CKTmaxEqNum >= 950)));
+                                            (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))));
                 double vtol_b = is_dig ? vtol_dig : vtol_ana;
                 int streak_req = is_dig ? streak_req_dig : streak_req_ana;
                 double icap_floor = is_dig ? icap_floor_dig : icap_floor_ana;
@@ -3786,7 +3792,8 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 int lat_ef = (is_dig &&
                               (is_sub500p_ms ||
                                ((ckt->CKTmode & MODEUIC) &&
-                                ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150))) ? 2 : 0;
+                                ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+                                 (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150))))) ? 2 : 0;
                 if (!B4P(blockCacheMatch)(d, vds_r, vgs_r, vbs_r, vtol_b, reltol, abstol,
                                           ag0, lat_ef, active_mask, &ez_s, &ez_b)) {
                     d->latent_streak = 0;
@@ -4025,7 +4032,8 @@ B4P(evalAvxRangeListEx)(
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
     const int is_uic_ms = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
-                           ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150);
+                           ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
+                            (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
     const int is_sub500p_compact = (ckt->CKTexpFast != 0 &&
                                     ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
                                     ckt->CKTmaxEqNum >= 1150);
@@ -6235,8 +6243,9 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         n_iter = lat->nActive;
     }
     const int use_curv_cv = (ckt->CKTexpFast != 0 &&
-                             (ckt->CKTmaxEqNum >= 1150 || ((ckt->CKTmode & MODEUIC) && ckt->CKTmaxEqNum >= 950)) &&
-                             nBlocks >= 16 &&
+                             (ckt->CKTmaxEqNum >= 1150 || ((ckt->CKTmode & MODEUIC) &&
+                              (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
+                             (nBlocks >= 16 || (ckt->CKTadevFlag != 0 && nBlocks >= 4)) &&
                              ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&
                              B4P(isAvxEligibleTran)(ckt));
     for (int ii = 0; ii < n_iter; ii++) {

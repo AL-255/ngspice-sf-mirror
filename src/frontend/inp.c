@@ -18,6 +18,7 @@ Author: 1985 Wayne A. Christopher
 #include "ngspice/fteinp.h"
 #include "inp.h"
 #include "mna_compiler.h"
+#include "ms_dig_part.h"
 
 #include "ngspice/osdiitf.h"
 #include "runcoms.h"
@@ -1740,6 +1741,8 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                This is the next major step:
                Expand subcircuit macros and substitute numparams.*/
             t_sc0 = s_setup_prof ? seconds() : 0.0;
+            /* exp_fast mixed-signal partitioner: map standard cells to XSPICE digital */
+            int msd_active = msd_partition_pre(deck, options, com_options, controls);
             if (!cp_getvar("nosubckt", CP_BOOL, NULL, 0))
                 if ((deck->nextcard = inp_subcktexpand(deck->nextcard)) == NULL) {
                     line_free(realdeck, TRUE);
@@ -1764,6 +1767,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                     *curr_line = '*';
                 }
             }
+
+            if (msd_active)
+                msd_partition_post(deck, wl_first, controls);
 
             /* Now handle translation of spice2c6 POLYs. */
 #ifdef XSPICE
