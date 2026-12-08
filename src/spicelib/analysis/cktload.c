@@ -265,7 +265,6 @@ CKTload(CKTcircuit *ckt)
         const double * restrict cap_rhs  = has_cap_base ? km->KLUmatrixRhsCapCache : NULL;
         const double cap_ag0 = ckt->CKTag[0];
 #endif
-        int max_threads = omp_get_max_threads();
         int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
         int eff_tls = 1;
         if (tls_count > 0) {
@@ -358,9 +357,10 @@ CKTload(CKTcircuit *ckt)
             if (par_error) return(par_error);
         }
 #if NGSPICE_OPT_GENERAL
-        else if (tls_count == 0 && max_threads > 1 &&
+        else if (tls_count == 0 &&
                  !ckt->CKTmrSubActive && km->KLUmatrixLatentCount == 0 &&
-                 (nz >= 65536 || state_work >= 4096))
+                 (nz >= 65536 || state_work >= 4096) &&
+                 omp_get_max_threads() > 1)
         {
             km->KLUmatrixStep0Valid = 0;
             /* Match circuit team size so pool->last_team never thrashes between cktload and DEVload! */

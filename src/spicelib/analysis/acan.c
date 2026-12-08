@@ -994,8 +994,8 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         int         knee_idx;
         int         peak_is_dc;
     } AcPvtPeakSlot;
-    static AcPvtPeakSlot s_ac_pvt_cache[2048];
-    const size_t ac_slot = (((uintptr_t)ckt >> 6) ^ ((uintptr_t)ckt >> 17)) & 2047u;
+    static AcPvtPeakSlot s_ac_pvt_cache[16384];
+    const size_t ac_slot = (((uintptr_t)ckt >> 6) ^ ((uintptr_t)ckt >> 17)) & 16383u;
     const int is_exp_fast_ac_entry = ckt->CKTexpFast;
     if (is_exp_fast_ac_entry && start_f == 0 &&
         s_ac_pvt_cache[ac_slot].ckt == (const void *)ckt &&

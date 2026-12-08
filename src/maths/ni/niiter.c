@@ -1231,15 +1231,24 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     double mx = 0.0;
                     int has_nonfinite = 0;
 #ifdef USE_OMP
-                    int max_t = omp_get_max_threads();
-                    int eff = (max_t < 16) ? max_t : 16;
-                    if (eff > 1 && nmax >= 16384 && !omp_in_parallel()) {
-                        #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
-                        for (int k = 1; k < nmax; k++) {
-                            if (isVolt && !isVolt[k]) continue;
-                            double d = fabs(rn[k] - ro[k]);
-                            if (!isfinite(d)) has_nonfinite = 1;
-                            else if (d > mx) mx = d;
+                    if (nmax >= 16384 && !omp_in_parallel()) {
+                        int max_t = omp_get_max_threads();
+                        int eff = (max_t < 16) ? max_t : 16;
+                        if (eff > 1) {
+                            #pragma omp parallel for schedule(static) num_threads(eff) reduction(max:mx) reduction(|:has_nonfinite)
+                            for (int k = 1; k < nmax; k++) {
+                                if (isVolt && !isVolt[k]) continue;
+                                double d = fabs(rn[k] - ro[k]);
+                                if (!isfinite(d)) has_nonfinite = 1;
+                                else if (d > mx) mx = d;
+                            }
+                        } else {
+                            for (int k = 1; k < nmax; k++) {
+                                if (isVolt && !isVolt[k]) continue;
+                                double d = fabs(rn[k] - ro[k]);
+                                if (!isfinite(d)) has_nonfinite = 1;
+                                else if (d > mx) mx = d;
+                            }
                         }
                     } else
 #endif

@@ -711,8 +711,8 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
             int         peq0;
             double      gamma_p;
         } LtiLinCacheSlot;
-        static LtiLinCacheSlot s_lti_lin_cache[2048];
-        size_t lslot = (((uintptr_t)ckt >> 6) ^ ((uintptr_t)ckt >> 17)) & 2047u;
+        static LtiLinCacheSlot s_lti_lin_cache[16384];
+        size_t lslot = (((uintptr_t)ckt >> 6) ^ ((uintptr_t)ckt >> 17)) & 16383u;
         int skip_gate2 = 0;
         if (probe_only && ckt->CKTexpFast && obs_max_dx <= 0.045 && fabs(dx_inf[peq0]) <= 0.015 &&
             s_lti_lin_cache[lslot].ckt == (const void *)ckt &&
