@@ -39,9 +39,92 @@ extern int  ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int
 extern int  BSIM4v5canStep0Delta(GENmodel *, CKTcircuit *);
 extern int  BSIM4v5loadKluParStep0Delta(GENmodel *, CKTcircuit *, double *, double *, int *);
 extern void BSIM4v5restampAvxStep0(GENmodel *, CKTcircuit *, double *, double *);
+extern int  BSIM4v5canDirectStamp(GENmodel *, CKTcircuit *);
 extern int  BSIM4v6canStep0Delta(GENmodel *, CKTcircuit *);
 extern int  BSIM4v6loadKluParStep0Delta(GENmodel *, CKTcircuit *, double *, double *, int *);
 extern void BSIM4v6restampAvxStep0(GENmodel *, CKTcircuit *, double *, double *);
+extern int  BSIM4v6canDirectStamp(GENmodel *, CKTcircuit *);
+
+static int
+ckt_can_direct_stamp_dev(CKTcircuit *ckt, int di)
+{
+    static int s_init = 0, s_b4v5 = -1, s_b4v6 = -1;
+    if (!s_init) {
+        for (int k = 0; k < DEVmaxnum; k++) {
+            if (!DEVices[k] || !DEVices[k]->DEVpublic.name) continue;
+            if (strcmp(DEVices[k]->DEVpublic.name, "BSIM4v5") == 0) s_b4v5 = k;
+            else if (strcmp(DEVices[k]->DEVpublic.name, "BSIM4v6") == 0) s_b4v6 = k;
+        }
+        s_init = 1;
+    }
+    if (di == s_b4v5) return BSIM4v5canDirectStamp(ckt->CKThead[di], ckt);
+    if (di == s_b4v6) return BSIM4v6canDirectStamp(ckt->CKThead[di], ckt);
+    return 0;
+}
+
+/* Lightweight CSR view of KLU CSC pattern for lock-free parallel SpMV in CKTloadRhsOnly */
+typedef struct {
+    const KLUmatrix *km;
+    const int *ap;
+    const int *ai;
+    unsigned int n;
+    int nz;
+    int *rp;
+    int *cj;
+    int *csc_pos;
+} CktLinCsrCache;
+
+static CktLinCsrCache s_lin_csr = {0};
+
+static int
+ckt_ensure_lin_csr(const KLUmatrix *km, unsigned int n, int nz)
+{
+    if (s_lin_csr.km == km && s_lin_csr.ap == km->KLUmatrixAp &&
+        s_lin_csr.ai == km->KLUmatrixAi && s_lin_csr.n == n && s_lin_csr.nz == nz &&
+        s_lin_csr.rp != NULL)
+        return 1;
+    free(s_lin_csr.rp); free(s_lin_csr.cj); free(s_lin_csr.csc_pos);
+    memset(&s_lin_csr, 0, sizeof(s_lin_csr));
+    int *rp = (int *)calloc((size_t)(n + 1u), sizeof(int));
+    int *cj = (int *)malloc((size_t)(nz > 0 ? nz : 1) * sizeof(int));
+    int *cp = (int *)malloc((size_t)(nz > 0 ? nz : 1) * sizeof(int));
+    if (!rp || !cj || !cp) {
+        free(rp); free(cj); free(cp);
+        return 0;
+    }
+    const int *Ap = km->KLUmatrixAp;
+    const int *Ai = km->KLUmatrixAi;
+    for (unsigned int j = 0; j < n; j++) {
+        for (int p = Ap[j]; p < Ap[j + 1]; p++)
+            rp[Ai[p] + 1]++;
+    }
+    for (unsigned int r = 0; r < n; r++)
+        rp[r + 1] += rp[r];
+    int *cur = (int *)malloc((size_t)n * sizeof(int));
+    if (!cur) {
+        free(rp); free(cj); free(cp);
+        return 0;
+    }
+    memcpy(cur, rp, (size_t)n * sizeof(int));
+    for (unsigned int j = 0; j < n; j++) {
+        for (int p = Ap[j]; p < Ap[j + 1]; p++) {
+            int r = Ai[p];
+            int dst = cur[r]++;
+            cj[dst] = (int)j;
+            cp[dst] = p;
+        }
+    }
+    free(cur);
+    s_lin_csr.km = km;
+    s_lin_csr.ap = Ap;
+    s_lin_csr.ai = Ai;
+    s_lin_csr.n = n;
+    s_lin_csr.nz = nz;
+    s_lin_csr.rp = rp;
+    s_lin_csr.cj = cj;
+    s_lin_csr.csc_pos = cp;
+    return 1;
+}
 extern int  ASRCcollectAxIndices(GENmodel *, const double *, int, const double *, int *, int *, int);
 extern int  DIOcollectAxIndices(GENmodel *, const double *, int, const double *, int *, int *, int);
 
@@ -288,6 +371,118 @@ CKTload(CKTcircuit *ckt)
         }
         int par_error = 0;
 
+#if NGSPICE_OPT_ZEN4
+        int direct_b4_cnt = 0;
+        if (tls_count > 0 && eff_tls > 1 &&
+            (long long)eff_tls * (long long)nz > 4000000LL)
+        {
+            for (int k = 0; k < tls_count; k++) {
+                if (ckt_can_direct_stamp_dev(ckt, tls_devs[k]))
+                    direct_b4_cnt++;
+            }
+        }
+        if (direct_b4_cnt > 0)
+        {
+            static int s_diag_printed = 0;
+            if (!s_diag_printed && getenv("NGSPICE_MT_DIAG")) {
+                fprintf(stderr, "[MT-DIRECT CKTload] active! eff_tls=%d nz=%d rhs=%d tls_count=%d direct_b4=%d\n",
+                        eff_tls, nz, rhs_len, tls_count, direct_b4_cnt);
+                s_diag_printed = 1;
+            }
+            km->KLUmatrixStep0Valid = 0;
+            int want_latent = (km->KLUmatrixLatentCount > 0 &&
+                               km->KLUmatrixAxLatentDC != NULL &&
+                               km->KLUmatrixAxLatentCap != NULL) ? 1 : 0;
+            const double * restrict lat_dc  = want_latent ? km->KLUmatrixAxLatentDC : NULL;
+            const double * restrict lat_cap = want_latent ? km->KLUmatrixAxLatentCap : NULL;
+            const double * restrict lat_rhs_dc  = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentDC : NULL;
+            const double * restrict lat_rhs_cap = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentCap : NULL;
+
+            #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
+            {
+                if (want_latent) {
+                    if (res_base != NULL && cap_unit != NULL) {
+                        #pragma omp for schedule(static) nowait
+                        for (int j = 0; j < nz; j++)
+                            ax_main[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * (cap_unit[j] + lat_cap[j]);
+                    } else if (cap_unit != NULL) {
+                        #pragma omp for schedule(static) nowait
+                        for (int j = 0; j < nz; j++)
+                            ax_main[j] = lat_dc[j] + cap_ag0 * (cap_unit[j] + lat_cap[j]);
+                    } else if (res_base != NULL) {
+                        #pragma omp for schedule(static) nowait
+                        for (int j = 0; j < nz; j++)
+                            ax_main[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * lat_cap[j];
+                    } else {
+                        #pragma omp for schedule(static) nowait
+                        for (int j = 0; j < nz; j++)
+                            ax_main[j] = lat_dc[j] + cap_ag0 * lat_cap[j];
+                    }
+                } else if (res_base != NULL && cap_unit != NULL) {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = res_base[j] + cap_ag0 * cap_unit[j];
+                } else if (cap_unit != NULL) {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = cap_ag0 * cap_unit[j];
+                } else if (res_base != NULL) {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = res_base[j];
+                } else {
+                    #pragma omp for schedule(static) nowait
+                    for (int j = 0; j < nz; j++)
+                        ax_main[j] = 0.0;
+                }
+
+                if (lat_rhs_dc != NULL) {
+                    if (cap_rhs != NULL) {
+                        #pragma omp for schedule(static)
+                        for (int j = 0; j < rhs_len; j++)
+                            rhs_main[j] = cap_rhs[j] + lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
+                    } else {
+                        #pragma omp for schedule(static)
+                        for (int j = 0; j < rhs_len; j++)
+                            rhs_main[j] = lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
+                    }
+                } else if (cap_rhs != NULL) {
+                    #pragma omp for schedule(static)
+                    for (int j = 0; j < rhs_len; j++)
+                        rhs_main[j] = cap_rhs[j];
+                } else {
+                    #pragma omp for schedule(static)
+                    for (int j = 0; j < rhs_len; j++)
+                        rhs_main[j] = 0.0;
+                }
+
+                for (int k = 0; k < tls_count; k++) {
+                    int di = tls_devs[k];
+                    if (ckt_can_direct_stamp_dev(ckt, di)) {
+                        int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                        if (e) par_error |= e;
+                    }
+                }
+
+                for (int k = 0; k < state_count; k++) {
+                    int sdi = state_devs[k];
+                    int se = DEVices[sdi]->DEVkluLoadPar(ckt->CKThead[sdi], ckt, NULL, NULL);
+                    if (se) par_error |= se;
+                }
+            }
+            for (int k = 0; k < tls_count; k++) {
+                int di = tls_devs[k];
+                if (!ckt_can_direct_stamp_dev(ckt, di)) {
+                    int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, ax_main, rhs_main);
+                    if (e) par_error |= e;
+                }
+            }
+            ax_main[nz] = 0.0;
+            if (ckt->CKTnoncon)
+                ckt->CKTtroubleNode = 0;
+            if (par_error) return(par_error);
+        } else
+#endif
         if (tls_count > 0 && eff_tls > 1 && SMPkluEnsureTls(km, eff_tls, rhs_len)) {
             km->KLUmatrixStep0Valid = 0;
             double * restrict ax_tls_base = km->KLUmatrixAxTls;
@@ -296,6 +491,15 @@ CKTload(CKTcircuit *ckt)
             size_t rhs_stride = km->KLUmatrixRhsTlsStride;
             size_t ax_zero_bytes = ((size_t)nz + 1) * sizeof(double);
             size_t rhs_zero_bytes = (size_t)rhs_len * sizeof(double);
+#if NGSPICE_OPT_GENERAL
+            int want_latent = (km->KLUmatrixLatentCount > 0 &&
+                               km->KLUmatrixAxLatentDC != NULL &&
+                               km->KLUmatrixAxLatentCap != NULL) ? 1 : 0;
+            const double * restrict lat_dc  = want_latent ? km->KLUmatrixAxLatentDC : NULL;
+            const double * restrict lat_cap = want_latent ? km->KLUmatrixAxLatentCap : NULL;
+            const double * restrict lat_rhs_dc  = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentDC : NULL;
+            const double * restrict lat_rhs_cap = (want_latent && km->KLUmatrixRhsLatentLen >= rhs_len) ? km->KLUmatrixRhsLatentCap : NULL;
+#endif
 
             #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
             {
@@ -324,7 +528,21 @@ CKTload(CKTcircuit *ckt)
                     int jend = jb + 256;
                     if (jend > nz) jend = nz;
 #if NGSPICE_OPT_GENERAL
-                    if (res_base != NULL && cap_unit != NULL) {
+                    if (want_latent) {
+                        if (res_base != NULL && cap_unit != NULL) {
+                            for (int j = jb; j < jend; j++)
+                                ax_main[j] = (res_base[j] + lat_dc[j] + cap_ag0 * (cap_unit[j] + lat_cap[j])) + ax_tls_base[j];
+                        } else if (cap_unit != NULL) {
+                            for (int j = jb; j < jend; j++)
+                                ax_main[j] = (lat_dc[j] + cap_ag0 * (cap_unit[j] + lat_cap[j])) + ax_tls_base[j];
+                        } else if (res_base != NULL) {
+                            for (int j = jb; j < jend; j++)
+                                ax_main[j] = (res_base[j] + lat_dc[j] + cap_ag0 * lat_cap[j]) + ax_tls_base[j];
+                        } else {
+                            for (int j = jb; j < jend; j++)
+                                ax_main[j] = (lat_dc[j] + cap_ag0 * lat_cap[j]) + ax_tls_base[j];
+                        }
+                    } else if (res_base != NULL && cap_unit != NULL) {
                         for (int j = jb; j < jend; j++)
                             ax_main[j] = (res_base[j] + cap_ag0 * cap_unit[j]) + ax_tls_base[j];
                     } else if (cap_unit != NULL) {
@@ -350,7 +568,15 @@ CKTload(CKTcircuit *ckt)
                     int jend = jb + 256;
                     if (jend > rhs_len) jend = rhs_len;
 #if NGSPICE_OPT_GENERAL
-                    if (cap_rhs != NULL) {
+                    if (lat_rhs_dc != NULL) {
+                        if (cap_rhs != NULL) {
+                            for (int j = jb; j < jend; j++)
+                                rhs_main[j] = (cap_rhs[j] + lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j]) + rhs_tls_base[j];
+                        } else {
+                            for (int j = jb; j < jend; j++)
+                                rhs_main[j] = (lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j]) + rhs_tls_base[j];
+                        }
+                    } else if (cap_rhs != NULL) {
                         for (int j = jb; j < jend; j++)
                             rhs_main[j] = cap_rhs[j] + rhs_tls_base[j];
                     } else
@@ -1026,7 +1252,7 @@ CKTcanLoadRhsOnly(CKTcircuit *ckt)
     if (!(ckt->CKTmode & MODETRAN) ||
         (ckt->CKTmode & (MODEINITTRAN | MODEINITJCT | MODEINITFIX | MODEINITSMSIG | MODEDC)))
         return 0;
-    if (ckt->CKTbypass || ckt->CKTsenInfo != NULL)
+    if (ckt->CKTsenInfo != NULL)
         return 0;
 #ifdef XSPICE
     if (ckt->evt && ckt->evt->counts.num_insts > 0)
@@ -1168,22 +1394,28 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                 double * restrict rcb = km->KLUmatrixAxResCapBase;
                 if (want_latent) {
                     if (res_base != NULL && cap_unit != NULL) {
+                        #pragma omp parallel for schedule(static) if(nz >= 65536)
                         for (int j = 0; j < nz; j++)
                             rcb[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * (cap_unit[j] + lat_cap[j]);
                     } else if (res_base != NULL) {
+                        #pragma omp parallel for schedule(static) if(nz >= 65536)
                         for (int j = 0; j < nz; j++)
                             rcb[j] = (res_base[j] + lat_dc[j]) + cap_ag0 * lat_cap[j];
                     } else if (cap_unit != NULL) {
+                        #pragma omp parallel for schedule(static) if(nz >= 65536)
                         for (int j = 0; j < nz; j++)
                             rcb[j] = lat_dc[j] + cap_ag0 * (cap_unit[j] + lat_cap[j]);
                     } else {
+                        #pragma omp parallel for schedule(static) if(nz >= 65536)
                         for (int j = 0; j < nz; j++)
                             rcb[j] = lat_dc[j] + cap_ag0 * lat_cap[j];
                     }
                 } else if (res_base != NULL) {
+                    #pragma omp parallel for schedule(static) if(nz >= 65536)
                     for (int j = 0; j < nz; j++)
                         rcb[j] = res_base[j] + cap_ag0 * cap_unit[j];
                 } else {
+                    #pragma omp parallel for schedule(static) if(nz >= 65536)
                     for (int j = 0; j < nz; j++)
                         rcb[j] = cap_ag0 * cap_unit[j];
                 }
@@ -1201,9 +1433,11 @@ CKTloadRhsOnly(CKTcircuit *ckt)
 
         if (lat_rhs_dc != NULL) {
             if (cap_rhs != NULL) {
+                #pragma omp parallel for schedule(static) if(rhs_len >= 65536)
                 for (int j = 0; j < rhs_len; j++)
                     rhs_main[j] = cap_rhs[j] + lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
             } else {
+                #pragma omp parallel for schedule(static) if(rhs_len >= 65536)
                 for (int j = 0; j < rhs_len; j++)
                     rhs_main[j] = lat_rhs_dc[j] + cap_ag0 * lat_rhs_cap[j];
             }
@@ -1312,30 +1546,55 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                         for (; p < pend; p++)
                             axp[Ai[p] + 1] += lin_ax[p] * dxj;
                     }
+                    #pragma omp parallel for schedule(static) if(n >= 32768)
                     for (unsigned int j = 1; j <= n; j++)
                         rhs_main[j] -= axp[j];
                     km->KLUmatrixRhsIncStreak++;
                 } else if (km->KLUmatrixRhsIncCap >= (unsigned int)rhs_len) {
                     double * restrict axp = km->KLUmatrixRhsIncAxprev;
-                    memset(axp, 0, (size_t)(n + 1u) * sizeof(double));
-                    memcpy(km->KLUmatrixRhsIncXprev + 1, xold + 1, (size_t)n * sizeof(double));
-                    for (unsigned int j = 0; j < n; j++) {
-                        double xj = xold[j + 1];
-                        if (xj == 0.0) continue;
-                        if (gmin != 0.0)
-                            axp[j + 1] += gmin * xj;
-                        int p = Ap[j], pend = Ap[j + 1];
-                        for (; p + 3 < pend; p += 4) {
-                            axp[Ai[p]     + 1] += lin_ax[p]     * xj;
-                            axp[Ai[p + 1] + 1] += lin_ax[p + 1] * xj;
-                            axp[Ai[p + 2] + 1] += lin_ax[p + 2] * xj;
-                            axp[Ai[p + 3] + 1] += lin_ax[p + 3] * xj;
+#if NGSPICE_OPT_ZEN4
+                    if (n >= 32768u && omp_get_max_threads() > 1 && ckt_ensure_lin_csr(km, n, (int)nz)) {
+                        const int * restrict rp = s_lin_csr.rp;
+                        const int * restrict cj = s_lin_csr.cj;
+                        const int * restrict cp = s_lin_csr.csc_pos;
+                        double * restrict xpr = km->KLUmatrixRhsIncXprev;
+                        #pragma omp parallel for schedule(static)
+                        for (unsigned int r = 0; r < n; r++) {
+                            double xr = xold[r + 1];
+                            xpr[r + 1] = xr;
+                            double sum = (gmin != 0.0) ? (gmin * xr) : 0.0;
+                            int p0 = rp[r], p1 = rp[r + 1];
+                            for (int p = p0; p < p1; p++) {
+                                double xc = xold[cj[p] + 1];
+                                if (xc != 0.0)
+                                    sum += lin_ax[cp[p]] * xc;
+                            }
+                            axp[r + 1] = sum;
+                            rhs_main[r + 1] -= sum;
                         }
-                        for (; p < pend; p++)
-                            axp[Ai[p] + 1] += lin_ax[p] * xj;
+                    } else
+#endif
+                    {
+                        memset(axp, 0, (size_t)(n + 1u) * sizeof(double));
+                        memcpy(km->KLUmatrixRhsIncXprev + 1, xold + 1, (size_t)n * sizeof(double));
+                        for (unsigned int j = 0; j < n; j++) {
+                            double xj = xold[j + 1];
+                            if (xj == 0.0) continue;
+                            if (gmin != 0.0)
+                                axp[j + 1] += gmin * xj;
+                            int p = Ap[j], pend = Ap[j + 1];
+                            for (; p + 3 < pend; p += 4) {
+                                axp[Ai[p]     + 1] += lin_ax[p]     * xj;
+                                axp[Ai[p + 1] + 1] += lin_ax[p + 1] * xj;
+                                axp[Ai[p + 2] + 1] += lin_ax[p + 2] * xj;
+                                axp[Ai[p + 3] + 1] += lin_ax[p + 3] * xj;
+                            }
+                            for (; p < pend; p++)
+                                axp[Ai[p] + 1] += lin_ax[p] * xj;
+                        }
+                        for (unsigned int j = 1; j <= n; j++)
+                            rhs_main[j] -= axp[j];
                     }
-                    for (unsigned int j = 1; j <= n; j++)
-                        rhs_main[j] -= axp[j];
                     km->KLUmatrixRhsIncJobEpoch  = ckt->CKTjobEpoch;
                     km->KLUmatrixRhsIncLax       = lin_ax;
                     km->KLUmatrixRhsIncBaseGen   = km->KLUmatrixResCapGen;
@@ -1396,6 +1655,55 @@ CKTloadRhsOnly(CKTcircuit *ckt)
         eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 512);
     }
 
+#if NGSPICE_OPT_ZEN4
+    int direct_ro_cnt = 0;
+    if (tls_count > 0 && eff_tls > 1 &&
+        (long long)eff_tls * (long long)rhs_len > 2000000LL)
+    {
+        for (int k = 0; k < tls_count; k++) {
+            if (ckt_can_direct_stamp_dev(ckt, tls_devs[k]))
+                direct_ro_cnt++;
+        }
+    }
+    if (direct_ro_cnt > 0)
+    {
+        static int s_ro_diag = 0;
+        if (!s_ro_diag && getenv("NGSPICE_MT_DIAG")) {
+            fprintf(stderr, "[MT-DIRECT RhsOnly] active! eff_tls=%d rhs=%d tls_count=%d direct_b4=%d\n",
+                    eff_tls, rhs_len, tls_count, direct_ro_cnt);
+            s_ro_diag = 1;
+        }
+        int par_error = 0;
+        #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
+        {
+            for (int k = 0; k < tls_count; k++) {
+                int di = tls_devs[k];
+                if (ckt_can_direct_stamp_dev(ckt, di)) {
+                    int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+                    if (e) par_error |= e;
+                }
+            }
+            for (int k = 0; k < state_count; k++) {
+                int sdi = state_devs[k];
+                int se = DEVices[sdi]->DEVkluLoadPar(ckt->CKThead[sdi], ckt, NULL, NULL);
+                if (se) par_error |= se;
+            }
+        }
+        for (int k = 0; k < tls_count; k++) {
+            int di = tls_devs[k];
+            if (!ckt_can_direct_stamp_dev(ckt, di)) {
+                int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+                if (e) par_error |= e;
+            }
+        }
+        if (ckt->CKTnoncon)
+            ckt->CKTtroubleNode = 0;
+        if (par_error) {
+            ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+            return par_error;
+        }
+    } else
+#endif
     if (tls_count > 0 && eff_tls > 1 && SMPkluEnsureTls(km, eff_tls, rhs_len)) {
         double * restrict rhs_tls_base = km->KLUmatrixRhsTls;
         size_t rhs_stride = km->KLUmatrixRhsTlsStride;

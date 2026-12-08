@@ -283,8 +283,6 @@ B4P(isAvxEligibleTran)(CKTcircuit *ckt)
         return 0;
     if (mode & (MODEINITSMSIG | MODEINITTRAN | MODEINITJCT | MODEINITFIX | MODEDCTRANCURVE | MODEDC))
         return 0;
-    if (ckt->CKTbypass)
-        return 0;
     if ((ckt->CKTintegrateMethod != GEAR && ckt->CKTintegrateMethod != TRAPEZOIDAL) ||
         !(ckt->CKTorder == 1 || ckt->CKTorder == 2 ||
           (ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 3)))
@@ -307,8 +305,6 @@ B4P(isAvxEligibleDcOp)(CKTcircuit *ckt)
     if (!(mode & (MODEINITFLOAT | MODEINITJCT | MODEINITFIX)))
         return 0;
     if (mode & (MODEINITSMSIG | MODEINITTRAN | MODEUIC | MODEDCTRANCURVE | MODEAC | MODETRAN))
-        return 0;
-    if (ckt->CKTbypass)
         return 0;
     return 1;
 }
@@ -2085,6 +2081,257 @@ B4P(stampCancelRisk)(const BSIM4Avx512Dyn * restrict d, __mmask8 active_mask)
     return (((v8_gt(gmax, v8_set1(0.5)) | v8_gt(rmax, v8_set1(1.0))) & active_mask) != 0);
 }
 
+#ifdef USE_OMP
+typedef struct {
+    const BSIM4Avx512Block *blocks_key;
+    int nz;
+    int rhs_len;
+    int max_threads;
+    int nRailAx;
+    int nRailRhs;
+    size_t railAxStride;
+    size_t railRhsStride;
+    int *ax_slot;        /* [nz + 1]: -2=single-owner, -1=atomic, >=0=rail slot */
+    int *rhs_slot;       /* [rhs_len]: -2=single-owner, -1=atomic, >=0=rail slot */
+    int *rail_ax_off;    /* [nRailAx] */
+    int *rail_rhs_node;  /* [nRailRhs] */
+    double *rail_ax_tls; /* [max_threads * railAxStride] */
+    double *rail_rhs_tls;/* [max_threads * railRhsStride] */
+} B4P(DirectStampTable);
+
+static B4P(DirectStampTable) B4P(g_direct_tbl) = {0};
+static _Thread_local int B4P(tls_direct_rhs) = 0;
+static _Thread_local int B4P(tls_direct_ax)  = 0;
+static _Thread_local double *B4P(tls_my_rail_ax) = NULL;
+static _Thread_local double *B4P(tls_my_rail_rhs) = NULL;
+
+static inline void
+B4P(atomicAddF64)(double *ptr, double val)
+{
+    if (val == 0.0) return;
+    uint64_t old_u, new_u;
+    __atomic_load((uint64_t *)ptr, &old_u, __ATOMIC_RELAXED);
+    for (;;) {
+        double old_d, new_d;
+        memcpy(&old_d, &old_u, sizeof(double));
+        new_d = old_d + val;
+        memcpy(&new_u, &new_d, sizeof(double));
+        if (__atomic_compare_exchange((uint64_t *)ptr, &old_u, &new_u, 1,
+                                      __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            break;
+    }
+}
+
+static inline void
+B4P(directAddAx)(double * restrict ax_main, int off, double val)
+{
+    if (val == 0.0 || off >= B4P(g_direct_tbl).nz) return;
+    int sl = B4P(g_direct_tbl).ax_slot[off];
+    if (sl == -2) {
+        ax_main[off] += val;
+    } else if (sl == -1) {
+        B4P(atomicAddF64)(&ax_main[off], val);
+    } else {
+        B4P(tls_my_rail_ax)[sl] += val;
+    }
+}
+
+static inline void
+B4P(directAddRhs)(double * restrict rhs_main, int node, double val)
+{
+    if (val == 0.0 || node <= 0 || node >= B4P(g_direct_tbl).rhs_len) return;
+    int sl = B4P(g_direct_tbl).rhs_slot[node];
+    if (sl == -2) {
+        rhs_main[node] += val;
+    } else if (sl == -1) {
+        B4P(atomicAddF64)(&rhs_main[node], val);
+    } else {
+        B4P(tls_my_rail_rhs)[sl] += val;
+    }
+}
+
+static void
+B4P(ensureDirectStamp)(B4P(model) *head, CKTcircuit *ckt, int nz, int rhs_len)
+{
+    if (!head || !head->B4P(AvxBuilt) || head->B4P(AvxFallbackCount) > 0 || nz <= 0 || rhs_len <= 1)
+        return;
+    const BSIM4Avx512Block *blocks = (const BSIM4Avx512Block *)head->B4P(AvxBlocks);
+    const BSIM4Avx512Dyn *dyn = (const BSIM4Avx512Dyn *)head->B4P(AvxDyn);
+    int nBlocks = head->B4P(AvxBlockCount);
+    int max_t = omp_get_max_threads();
+    if (max_t <= 1 || nBlocks <= 0)
+        return;
+
+    B4P(DirectStampTable) *t = &B4P(g_direct_tbl);
+    if (t->blocks_key == blocks && t->nz == nz && t->rhs_len == rhs_len && t->max_threads >= max_t)
+        return;
+
+    free(t->ax_slot); free(t->rhs_slot);
+    free(t->rail_ax_off); free(t->rail_rhs_node);
+    free(t->rail_ax_tls); free(t->rail_rhs_tls);
+    memset(t, 0, sizeof(*t));
+
+    uint16_t *ax_deg  = (uint16_t *)calloc((size_t)(nz + 1), sizeof(uint16_t));
+    uint16_t *rhs_deg = (uint16_t *)calloc((size_t)rhs_len, sizeof(uint16_t));
+    if (!ax_deg || !rhs_deg) {
+        free(ax_deg); free(rhs_deg);
+        return;
+    }
+
+    /* Count how many distinct blocks touch each KLU ax offset and rhs node */
+    for (int bi = 0; bi < nBlocks; bi++) {
+        const BSIM4Avx512Block *blk = &blocks[bi];
+        const BSIM4Avx512Dyn *d = &dyn[bi];
+        int nact = d->n_active;
+        for (int lane = 0; lane < nact; lane++) {
+            const int *off = d->kluOff16[lane];
+            for (int m = 0; m < 16; m++) {
+                int o = off[m];
+                if (o >= 0 && o < nz && ax_deg[o] < 65535u)
+                    ax_deg[o]++;
+            }
+            if (d->m_has_dint & (1u << lane)) {
+                for (int m = 16; m < 19; m++) {
+                    int o = blk->kluOff[lane][m];
+                    if (o >= 0 && o < nz && ax_deg[o] < 65535u)
+                        ax_deg[o]++;
+                }
+            }
+            if (d->m_has_sint & (1u << lane)) {
+                for (int m = 19; m < 22; m++) {
+                    int o = blk->kluOff[lane][m];
+                    if (o >= 0 && o < nz && ax_deg[o] < 65535u)
+                        ax_deg[o]++;
+                }
+            }
+            int nodes[4] = { d->dNodePrime[lane], d->gNodePrime[lane], d->sNodePrime[lane], d->bNodePrime[lane] };
+            for (int k = 0; k < 4; k++) {
+                int u = nodes[k];
+                if (u > 0 && u < rhs_len && rhs_deg[u] < 65535u)
+                    rhs_deg[u]++;
+            }
+        }
+    }
+
+    int *ax_slot  = (int *)malloc((size_t)(nz + 1) * sizeof(int));
+    int *rhs_slot = (int *)malloc((size_t)rhs_len * sizeof(int));
+    if (!ax_slot || !rhs_slot) {
+        free(ax_deg); free(rhs_deg); free(ax_slot); free(rhs_slot);
+        return;
+    }
+
+    int nRailAx = 0, nRailRhs = 0;
+    for (int o = 0; o < nz; o++) {
+        if (ax_deg[o] <= 1u)       ax_slot[o] = -2;
+        else if (ax_deg[o] <= 32u) ax_slot[o] = -1;
+        else                       ax_slot[o] = nRailAx++;
+    }
+    ax_slot[nz] = -2;
+
+    rhs_slot[0] = -2;
+    for (int u = 1; u < rhs_len; u++) {
+        if (rhs_deg[u] <= 1u)       rhs_slot[u] = -2;
+        else if (rhs_deg[u] <= 32u) rhs_slot[u] = -1;
+        else                        rhs_slot[u] = nRailRhs++;
+    }
+
+    int *rail_ax_off   = (int *)malloc((size_t)(nRailAx > 0 ? nRailAx : 1) * sizeof(int));
+    int *rail_rhs_node = (int *)malloc((size_t)(nRailRhs > 0 ? nRailRhs : 1) * sizeof(int));
+    size_t ax_stride  = ((size_t)(nRailAx + 7) & ~(size_t)7u);
+    if (ax_stride < 8) ax_stride = 8;
+    size_t rhs_stride = ((size_t)(nRailRhs + 7) & ~(size_t)7u);
+    if (rhs_stride < 8) rhs_stride = 8;
+
+    double *rail_ax_tls = NULL, *rail_rhs_tls = NULL;
+    int ok_alloc = (rail_ax_off && rail_rhs_node &&
+                    posix_memalign((void **)&rail_ax_tls, 64, (size_t)max_t * ax_stride * sizeof(double)) == 0 &&
+                    posix_memalign((void **)&rail_rhs_tls, 64, (size_t)max_t * rhs_stride * sizeof(double)) == 0);
+    if (!ok_alloc) {
+        free(ax_deg); free(rhs_deg); free(ax_slot); free(rhs_slot);
+        free(rail_ax_off); free(rail_rhs_node); free(rail_ax_tls); free(rail_rhs_tls);
+        return;
+    }
+
+    for (int o = 0; o < nz; o++) {
+        if (ax_slot[o] >= 0) rail_ax_off[ax_slot[o]] = o;
+    }
+    for (int u = 1; u < rhs_len; u++) {
+        if (rhs_slot[u] >= 0) rail_rhs_node[rhs_slot[u]] = u;
+    }
+
+    free(ax_deg);
+    free(rhs_deg);
+
+    t->blocks_key    = blocks;
+    t->nz            = nz;
+    t->rhs_len       = rhs_len;
+    t->max_threads   = max_t;
+    t->nRailAx       = nRailAx;
+    t->nRailRhs      = nRailRhs;
+    t->railAxStride  = ax_stride;
+    t->railRhsStride = rhs_stride;
+    t->ax_slot       = ax_slot;
+    t->rhs_slot      = rhs_slot;
+    t->rail_ax_off   = rail_ax_off;
+    t->rail_rhs_node = rail_rhs_node;
+    t->rail_ax_tls   = rail_ax_tls;
+    t->rail_rhs_tls  = rail_rhs_tls;
+}
+
+static inline void
+B4P(stampAvxDynDirect)(
+    const BSIM4Avx512Block * restrict blk,
+    const BSIM4Avx512Dyn * restrict dyn,
+    double * restrict ax_main,
+    double * restrict rhs_main)
+{
+    int nact = dyn->n_active;
+    double mgd_arr[8], mgs_arr[8];
+    if (dyn->m_has_dint) v8_store(mgd_arr, blk->mgd);
+    if (dyn->m_has_sint) v8_store(mgs_arr, blk->mgs);
+
+    for (int lane = 0; lane < nact; lane++) {
+        B4P(directAddRhs)(rhs_main, dyn->dNodePrime[lane],  dyn->st_rhsd[lane]);
+        B4P(directAddRhs)(rhs_main, dyn->gNodePrime[lane], -dyn->st_rhsg[lane]);
+        B4P(directAddRhs)(rhs_main, dyn->bNodePrime[lane],  dyn->st_rhsb[lane]);
+        B4P(directAddRhs)(rhs_main, dyn->sNodePrime[lane],  dyn->st_rhss[lane]);
+
+        const int *off = dyn->kluOff16[lane];
+        B4P(directAddAx)(ax_main, off[0],   dyn->st_v34[lane]);
+        B4P(directAddAx)(ax_main, off[1],   dyn->st_v35[lane]);
+        B4P(directAddAx)(ax_main, off[2],   dyn->st_v36[lane]);
+        B4P(directAddAx)(ax_main, off[3],   dyn->st_v37[lane]);
+        B4P(directAddAx)(ax_main, off[4],   dyn->st_v44[lane]);
+        B4P(directAddAx)(ax_main, off[5],   dyn->st_v46[lane]);
+        B4P(directAddAx)(ax_main, off[6],  -dyn->st_v47[lane]);
+        B4P(directAddAx)(ax_main, off[7],  -dyn->st_v48[lane]);
+        B4P(directAddAx)(ax_main, off[8],  -dyn->st_v51[lane]);
+        B4P(directAddAx)(ax_main, off[9],   dyn->st_v52[lane]);
+        B4P(directAddAx)(ax_main, off[10],  dyn->st_v53[lane]);
+        B4P(directAddAx)(ax_main, off[11], -dyn->st_v55[lane]);
+        B4P(directAddAx)(ax_main, off[12],  dyn->st_v58[lane]);
+        B4P(directAddAx)(ax_main, off[13],  dyn->st_v59[lane]);
+        B4P(directAddAx)(ax_main, off[14],  dyn->st_v60[lane]);
+        B4P(directAddAx)(ax_main, off[15],  dyn->st_v61[lane]);
+
+        if (dyn->m_has_dint & (1u << lane)) {
+            const int *boff = blk->kluOff[lane];
+            double mgd = mgd_arr[lane];
+            B4P(directAddAx)(ax_main, boff[16], -mgd);
+            B4P(directAddAx)(ax_main, boff[17], -mgd);
+            B4P(directAddAx)(ax_main, boff[18],  mgd);
+        }
+        if (dyn->m_has_sint & (1u << lane)) {
+            const int *boff = blk->kluOff[lane];
+            double mgs = mgs_arr[lane];
+            B4P(directAddAx)(ax_main, boff[19], -mgs);
+            B4P(directAddAx)(ax_main, boff[20], -mgs);
+            B4P(directAddAx)(ax_main, boff[21],  mgs);
+        }
+    }
+}
+#endif
+
 static inline void
 B4P(stampAvxDyn)(
     const BSIM4Avx512Block * restrict blk,
@@ -2094,6 +2341,12 @@ B4P(stampAvxDyn)(
     double * restrict my_rhs,
     int stamp_mode)
 {
+#ifdef USE_OMP
+    if (__builtin_expect(stamp_mode == 0 && B4P(tls_direct_ax) != 0, 0)) {
+        B4P(stampAvxDynDirect)(blk, dyn, my_ax, my_rhs);
+        return;
+    }
+#endif
     int nact = dyn->n_active;
     double mgd_arr[8], mgs_arr[8];
     if (dyn->m_has_dint) v8_store(mgd_arr, blk->mgd);
@@ -3669,7 +3922,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
 #endif
     int eligible = (head->B4P(AvxBuilt) && head->B4P(AvxDynValid) &&
                     B4P(isAvxEligibleTran)(ckt) && !B4P(AvxNeedAosSync) &&
-                    nBlocks > 4 && nFb == 0 && nthreads == 1 &&
+                    nBlocks > 4 && nFb == 0 &&
                     ckt->CKTtime > 0.0 && ckt->CKTsenInfo == NULL);
     if (!eligible) {
         if (lat_en)
@@ -3699,7 +3952,9 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             goto build_cf_list;
         }
 
-        if (ckt->CKTgmin != lat->lastGmin || km->KLUmatrixLatentOps > 65536 || acc < lat->lastAccepted) {
+        long long max_lat_ops = (long long)nBlocks * 4LL;
+        if (max_lat_ops < 65536LL) max_lat_ops = 65536LL;
+        if (ckt->CKTgmin != lat->lastGmin || km->KLUmatrixLatentOps > max_lat_ops || acc < lat->lastAccepted) {
             if (lat->nFrozen > 0)
                 lat->statResets++;
             B4P(latentUnfreezeAll)(head, ckt, km);
@@ -5017,6 +5272,45 @@ B4P(stampAvxRhsOnly)(
     const double * restrict rs)
 {
     int nact = dyn->n_active;
+#ifdef USE_OMP
+    if (__builtin_expect(B4P(tls_direct_rhs) != 0, 0)) {
+        for (int lane = 0; lane < nact; lane++) {
+            B4P(directAddRhs)(my_rhs, dyn->dNodePrime[lane],  rd[lane]);
+            B4P(directAddRhs)(my_rhs, dyn->gNodePrime[lane], -rg_pos[lane]);
+            B4P(directAddRhs)(my_rhs, dyn->bNodePrime[lane],  rb[lane]);
+            B4P(directAddRhs)(my_rhs, dyn->sNodePrime[lane],  rs[lane]);
+        }
+        if (dyn->m_has_dint) {
+            double mgd_arr[8];
+            v8_store(mgd_arr, blk->mgd);
+            for (int lane = 0; lane < nact; lane++) {
+                if (dyn->m_has_dint & (1u << lane)) {
+                    B4P(instance) *here = InstArray[blk->instIdx[lane]];
+                    int d_ext = here->B4P(dNode);
+                    int dn = dyn->dNodePrime[lane];
+                    double id_ser = mgd_arr[lane] * (rhsOld[d_ext] - rhsOld[dn]);
+                    B4P(directAddRhs)(my_rhs, d_ext, -id_ser);
+                    B4P(directAddRhs)(my_rhs, dn,     id_ser);
+                }
+            }
+        }
+        if (dyn->m_has_sint) {
+            double mgs_arr[8];
+            v8_store(mgs_arr, blk->mgs);
+            for (int lane = 0; lane < nact; lane++) {
+                if (dyn->m_has_sint & (1u << lane)) {
+                    B4P(instance) *here = InstArray[blk->instIdx[lane]];
+                    int s_ext = here->B4P(sNode);
+                    int sn = dyn->sNodePrime[lane];
+                    double is_ser = mgs_arr[lane] * (rhsOld[s_ext] - rhsOld[sn]);
+                    B4P(directAddRhs)(my_rhs, s_ext, -is_ser);
+                    B4P(directAddRhs)(my_rhs, sn,     is_ser);
+                }
+            }
+        }
+        return;
+    }
+#endif
     const uint8_t tc = dyn->topo_class;
     if (tc == B4_TOPO_SB_ZERO) {
         for (int lane = 0; lane < nact; lane++) {
@@ -5100,6 +5394,49 @@ B4P(stampAvxRhsOnlyMask)(
     const double * restrict rs)
 {
     unsigned int m = (unsigned int)lane_mask;
+#ifdef USE_OMP
+    if (__builtin_expect(B4P(tls_direct_rhs) != 0, 0)) {
+        while (m) {
+            int lane = __builtin_ctz(m);
+            m &= m - 1u;
+            B4P(directAddRhs)(my_rhs, dyn->dNodePrime[lane],  rd[lane]);
+            B4P(directAddRhs)(my_rhs, dyn->gNodePrime[lane], -rg_pos[lane]);
+            B4P(directAddRhs)(my_rhs, dyn->bNodePrime[lane],  rb[lane]);
+            B4P(directAddRhs)(my_rhs, dyn->sNodePrime[lane],  rs[lane]);
+        }
+        if (dyn->m_has_dint & lane_mask) {
+            double mgd_arr[8];
+            v8_store(mgd_arr, blk->mgd);
+            unsigned int md = (unsigned int)(dyn->m_has_dint & lane_mask);
+            while (md) {
+                int lane = __builtin_ctz(md);
+                md &= md - 1u;
+                B4P(instance) *here = InstArray[blk->instIdx[lane]];
+                int d_ext = here->B4P(dNode);
+                int dn = dyn->dNodePrime[lane];
+                double id_ser = mgd_arr[lane] * (rhsOld[d_ext] - rhsOld[dn]);
+                B4P(directAddRhs)(my_rhs, d_ext, -id_ser);
+                B4P(directAddRhs)(my_rhs, dn,     id_ser);
+            }
+        }
+        if (dyn->m_has_sint & lane_mask) {
+            double mgs_arr[8];
+            v8_store(mgs_arr, blk->mgs);
+            unsigned int ms = (unsigned int)(dyn->m_has_sint & lane_mask);
+            while (ms) {
+                int lane = __builtin_ctz(ms);
+                ms &= ms - 1u;
+                B4P(instance) *here = InstArray[blk->instIdx[lane]];
+                int s_ext = here->B4P(sNode);
+                int sn = dyn->sNodePrime[lane];
+                double is_ser = mgs_arr[lane] * (rhsOld[s_ext] - rhsOld[sn]);
+                B4P(directAddRhs)(my_rhs, s_ext, -is_ser);
+                B4P(directAddRhs)(my_rhs, sn,     is_ser);
+            }
+        }
+        return;
+    }
+#endif
     while (m) {
         int lane = __builtin_ctz(m);
         m &= m - 1u;

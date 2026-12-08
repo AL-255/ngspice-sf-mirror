@@ -598,16 +598,30 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
         return ;
     }
 
-    /* CCD-aware thread clamping (1 Zen 5 CCD = 8 cores / 32 MiB shared L3;
-     * 2 CCDs = 16 cores / 64 MiB L3 minimizes barrier latency across level sets) */
+    /* CCD-aware thread clamping with SLS scaling + env override (NGSPICE_SPTRSV_THREADS) */
     int nthreads = max_threads ;
-    if (n < 160000 && total_nz < 8000000LL)
     {
-        if (nthreads > 8) nthreads = 8 ;
-    }
-    else
-    {
-        if (nthreads > 16) nthreads = 16 ;
+        const char *env_st = getenv ("NGSPICE_SPTRSV_THREADS") ;
+        if (env_st && env_st [0])
+        {
+            int v = atoi (env_st) ;
+            if (v > 0 && v < nthreads) nthreads = v ;
+        }
+        else if (n < 160000 && total_nz < 8000000LL)
+        {
+            if (nthreads > 8) nthreads = 8 ;
+        }
+        else if (n < 500000 || total_nz < 15000000LL)
+        {
+            /* Keep medium/L3-bound SpTRSV within 1 Zen 5 CCD (8 cores, 32 MiB shared L3) */
+            if (nthreads > 8) nthreads = 8 ;
+        }
+        else
+        {
+            /* Keep SpTRSV within 1 Zen 5 CCD (8 cores, 32 MiB shared L3) to avoid
+             * cross-CCD barrier & atomic row_done snoop thrashing on SLS matrices. */
+            if (nthreads > 8) nthreads = 8 ;
+        }
     }
 
     klu_solve_sched_free (Numeric) ;
@@ -1053,7 +1067,9 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
 
             if (narrow_nnz >= KLU_SPTRSV_WAVE_NNZ && (e - s) >= 8 && nth > 1)
             {
-                for (Int idx = s + tid ; idx < e ; idx += nth)
+                int w_nth = (nth > 8) ? 8 : nth ;
+                if (tid < w_nth)
+                for (Int idx = s + tid ; idx < e ; idx += w_nth)
                 {
                     Int r = L_level_rows [idx] ;
                     Int p_start = L_rp [r] ;
@@ -1155,7 +1171,9 @@ static void klu_block_sptrsv_solve (KLUBlockSpTRSV *blk, double * restrict X_blo
 
             if (narrow_nnz >= KLU_SPTRSV_WAVE_NNZ && (e - s) >= 8 && nth > 1)
             {
-                for (Int idx = s + tid ; idx < e ; idx += nth)
+                int w_nth = (nth > 8) ? 8 : nth ;
+                if (tid < w_nth)
+                for (Int idx = s + tid ; idx < e ; idx += w_nth)
                 {
                     Int r = U_level_rows [idx] ;
                     Int p_start = U_rp [r] ;
@@ -1230,17 +1248,19 @@ static inline void klu_solve_small_block (
             double xc = X [Off_cj [p]] ;
             if (xc != 0.0) xk -= Offx_csr [p] * xc ;
         }
-        X [k1] = (inv_udiag != NULL) ? (xk * inv_udiag [k1]) : (xk / Udiag [k1]) ;
+        if (xk != 0.0)
+            X [k1] = (inv_udiag != NULL) ? (xk * inv_udiag [k1]) : (xk / Udiag [k1]) ;
     }
     else
     {
+        int nz_any = 0 ;
         for (Int r = k1 ; r < k2 ; r++)
         {
+            double xr = X [r] ;
             Int p_start = Off_rp [r] ;
             Int p_end   = Off_rp [r + 1] ;
             if (p_end > p_start)
             {
-                double xr = X [r] ;
                 for (Int p = p_start ; p < p_end ; p++)
                 {
                     double xc = X [Off_cj [p]] ;
@@ -1248,7 +1268,10 @@ static inline void klu_solve_small_block (
                 }
                 X [r] = xr ;
             }
+            if (xr != 0.0) nz_any = 1 ;
         }
+        if (!nz_any)
+            return ;
         KLU_lsolve (nk, Lip + k1, Llen + k1, LUbx [block], 1, X + k1) ;
         if (inv_udiag != NULL)
             KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block], inv_udiag + k1, X + k1) ;

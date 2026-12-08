@@ -144,7 +144,7 @@ BSIM4v5kluPrep(GENmodel *inModel, CKTcircuit *ckt)
     BSIM4v5model *head = (BSIM4v5model *)inModel;
     KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
     if (!km || !km->KLUmatrixAx || km->KLUmatrixNZ == 0 ||
-        km->KLUmatrixIsComplex != KLUmatrixReal || ckt->CKTbypass)
+        km->KLUmatrixIsComplex != KLUmatrixReal)
         return 0;
 
     double *ax = km->KLUmatrixAx;
@@ -220,11 +220,19 @@ BSIM4v5kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         BSIM4v5syncAvxDynFromInst(head);
         BSIM4v5latentSync(head, ckt, km);
 #ifdef USE_OMP
-        if (ckt->CKTexpFast && head->BSIM4v5AvxBuilt && head->BSIM4v5AvxBlockCount > 0 &&
-            omp_get_max_threads() > 1) {
-            const BSIM4Avx512Block *blks = (const BSIM4Avx512Block *)head->BSIM4v5AvxBlocks;
-            if (blks[0].lutSet)
-                b4_lut_prepare_all_geoms2d((BSIM4AvxLutSet *)blks[0].lutSet, ckt->CKTgmin);
+        if (omp_get_max_threads() > 1 && head->BSIM4v5AvxBuilt && head->BSIM4v5AvxBlockCount > 0) {
+            if (ckt->CKTexpFast) {
+                const BSIM4Avx512Block *blks = (const BSIM4Avx512Block *)head->BSIM4v5AvxBlocks;
+                if (blks[0].lutSet)
+                    b4_lut_prepare_all_geoms2d((BSIM4AvxLutSet *)blks[0].lutSet, ckt->CKTgmin);
+            }
+            if (head->BSIM4v5AvxFallbackCount == 0) {
+                int rlen = (int)km->KLUmatrixNrhs + 1;
+                if (rlen < ckt->CKTmaxEqNum + 1) rlen = ckt->CKTmaxEqNum + 1;
+                int mt = omp_get_max_threads();
+                if ((long long)mt * (long long)nz > 4000000LL || (long long)mt * (long long)rlen > 2000000LL)
+                    BSIM4v5ensureDirectStamp(head, ckt, (int)nz, rlen);
+            }
         }
 #endif
     } else {
@@ -240,6 +248,23 @@ BSIM4v5kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         unsigned int w = (count > 0x0FFFFFFF) ? 0x0FFFFFFFu : (unsigned int)count;
         return (int)(1u | (w << 3));
     }
+}
+
+int
+BSIM4v5canDirectStamp(GENmodel *inModel, CKTcircuit *ckt)
+{
+#if NGSPICE_OPT_ZEN4 && defined(USE_OMP)
+    BSIM4v5model *head = (BSIM4v5model *)inModel;
+    if (!head || !head->BSIM4v5AvxBuilt || head->BSIM4v5AvxFallbackCount > 0)
+        return 0;
+    if (!(BSIM4v5isAvxEligibleTran(ckt) || BSIM4v5isAvxEligibleDcOp(ckt)))
+        return 0;
+    return (BSIM4v5g_direct_tbl.blocks_key == (const BSIM4Avx512Block *)head->BSIM4v5AvxBlocks &&
+            BSIM4v5g_direct_tbl.ax_slot != NULL && BSIM4v5g_direct_tbl.rhs_slot != NULL) ? 1 : 0;
+#else
+    (void)inModel; (void)ckt;
+    return 0;
+#endif
 }
 
 int
@@ -260,13 +285,84 @@ BSIM4v5loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
         const int *fbIdx = head->BSIM4v5AvxFallbackIdx;
         int nFb = head->BSIM4v5AvxFallbackCount;
         int force_aos = (nFb > 0) ? 1 : 0;
+        const BSIM4AvxLatentState *lat = (const BSIM4AvxLatentState *)head->BSIM4v5AvxLatent;
+        const int *act_list = NULL;
+        int n_iter = nBlocks;
+        if (!is_dc_avx && ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
+            act_list = lat->cfFastList;
+            n_iter = lat->cfNFast;
+        } else if (!is_dc_avx && lat && lat->nFrozen > 0) {
+            act_list = lat->activeList;
+            n_iter = lat->nActive;
+        }
         if (omp_in_parallel()) {
+            int is_direct = (my_rhs == ckt->CKTrhs &&
+                             BSIM4v5g_direct_tbl.blocks_key == blocks &&
+                             BSIM4v5g_direct_tbl.ax_slot != NULL &&
+                             BSIM4v5g_direct_tbl.rhs_slot != NULL);
             if (my_ax == NULL) {
                 if (is_dc_avx || nFb > 0 || BSIM4v5AvxNeedAosSync)
                     return (-1);
-                return BSIM4v5evalAvxRangeListRhsOnly(blocks, dyn, nBlocks, NULL, nBlocks, InstArray, ckt, my_rhs);
+                if (is_direct) {
+                    int tid = omp_get_thread_num();
+                    int nt  = omp_get_num_threads();
+                    int nrr = BSIM4v5g_direct_tbl.nRailRhs;
+                    double *mrr = BSIM4v5g_direct_tbl.rail_rhs_tls + (size_t)tid * BSIM4v5g_direct_tbl.railRhsStride;
+                    if (nrr > 0) memset(mrr, 0, (size_t)nrr * sizeof(double));
+                    BSIM4v5tls_my_rail_rhs = mrr;
+                    BSIM4v5tls_direct_rhs  = 1;
+                    int rerr = BSIM4v5evalAvxRangeListRhsOnly(blocks, dyn, nBlocks, act_list, n_iter, InstArray, ckt, my_rhs);
+                    BSIM4v5tls_direct_rhs  = 0;
+                    #pragma omp barrier
+                    if (nrr > 0) {
+                        #pragma omp for schedule(static)
+                        for (int s = 0; s < nrr; s++) {
+                            double acc = 0.0;
+                            for (int t = 0; t < nt; t++)
+                                acc += BSIM4v5g_direct_tbl.rail_rhs_tls[(size_t)t * BSIM4v5g_direct_tbl.railRhsStride + s];
+                            my_rhs[BSIM4v5g_direct_tbl.rail_rhs_node[s]] += acc;
+                        }
+                    }
+                    return rerr;
+                }
+                return BSIM4v5evalAvxRangeListRhsOnly(blocks, dyn, nBlocks, act_list, n_iter, InstArray, ckt, my_rhs);
             }
-            BSIM4v5evalAvxRangeList(blocks, dyn, nBlocks, NULL, nBlocks, InstArray, ckt, my_ax, my_rhs, 0, is_dc_avx, force_aos);
+            if (is_direct && my_ax == ckt->CKTmatrix->SMPkluMatrix->KLUmatrixAx) {
+                int tid = omp_get_thread_num();
+                int nt  = omp_get_num_threads();
+                int nra = BSIM4v5g_direct_tbl.nRailAx;
+                int nrr = BSIM4v5g_direct_tbl.nRailRhs;
+                double *mra = BSIM4v5g_direct_tbl.rail_ax_tls  + (size_t)tid * BSIM4v5g_direct_tbl.railAxStride;
+                double *mrr = BSIM4v5g_direct_tbl.rail_rhs_tls + (size_t)tid * BSIM4v5g_direct_tbl.railRhsStride;
+                if (nra > 0) memset(mra, 0, (size_t)nra * sizeof(double));
+                if (nrr > 0) memset(mrr, 0, (size_t)nrr * sizeof(double));
+                BSIM4v5tls_my_rail_ax  = mra;
+                BSIM4v5tls_my_rail_rhs = mrr;
+                BSIM4v5tls_direct_ax   = 1;
+                BSIM4v5evalAvxRangeList(blocks, dyn, nBlocks, act_list, n_iter, InstArray, ckt, my_ax, my_rhs, 0, is_dc_avx, force_aos);
+                BSIM4v5tls_direct_ax   = 0;
+                #pragma omp barrier
+                if (nra > 0) {
+                    #pragma omp for schedule(static) nowait
+                    for (int s = 0; s < nra; s++) {
+                        double acc = 0.0;
+                        for (int t = 0; t < nt; t++)
+                            acc += BSIM4v5g_direct_tbl.rail_ax_tls[(size_t)t * BSIM4v5g_direct_tbl.railAxStride + s];
+                        my_ax[BSIM4v5g_direct_tbl.rail_ax_off[s]] += acc;
+                    }
+                }
+                if (nrr > 0) {
+                    #pragma omp for schedule(static)
+                    for (int s = 0; s < nrr; s++) {
+                        double acc = 0.0;
+                        for (int t = 0; t < nt; t++)
+                            acc += BSIM4v5g_direct_tbl.rail_rhs_tls[(size_t)t * BSIM4v5g_direct_tbl.railRhsStride + s];
+                        my_rhs[BSIM4v5g_direct_tbl.rail_rhs_node[s]] += acc;
+                    }
+                }
+                return error;
+            }
+            BSIM4v5evalAvxRangeList(blocks, dyn, nBlocks, act_list, n_iter, InstArray, ckt, my_ax, my_rhs, 0, is_dc_avx, force_aos);
             if (nFb > 0) {
                 #pragma omp for schedule(static) nowait
                 for (int fi = 0; fi < nFb; fi++) {
@@ -277,16 +373,6 @@ BSIM4v5loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
                 }
             }
             return error;
-        }
-        const BSIM4AvxLatentState *lat = (const BSIM4AvxLatentState *)head->BSIM4v5AvxLatent;
-        const int *act_list = NULL;
-        int n_iter = nBlocks;
-        if (!is_dc_avx && ckt->CKTmrSubActive && lat && lat->cfEpoch == ckt->CKTmrSubEpoch) {
-            act_list = lat->cfFastList;
-            n_iter = lat->cfNFast;
-        } else if (!is_dc_avx && lat && lat->nFrozen > 0) {
-            act_list = lat->activeList;
-            n_iter = lat->nActive;
         }
         if (my_ax == NULL) {
             if (is_dc_avx || nFb > 0 || BSIM4v5AvxNeedAosSync)

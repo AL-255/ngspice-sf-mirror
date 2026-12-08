@@ -1710,7 +1710,7 @@ static Int klu_refactor_parallel_exec
         getenv ("NGSPICE_KLU_INC_REL_FORCE") != NULL)
     {
         const char *rel_env = getenv ("NGSPICE_KLU_INC_REL") ;
-        rel_tol = (rel_env != NULL) ? strtod (rel_env, NULL) : 2.0e-4 ;
+        rel_tol = (rel_env != NULL) ? strtod (rel_env, NULL) : 1.5e-3 ;
         if (rel_tol < 0.0) rel_tol = 0.0 ;
     }
     int want_rel = (rel_tol > 0.0 && ps->Lx_prev != NULL && ps->L_prev_off != NULL &&
@@ -3113,7 +3113,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
                     eff_t = (w_cap < (long long) max_t) ? (int) w_cap : max_t ;
                     if (n < 100000 && ps->total_work < 500000000LL)
                     {
-                        if (eff_t > 16) eff_t = 16 ;
+                        if (eff_t > 32) eff_t = 32 ;
                     }
                     else if (ps->total_work < 100000000LL && eff_t > 32) eff_t = 32 ;
                     else if (ps->total_work < 2000000000LL && eff_t > 48) eff_t = 48 ;

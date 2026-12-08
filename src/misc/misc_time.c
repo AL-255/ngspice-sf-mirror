@@ -449,8 +449,10 @@ ngspice_note_circuit_work(const void *ckt, int work, int nz)
                 cap = 4;
             else if (w < 32000)
                 cap = 8;
-            else if (w < 120000)
+            else if (w < 60000)
                 cap = 16;
+            else if (w < 120000)
+                cap = 32;
             else
                 cap = max_t;
             s_omp_team_nt = (max_t < cap) ? max_t : cap;
