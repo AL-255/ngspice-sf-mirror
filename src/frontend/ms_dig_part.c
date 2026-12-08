@@ -229,6 +229,9 @@ msd_lib_narc(const MsdLibCell *lc)
     return (lc->kind == 1 || lc->kind == 2) ? 4 : 1;
 }
 
+static int s_msd_has_uic = 1;
+static int s_msd_rosc_non_uic = 0;
+
 /* Evaluate fitted Liberty arc at supply vdd (V), input slew (ns), load (pF). */
 static int
 msd_lib_arc(const MsdLibCell *lc, int out_j, int arc, int edge,
@@ -262,18 +265,30 @@ msd_lib_arc(const MsdLibCell *lc, int out_j, int arc, int edge,
         const float *p = &msd_lib_pool[lc->tim_off[out_j] + ((vv[k] * narc + arc) * 2 + edge) * 6];
         /* Calibrate post-layout Liberty self-loading intercept p[0],p[3] to
          * schematic gf180mcu_fd_sc_mcu7t5v0.spice (AD=0, AS=0):
-         * - At 1.8 V (vv == 0), 5V thick-oxide L=0.5u-0.6u channel cap dominates (1.00x).
+         * - At 1.8 V (vv == 0), non-UIC self-timed SAR logic without SPEF R uses schematic arc scaling.
          * - At 5.0 V (vv == 2), high-overdrive velocity-saturated gates run faster without AD/AS. */
-        double ka, kt, kb, kc;
+        double ka, kt, kb, kc, kb_t, kc_t;
         if (vv[k] == 0) {
-            ka = is_dly ? 0.55 : 0.44; kt = 0.48; kb = 0.74; kc = 0.86;
+            if (s_msd_rosc_non_uic) {
+                if (lc->kind == 0 && (lc->nin >= 3 || msd_ci_eq_n(lc->name, strlen(lc->name), "nand2_1"))) {
+                    ka = 0.25; kb = 0.55; kc = 0.65;
+                } else {
+                    ka = 0.84; kb = 0.91; kc = 1.27;
+                }
+                kt = 0.36; kb_t = 0.58; kc_t = 0.65;
+            } else {
+                ka = is_dly ? 0.55 : 0.44; kt = 0.48; kb = 0.74; kc = 0.86;
+                kb_t = kb; kc_t = kc;
+            }
         } else if (vv[k] == 1) {
             ka = is_dly ? 0.70 : 0.76; kt = 0.77; kb = 0.86; kc = 0.90;
+            kb_t = kb; kc_t = kc;
         } else {
             ka = is_dly ? 0.41 : 0.52; kt = is_dly ? 0.50 : 0.55; kb = is_dly ? 0.72 : 0.78; kc = is_dly ? 0.81 : 0.90;
+            kb_t = kb; kc_t = kc;
         }
         dd[k] = ka * p[0] + kb * p[1] * slew + kc * p[2] * cpf;
-        tt[k] = kt * p[3] + kb * p[4] * slew + kc * p[5] * cpf;
+        tt[k] = kt * p[3] + kb_t * p[4] * slew + kc_t * p[5] * cpf;
     }
     double d = dd[0] + w * (dd[1] - dd[0]);
     double t = tt[0] + w * (tt[1] - tt[0]);
@@ -323,6 +338,7 @@ msd_tt_string(unsigned long long tt, int nin, char *buf)
 /* numparam keys cards by linenum: every inserted card needs a unique number <= dynmaxline */
 extern int dynmaxline;
 static int msd_next_linenum = 0;
+static double s_msd_rail_pf[MSD_LIB_NCELLS];
 
 static void
 msd_init_linenum(struct card *deck_head)
@@ -479,12 +495,424 @@ msd_tarjan_dfs(int u, const int *head, const int *to, const int *nxt,
     }
 }
 
+static const char *
+msd_find_lib_suffix(const char *s, size_t n, size_t *out_len)
+{
+    const size_t plen = strlen(MSD_LIB_PREFIX);
+    if (n > plen && msd_ci_prefix(s, MSD_LIB_PREFIX, plen)) {
+        *out_len = n - plen;
+        return s + plen;
+    }
+    for (size_t i = 2; i + plen < n; i++) {
+        if (s[i - 2] == '_' && s[i - 1] == '_' && msd_ci_prefix(s + i, MSD_LIB_PREFIX, plen)) {
+            *out_len = n - i - plen;
+            return s + i + plen;
+        }
+    }
+    return NULL;
+}
+
+#define MSD_MAX_TPL_FETS  64
+#define MSD_MAX_TPL_NETS  256
+
+typedef struct {
+    unsigned char valid;
+    unsigned char nfets;
+    unsigned char nports;
+    unsigned char is_p[MSD_MAX_TPL_FETS];
+    unsigned char net_id[MSD_MAX_TPL_FETS][4];
+    unsigned char port_fet[16];
+    unsigned char port_pin[16];
+    int           wsum_p_nm;
+    unsigned long long hash;
+} MsdInlTpl;
+
+static int
+msd_parse_fet_card(const char *line,
+                   const char **tp_out, size_t *tl_out,
+                   int *is_p_out, int *w_nm_out, int *l_nm_out)
+{
+    const char *tp[24];
+    size_t tl[24];
+    int nt = msd_split_ws(line, tp, tl, 24);
+    if (nt < 8 || nt > 24)
+        return 0;
+    if (tp[0][0] != 'x' && tp[0][0] != 'X' && tp[0][0] != 'm' && tp[0][0] != 'M')
+        return 0;
+    int is_p = -1;
+    if (msd_ci_eq_n(tp[5], tl[5], "nfet_05v0") || msd_ci_eq_n(tp[5], tl[5], "nfet_06v0"))
+        is_p = 0;
+    else if (msd_ci_eq_n(tp[5], tl[5], "pfet_05v0") || msd_ci_eq_n(tp[5], tl[5], "pfet_06v0"))
+        is_p = 1;
+    else
+        return 0;
+    int got_w = 0, got_l = 0, w_nm = 0, l_nm = 0;
+    for (int k = 6; k < nt; k++) {
+        if (tl[k] > 2 && tp[k][1] == '=' &&
+            (tp[k][0] == 'w' || tp[k][0] == 'W' || tp[k][0] == 'l' || tp[k][0] == 'L'))
+        {
+            char buf[48];
+            size_t bl = tl[k] - 2 < sizeof(buf) - 1 ? tl[k] - 2 : sizeof(buf) - 1;
+            memcpy(buf, tp[k] + 2, bl);
+            buf[bl] = '\0';
+            char *endp = NULL;
+            double v = strtod(buf, &endp);
+            if (endp && (*endp == 'u' || *endp == 'U'))
+                v *= 1.0e-6;
+            else if (endp && (*endp == 'n' || *endp == 'N'))
+                v *= 1.0e-9;
+            int nm = (int)lround(v * 1.0e9);
+            if (tp[k][0] == 'w' || tp[k][0] == 'W') { w_nm = nm; got_w = 1; }
+            else { l_nm = nm; got_l = 1; }
+        }
+    }
+    if (!got_w || !got_l || w_nm <= 0 || l_nm < 450 || l_nm > 650)
+        return 0;
+    for (int k = 0; k < 6; k++) {
+        tp_out[k] = tp[k];
+        tl_out[k] = tl[k];
+    }
+    *is_p_out = is_p;
+    *w_nm_out = w_nm;
+    *l_nm_out = l_nm;
+    return 1;
+}
+
+static unsigned long long
+msd_tpl_hash(int nfets, const unsigned char *is_p, const unsigned char net_id[][4])
+{
+    unsigned long long h = 1469598103934665603ULL ^ (unsigned long long)nfets;
+    for (int f = 0; f < nfets; f++) {
+        h = (h ^ (unsigned long long)is_p[f]) * 1099511628211ULL;
+        for (int m = 0; m < 4; m++)
+            h = (h ^ (unsigned long long)net_id[f][m]) * 1099511628211ULL;
+    }
+    return h;
+}
+
+static void
+msd_build_inl_tpl(MsdInlTpl *T, struct card *body_begin, struct card *body_end,
+                  const char (*pn)[64], int nports)
+{
+    memset(T, 0, sizeof(*T));
+    if (nports <= 0 || nports > 16)
+        return;
+    int vdd_idx = -1, vss_idx = -1;
+    for (int p = 0; p < nports; p++) {
+        if (msd_ci_eq_n(pn[p], strlen(pn[p]), "vdd")) vdd_idx = p;
+        else if (msd_ci_eq_n(pn[p], strlen(pn[p]), "vss")) vss_idx = p;
+    }
+    const char *nnames[MSD_MAX_TPL_NETS];
+    size_t nlens[MSD_MAX_TPL_NETS];
+    int nnets = 0, nf = 0, wsum_p = 0;
+    unsigned char pbound[16];
+    memset(pbound, 0, sizeof(pbound));
+
+    for (struct card *fc = body_begin; fc != body_end; fc = fc->nextcard) {
+        const char *fl = fc->line;
+        if (!fl || fl[0] == '*' || fl[0] == '\0')
+            continue;
+        if (nf >= MSD_MAX_TPL_FETS)
+            return;
+        const char *ft[6];
+        size_t ftl[6];
+        int is_p = 0, w_nm = 0, l_nm = 0;
+        if (!msd_parse_fet_card(fl, ft, ftl, &is_p, &w_nm, &l_nm))
+            return;
+        T->is_p[nf] = (unsigned char)is_p;
+        if (is_p)
+            wsum_p += w_nm;
+        for (int m = 0; m < 4; m++) {
+            const char *term = ft[1 + m];
+            size_t tlen = ftl[1 + m];
+            /* Alias VNW->VDD and VPW->VSS for flattened 2-rail standard cells */
+            if (vdd_idx >= 0 && msd_ci_eq_n(term, tlen, "vnw")) {
+                term = pn[vdd_idx];
+                tlen = strlen(term);
+            } else if (vss_idx >= 0 && msd_ci_eq_n(term, tlen, "vpw")) {
+                term = pn[vss_idx];
+                tlen = strlen(term);
+            }
+            for (int p = 0; p < nports; p++) {
+                if (pbound[p])
+                    continue;
+                const char *pe = pn[p];
+                if (vdd_idx >= 0 && msd_ci_eq_n(pe, strlen(pe), "vnw"))
+                    pe = pn[vdd_idx];
+                else if (vss_idx >= 0 && msd_ci_eq_n(pe, strlen(pe), "vpw"))
+                    pe = pn[vss_idx];
+                if (msd_ci_eq_n(term, tlen, pe)) {
+                    pbound[p] = 1;
+                    T->port_fet[p] = (unsigned char)nf;
+                    T->port_pin[p] = (unsigned char)m;
+                }
+            }
+            int id = -1;
+            for (int ii = 0; ii < nnets; ii++) {
+                if (nlens[ii] == tlen && msd_ci_prefix(term, nnames[ii], tlen)) {
+                    id = ii;
+                    break;
+                }
+            }
+            if (id < 0) {
+                if (nnets >= MSD_MAX_TPL_NETS)
+                    return;
+                id = nnets;
+                nnames[nnets] = term;
+                nlens[nnets] = tlen;
+                nnets++;
+            }
+            T->net_id[nf][m] = (unsigned char)id;
+        }
+        nf++;
+    }
+    if (nf == 0)
+        return;
+    for (int p = 0; p < nports; p++)
+        if (!pbound[p])
+            return;
+    T->nfets = (unsigned char)nf;
+    T->nports = (unsigned char)nports;
+    T->wsum_p_nm = wsum_p;
+    T->hash = msd_tpl_hash(nf, T->is_p, T->net_id);
+    T->valid = 1;
+}
+
+static int
+msd_extract_xm_gid(const char *line, const char **gid_out, size_t *glen_out)
+{
+    if (!line)
+        return 0;
+    const char *p = NULL;
+    if (msd_ci_prefix(line, "xm_", 3))
+        p = line + 3;
+    else if (msd_ci_prefix(line, "m.m_", 4))
+        p = line + 4;
+    else
+        return 0;
+    if (*p < '0' || *p > '9')
+        return 0;
+    const char *b = p;
+    while (*p >= '0' && *p <= '9')
+        p++;
+    if (*p != '_' || (size_t)(p - b) > 12)
+        return 0;
+    *gid_out = b;
+    *glen_out = (size_t)(p - b);
+    return 1;
+}
+
+typedef struct {
+    char         gbuf[16];
+    int          li;
+    int          nf;
+    int          nports;
+    int          keep_raw;
+    struct card *cards[MSD_MAX_TPL_FETS];
+    const char  *ps[16];
+    size_t       pl[16];
+} MsdInlGrp;
+
+static void
+msd_fold_inlined_cells(struct card *begin, struct card *end,
+                       const MsdInlTpl *tpls, const MsdCellSig *sigs,
+                       const unsigned char *used, const MsdMap *scope_ports)
+{
+    int cap_grp = 64, ngrp = 0;
+    MsdInlGrp *grps = TMALLOC(MsdInlGrp, cap_grp);
+
+    for (struct card *cur = begin; cur != end; ) {
+        const char *gid = NULL;
+        size_t glen = 0;
+        if (!cur->line || !msd_extract_xm_gid(cur->line, &gid, &glen)) {
+            cur = cur->nextcard;
+            continue;
+        }
+        char gbuf[16];
+        memcpy(gbuf, gid, glen);
+        gbuf[glen] = '\0';
+
+        struct card *g_cards[MSD_MAX_TPL_FETS];
+        const char *f_pin[MSD_MAX_TPL_FETS][4];
+        size_t f_plen[MSD_MAX_TPL_FETS][4];
+        unsigned char is_p[MSD_MAX_TPL_FETS];
+        unsigned char net_id[MSD_MAX_TPL_FETS][4];
+        const char *nnames[MSD_MAX_TPL_NETS];
+        size_t nlens[MSD_MAX_TPL_NETS];
+        int nf = 0, nnets = 0, wsum_p = 0, bad = 0;
+
+        struct card *scan = cur;
+        while (scan != end && scan->line) {
+            if (scan->line[0] == '*' || scan->line[0] == '\0') {
+                scan = scan->nextcard;
+                continue;
+            }
+            const char *sg = NULL;
+            size_t sgl = 0;
+            if (!msd_extract_xm_gid(scan->line, &sg, &sgl) ||
+                sgl != glen || memcmp(sg, gbuf, glen) != 0)
+                break;
+            if (nf >= MSD_MAX_TPL_FETS) {
+                bad = 1;
+            } else if (!bad) {
+                const char *ft[6];
+                size_t ftl[6];
+                int ip = 0, wn = 0, ln = 0;
+                if (!msd_parse_fet_card(scan->line, ft, ftl, &ip, &wn, &ln)) {
+                    bad = 1;
+                } else {
+                    g_cards[nf] = scan;
+                    is_p[nf] = (unsigned char)ip;
+                    if (ip)
+                        wsum_p += wn;
+                    for (int m = 0; m < 4; m++) {
+                        const char *term = ft[1 + m];
+                        size_t tlen = ftl[1 + m];
+                        f_pin[nf][m] = term;
+                        f_plen[nf][m] = tlen;
+                        int id = -1;
+                        for (int ii = 0; ii < nnets; ii++) {
+                            if (nlens[ii] == tlen && msd_ci_prefix(term, nnames[ii], tlen)) {
+                                id = ii;
+                                break;
+                            }
+                        }
+                        if (id < 0) {
+                            if (nnets >= MSD_MAX_TPL_NETS) { bad = 1; id = 0; }
+                            else {
+                                id = nnets;
+                                nnames[nnets] = term;
+                                nlens[nnets] = tlen;
+                                nnets++;
+                            }
+                        }
+                        net_id[nf][m] = (unsigned char)id;
+                    }
+                    nf++;
+                }
+            }
+            scan = scan->nextcard;
+        }
+        cur = scan;
+        if (bad || nf == 0)
+            continue;
+
+        unsigned long long h = msd_tpl_hash(nf, is_p, net_id);
+        int match_li = -1;
+        long best_cost = 0;
+        for (int li = 0; li < MSD_LIB_NCELLS; li++) {
+            const MsdInlTpl *T = &tpls[li];
+            if (!T->valid || !used[li] || !sigs[li].valid || T->nfets != nf || T->hash != h)
+                continue;
+            if (memcmp(T->is_p, is_p, (size_t)nf) != 0 ||
+                memcmp(T->net_id, net_id, (size_t)nf * 4u) != 0)
+                continue;
+            long dw = (long)T->wsum_p_nm - (long)wsum_p;
+            if (dw < 0) dw = -dw;
+            long cost = dw * 2L + (msd_ci_prefix(msd_lib_cells[li].name, "clk", 3) ? 1L : 0L);
+            if (match_li < 0 || cost < best_cost) {
+                match_li = li;
+                best_cost = cost;
+            }
+        }
+        if (match_li < 0)
+            continue;
+
+        if (ngrp == cap_grp) {
+            cap_grp *= 2;
+            grps = TREALLOC(MsdInlGrp, grps, cap_grp);
+        }
+        const MsdInlTpl *T = &tpls[match_li];
+        MsdInlGrp *G = &grps[ngrp++];
+        memcpy(G->gbuf, gbuf, sizeof(gbuf));
+        G->li = match_li;
+        G->nf = nf;
+        G->nports = T->nports;
+        G->keep_raw = 0;
+        for (int f = 0; f < nf; f++)
+            G->cards[f] = g_cards[f];
+        for (int p = 0; p < T->nports; p++) {
+            G->ps[p] = f_pin[T->port_fet[p]][T->port_pin[p]];
+            G->pl[p] = f_plen[T->port_fet[p]][T->port_pin[p]];
+        }
+    }
+
+    if (ngrp == 0) {
+        tfree(grps);
+        return;
+    }
+
+    if (scope_ports) {
+        MsdMap out_sp, drv_map;
+        msd_map_init(&out_sp, 32);
+        msd_map_init(&drv_map, (size_t)ngrp * 2 + 16);
+        for (int g = 0; g < ngrp; g++) {
+            const MsdLibCell *lc = &msd_lib_cells[grps[g].li];
+            const MsdCellSig *sg = &sigs[grps[g].li];
+            for (int j = 0; j < lc->nout; j++) {
+                int p = sg->out_port[j];
+                msd_map_set(&drv_map, grps[g].ps[p], grps[g].pl[p], g);
+                if (msd_map_get(scope_ports, grps[g].ps[p], grps[g].pl[p]) >= 0) {
+                    grps[g].keep_raw = 1;
+                    msd_map_put(&out_sp, grps[g].ps[p], grps[g].pl[p], 1);
+                }
+            }
+        }
+        /* Keep 1-hop internal fanin of output-port drivers + 1-hop internal fanout loading output ports */
+        for (int g = 0; g < ngrp; g++) {
+            const MsdLibCell *lc = &msd_lib_cells[grps[g].li];
+            const MsdCellSig *sg = &sigs[grps[g].li];
+            if (grps[g].keep_raw == 1) {
+                for (int i = 0; i < lc->nin; i++) {
+                    int p = sg->in_port[i];
+                    int u = msd_map_get(&drv_map, grps[g].ps[p], grps[g].pl[p]);
+                    if (u >= 0 && !grps[u].keep_raw)
+                        grps[u].keep_raw = 2;
+                }
+            } else {
+                for (int i = 0; i < lc->nin; i++) {
+                    int p = sg->in_port[i];
+                    if (msd_map_get(&out_sp, grps[g].ps[p], grps[g].pl[p]) >= 0) {
+                        grps[g].keep_raw = 2;
+                        break;
+                    }
+                }
+            }
+        }
+        msd_map_free(&out_sp);
+        msd_map_free(&drv_map);
+    }
+
+    for (int g = 0; g < ngrp; g++) {
+        MsdInlGrp *G = &grps[g];
+        if (G->keep_raw)
+            continue;
+        const MsdLibCell *lc = &msd_lib_cells[G->li];
+        size_t cap = 64 + strlen(G->gbuf) + strlen(MSD_LIB_PREFIX) + strlen(lc->name);
+        for (int p = 0; p < G->nports; p++)
+            cap += G->pl[p] + 2;
+        char *nl = TMALLOC(char, cap);
+        size_t pos = (size_t)snprintf(nl, cap, "x_inl_%s", G->gbuf);
+        for (int p = 0; p < G->nports; p++) {
+            nl[pos++] = ' ';
+            memcpy(nl + pos, G->ps[p], G->pl[p]);
+            pos += G->pl[p];
+        }
+        pos += (size_t)snprintf(nl + pos, cap - pos, " %s%s", MSD_LIB_PREFIX, lc->name);
+        nl[pos] = '\0';
+        tfree(G->cards[0]->line);
+        G->cards[0]->line = nl;
+        for (int f = 1; f < G->nf; f++)
+            G->cards[f]->line[0] = '*';
+    }
+    tfree(grps);
+}
+
 static void
 msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
                                const MsdCellSig *sigs, int has_antenna,
                                const MsdMap *scope_ports)
 {
-    const size_t plen = strlen(MSD_LIB_PREFIX);
     int cap_si = 64, nsi = 0;
     MsdScopeInst *si = TMALLOC(MsdScopeInst, cap_si);
 
@@ -499,13 +927,15 @@ msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
             continue;
         const char *sname = tp[nt - 1];
         size_t slen = tl[nt - 1];
-        if (slen <= plen || !msd_ci_prefix(sname, MSD_LIB_PREFIX, plen))
+        size_t cslen = 0;
+        const char *csuf = msd_find_lib_suffix(sname, slen, &cslen);
+        if (!csuf || cslen == 0)
             continue;
         int li = -1;
-        if (has_antenna && msd_ci_eq_n(sname + plen, slen - plen, "antenna")) {
+        if (has_antenna && msd_ci_eq_n(csuf, cslen, "antenna")) {
             li = MSD_LIB_NCELLS;
         } else {
-            li = msd_lib_find(sname + plen, slen - plen);
+            li = msd_lib_find(csuf, cslen);
             if (li < 0 || !sigs[li].valid || nt - 2 != sigs[li].nports)
                 continue;
         }
@@ -594,13 +1024,141 @@ msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
         }
     }
     /* Rule A: if this scope contains an unclocked combinational ring oscillator
-     * (|SCC| >= 12, e.g. 37-stage self-timed redundant SAR controller), keep the
-     * scope at exact BSIM4 transistor level so ring-oscillator period and sub-radix
-     * CDAC switch feedthrough remain 100% bit-exact. */
-    if (has_rosc) {
-        (void)scope_ports;
+     * (|SCC| >= 12, e.g. 37-stage self-timed redundant SAR controller), keep:
+     *  (A1) the ring-oscillator SCC itself (in_rosc),
+     *  (A2) <= 4-hop combinational start/stop enable cone into in_rosc,
+     *  (A3) transitive single-input clock buffers driven by in_rosc, and
+     *  (A4) 1-hop input receivers & high-drive (>= 4x) output buffers on scope_ports,
+     * while partitioning the synchronous shift-register, SR-latch & decode logic! */
+    if (has_rosc && s_msd_has_uic) {
+        /* Under MODEUIC (e.g. ti12_full_300ns), preserve exact t=0 metastable
+         * SR-latch / ring-oscillator enable power-up state at BSIM4 level while
+         * still folding and partitioning pure synchronous blocks (ti_cal_mux_m3, pfd_afc)! */
         for (int i = 0; i < nsi; i++)
             si[i].keep_analog = 1;
+    } else if (has_rosc) {
+        s_msd_rosc_non_uic = 1;
+        int *rq = stk;
+        unsigned char *rdep = on_stk;
+        memset(rdep, 0, (size_t)nsi);
+        int rqh = 0, rqt = 0;
+        for (int i = 0; i < nsi; i++) {
+            if (in_rosc[i]) {
+                rdep[i] = 1;
+                rq[rqt++] = i;
+            }
+        }
+        while (rqh < rqt) {
+            int cur = rq[rqh++];
+            if (rdep[cur] > 5)
+                continue;
+            const MsdLibCell *lcc = &msd_lib_cells[si[cur].li];
+            const MsdCellSig *sgc = &sigs[si[cur].li];
+            for (int k = 0; k < lcc->nin; k++) {
+                const char *inet = si[cur].tok[1 + sgc->in_port[k]];
+                int u = msd_map_get(&drv, inet, strlen(inet));
+                if (u >= 0 && si[u].li < MSD_LIB_NCELLS && !rdep[u]) {
+                    int uk = msd_lib_cells[si[u].li].kind;
+                    if (uk == 0) {
+                        rdep[u] = (unsigned char)(rdep[cur] + 1);
+                        si[u].keep_analog = 1;
+                        rq[rqt++] = u;
+                    } else if (uk == 1 || uk == 2) {
+                        /* Keep the terminal end-of-conversion FF feeding the rosc stop latch
+                         * (plus its <=2-hop reset buffer) so the stop edge is BSIM4-exact! */
+                        rdep[u] = 6;
+                        si[u].keep_analog = 1;
+                        const MsdCellSig *sgu = &sigs[si[u].li];
+                        for (int a = 0; a < 2; a++) {
+                            int ap = sgu->arst_port[a];
+                            if (ap < 0) continue;
+                            int r1 = msd_map_get(&drv, si[u].tok[1 + ap], strlen(si[u].tok[1 + ap]));
+                            if (r1 >= 0 && si[r1].li < MSD_LIB_NCELLS && msd_lib_cells[si[r1].li].kind == 0 &&
+                                msd_lib_cells[si[r1].li].nin == 1) {
+                                si[r1].keep_analog = 1;
+                                const char *in1 = si[r1].tok[1 + sigs[si[r1].li].in_port[0]];
+                                int r2 = msd_map_get(&drv, in1, strlen(in1));
+                                if (r2 >= 0 && si[r2].li < MSD_LIB_NCELLS && msd_lib_cells[si[r2].li].kind == 0 &&
+                                    msd_lib_cells[si[r2].li].nin == 1)
+                                    si[r2].keep_analog = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        /* (A3) Transitive single-input clock buffers/inverters driven by in_rosc */
+        memset(rdep, 0, (size_t)nsi);
+        for (int i = 0; i < nsi; i++)
+            if (in_rosc[i])
+                rdep[i] = 1;
+        int chg = 1;
+        while (chg) {
+            chg = 0;
+            for (int v = 0; v < nsi; v++) {
+                if (rdep[v] || si[v].li >= MSD_LIB_NCELLS)
+                    continue;
+                const MsdLibCell *lcv = &msd_lib_cells[si[v].li];
+                if (lcv->kind != 0 || lcv->nin != 1)
+                    continue;
+                const char *inet = si[v].tok[1 + sigs[si[v].li].in_port[0]];
+                int u = msd_map_get(&drv, inet, strlen(inet));
+                if (u >= 0 && rdep[u]) {
+                    rdep[v] = 1;
+                    si[v].keep_analog = 1;
+                    chg = 1;
+                }
+            }
+        }
+        /* (A3b) Direct 1-hop combinational gates loading (A3) clock buffers (e.g. comp_clk) */
+        for (int v = 0; v < nsi; v++) {
+            if (si[v].keep_analog || si[v].li >= MSD_LIB_NCELLS)
+                continue;
+            const MsdLibCell *lcv = &msd_lib_cells[si[v].li];
+            if (lcv->kind != 0)
+                continue;
+            const MsdCellSig *sgv = &sigs[si[v].li];
+            for (int k = 0; k < lcv->nin; k++) {
+                const char *inet = si[v].tok[1 + sgv->in_port[k]];
+                int u = msd_map_get(&drv, inet, strlen(inet));
+                if (u >= 0 && rdep[u]) {
+                    si[v].keep_analog = 1;
+                    break;
+                }
+            }
+        }
+        /* (A4) Scope-port input receivers (comparator/sample-clock load fidelity)
+         * and >= 4x output buffers (MSB CDAC charging current & eoc slew fidelity) */
+        if (scope_ports) {
+            for (int v = 0; v < nsi; v++) {
+                if (si[v].keep_analog || si[v].li >= MSD_LIB_NCELLS)
+                    continue;
+                const MsdLibCell *lcv = &msd_lib_cells[si[v].li];
+                if (lcv->kind != 0)
+                    continue;
+                const MsdCellSig *sgv = &sigs[si[v].li];
+                for (int k = 0; k < lcv->nin; k++) {
+                    const char *inet = si[v].tok[1 + sgv->in_port[k]];
+                    if (msd_map_get(scope_ports, inet, strlen(inet)) >= 0) {
+                        si[v].keep_analog = 1;
+                        break;
+                    }
+                }
+                if (si[v].keep_analog)
+                    continue;
+                const char *us = strrchr(lcv->name, '_');
+                int drv_str = (us && us[1] >= '0' && us[1] <= '9') ? atoi(us + 1) : 0;
+                if (drv_str >= 4) {
+                    for (int j = 0; j < lcv->nout; j++) {
+                        const char *onet = si[v].tok[1 + sgv->out_port[j]];
+                        if (msd_map_get(scope_ports, onet, strlen(onet)) >= 0) {
+                            si[v].keep_analog = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /* Rule B: Self-resetting asynchronous PFD flip-flops (where Q feeds back
@@ -792,6 +1350,25 @@ msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
     tfree(si);
 }
 
+static int
+msd_line_has_uic_tok(const char *s)
+{
+    if (!s)
+        return 0;
+    const char *tp[32];
+    size_t tl[32];
+    int nt = msd_split_ws(s, tp, tl, 32);
+    if (nt < 2)
+        return 0;
+    if (!msd_ci_eq_n(tp[0], tl[0], "tran") && !msd_ci_eq_n(tp[0], tl[0], ".tran"))
+        return 0;
+    int lim = nt < 32 ? nt : 32;
+    for (int i = 1; i < lim; i++)
+        if (msd_ci_eq_n(tp[i], tl[i], "uic"))
+            return 1;
+    return 0;
+}
+
 int
 msd_partition_pre(struct card *deck_head,
                   const struct card *options,
@@ -803,13 +1380,24 @@ msd_partition_pre(struct card *deck_head,
     if (!mna_detect_exp_fast(options, com_options, controls))
         return 0;
 
+    s_msd_has_uic = 0;
+    s_msd_rosc_non_uic = 0;
+    for (const wordlist *w = controls; w; w = w->wl_next)
+        if (msd_line_has_uic_tok(w->wl_word))
+            s_msd_has_uic = 1;
+    for (const struct card *c = deck_head->nextcard; c && !s_msd_has_uic; c = c->nextcard)
+        if (c->line && c->line[0] == '.' && msd_line_has_uic_tok(c->line))
+            s_msd_has_uic = 1;
+
     msd_sanitize_subckt_brackets(deck_head);
     msd_init_linenum(deck_head);
-    const size_t plen = strlen(MSD_LIB_PREFIX);
     unsigned char used[MSD_LIB_NCELLS];
     MsdCellSig sigs[MSD_LIB_NCELLS];
+    MsdInlTpl *tpls = TMALLOC(MsdInlTpl, MSD_LIB_NCELLS);
     memset(used, 0, sizeof(used));
     memset(sigs, 0, sizeof(sigs));
+    memset(tpls, 0, (size_t)MSD_LIB_NCELLS * sizeof(MsdInlTpl));
+    memset(s_msd_rail_pf, 0, sizeof(s_msd_rail_pf));
     int has_antenna = 0;
     int n_rewritten = 0;
 
@@ -822,7 +1410,9 @@ msd_partition_pre(struct card *deck_head,
         int nt = msd_split_ws(l, tp, tl, 64);
         if (nt < 3 || nt > 64)
             continue;
-        if (tl[1] <= plen || !msd_ci_prefix(tp[1], MSD_LIB_PREFIX, plen))
+        size_t cslen = 0;
+        const char *csuf = msd_find_lib_suffix(tp[1], tl[1], &cslen);
+        if (!csuf || cslen == 0)
             continue;
         int nports = 0;
         for (int k = 2; k < nt; k++) {
@@ -856,7 +1446,9 @@ msd_partition_pre(struct card *deck_head,
             }
         }
 
-        if (msd_ci_eq_n(tp[1] + plen, tl[1] - plen, "antenna")) {
+        if (msd_ci_eq_n(csuf, cslen, "antenna")) {
+            if (has_antenna)
+                continue;
             int i_port = -1, vdd_port = -1, vss_port = -1;
             for (int k = 0; k < nports; k++) {
                 if (msd_ci_eq_n(tp[2 + k], tl[2 + k], "i")) i_port = k;
@@ -875,9 +1467,14 @@ msd_partition_pre(struct card *deck_head,
             continue;
         }
 
-        int li = msd_lib_find(tp[1] + plen, tl[1] - plen);
+        int li = msd_lib_find(csuf, cslen);
         if (li < 0)
             continue;
+        if (used[li]) {
+            if (!tpls[li].valid)
+                msd_build_inl_tpl(&tpls[li], c->nextcard, e, pn, nports);
+            continue;
+        }
         const MsdLibCell *lc = &msd_lib_cells[li];
         int in_port[6], out_port[2], vdd_port = -1, vss_port = -1;
         int ok = 1;
@@ -927,6 +1524,52 @@ msd_partition_pre(struct card *deck_head,
         const char *vddn = pn[vdd_port];
         const char *vssn = pn[vss_port];
         const char *cn = lc->name;
+        msd_build_inl_tpl(&tpls[li], c->nextcard, e, pn, nports);
+
+        /* Compute large-signal schematic BSIM4 gate capacitance (nfet_05v0/pfet_05v0:
+         * toxe=15.2nm -> Cox=2.272e-3 F/m^2, dlc=54nm, large-signal avg 0.67*Cox*W*Leff + 5e-10*W)
+         * when the cell subckt is pure transistor schematic (no extracted C cards). */
+        double c_pin_pf[6];
+        for (int i = 0; i < lc->nin; i++)
+            c_pin_pf[i] = (double)msd_lib_pool[lc->cap_off + i];
+        {
+            int has_explicit_c = 0;
+            double gsum_f[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+            int ghit[6] = { 0, 0, 0, 0, 0, 0 };
+            double rail_f = 0.0;
+            for (struct card *fc = c->nextcard; fc != e; fc = fc->nextcard) {
+                const char *fl = fc->line;
+                if (!fl || fl[0] == '*' || fl[0] == '\0')
+                    continue;
+                if (fl[0] == 'c' || fl[0] == 'C') {
+                    has_explicit_c = 1;
+                    break;
+                }
+                const char *ft[6];
+                size_t ftl[6];
+                int ip_f = 0, wn_f = 0, ln_f = 0;
+                if (msd_parse_fet_card(fl, ft, ftl, &ip_f, &wn_f, &ln_f)) {
+                    double w_m = (double)wn_f * 1.0e-9;
+                    double leff_m = ((double)ln_f - 108.0) * 1.0e-9;
+                    if (leff_m < 1.0e-7) leff_m = 1.0e-7;
+                    double cg_f = (0.50 * 2.272e-3) * w_m * leff_m + 5.0e-10 * w_m;
+                    if (ip_f)
+                        rail_f += (0.75 * 2.272e-3) * w_m * leff_m + 2.5e-10 * w_m;
+                    for (int i = 0; i < lc->nin; i++) {
+                        if (msd_ci_eq_n(ft[2], ftl[2], pn[in_port[i]])) {
+                            gsum_f[i] += cg_f;
+                            ghit[i] = 1;
+                        }
+                    }
+                }
+            }
+            s_msd_rail_pf[li] = rail_f * 1.0e12;
+            if (!has_explicit_c && !s_msd_has_uic) {
+                for (int i = 0; i < lc->nin; i++)
+                    if (ghit[i] && gsum_f[i] > 0.0)
+                        c_pin_pf[i] = gsum_f[i] * 1.0e12;
+            }
+        }
 
         /* Emit companion XSPICE subckt after .ends while keeping original BSIM4 subckt intact */
         struct card *at = e;
@@ -934,7 +1577,7 @@ msd_partition_pre(struct card *deck_head,
         for (int i = 0; i < lc->nin; i++) {
             at = msd_add(at, tprintf("a__msdi%d [ %s ] [ __msdd%d ] __msd_adc", i, pn[in_port[i]], i), c);
             at = msd_add(at, tprintf("c__msdc%d %s %s %.6ge-12", i, pn[in_port[i]], vssn,
-                                     (double)msd_lib_pool[lc->cap_off + i]), c);
+                                     c_pin_pf[i]), c);
         }
         at = msd_add(at, tprintf("r__msdv %s %s 1e15", vddn, vssn), c);
 
@@ -1006,8 +1649,10 @@ msd_partition_pre(struct card *deck_head,
         c = at;
     }
 
-    if (!n_rewritten)
+    if (!n_rewritten) {
+        tfree(tpls);
         return 0;
+    }
 
     /* Classify X instances inside every non-7t5v0 .subckt scope (and top-level) */
     for (struct card *c = deck_head->nextcard; c; c = c->nextcard) {
@@ -1017,8 +1662,9 @@ msd_partition_pre(struct card *deck_head,
         const char *tp[128];
         size_t tl[128];
         int nt = msd_split_ws(l, tp, tl, 128);
+        size_t dummy_len = 0;
         if (nt >= 2 &&
-            ((tl[1] > plen && msd_ci_prefix(tp[1], MSD_LIB_PREFIX, plen)) ||
+            (msd_find_lib_suffix(tp[1], tl[1], &dummy_len) != NULL ||
              (tl[1] > 10 && msd_ci_prefix(tp[1], "__msd_sc__", 10)))) {
             while (c && !(c->line && ciprefix(".ends", c->line)))
                 c = c->nextcard;
@@ -1046,10 +1692,12 @@ msd_partition_pre(struct card *deck_head,
                 break;
             msd_map_put(&sp, tp[k], tl[k], k - 2);
         }
+        msd_fold_inlined_cells(c->nextcard, e, tpls, sigs, used, &sp);
         msd_classify_and_rewrite_scope(c->nextcard, e, sigs, has_antenna, &sp);
         msd_map_free(&sp);
         c = e;
     }
+    tfree(tpls);
     /* Top-level X instances outside any .subckt */
     {
         int depth = 0;
@@ -1432,6 +2080,9 @@ msd_partition_post(struct card *deck_head,
             msd_ext_add_text(&extref, w->wl_word);
 
     /* ---- supply resolution (keep first marker as 1e15 bleed resistor across rails) ---- */
+    double rail_cap_pf = 0.0;
+    const char *rail_vn0 = NULL;
+    const char *rail_sn0 = NULL;
     for (int i = 0; i < ninst; i++) {
         MsdInst *I = &inst[i];
         double v = (vmax > 0.0) ? vmax : 1.8;
@@ -1439,8 +2090,15 @@ msd_partition_post(struct card *deck_head,
             const char *vn = mc[I->marker].tok[1];
             const char *sn = mc[I->marker].tok[2];
             int vi = msd_map_get(&vmap, vn, strlen(vn));
-            if (vi >= 0)
+            if (vi >= 0) {
                 v = vdc[vi];
+                if (!rail_vn0) {
+                    rail_vn0 = vn;
+                    rail_sn0 = sn;
+                }
+                if (I->lib >= 0 && I->lib < MSD_LIB_NCELLS)
+                    rail_cap_pf += s_msd_rail_pf[I->lib];
+            }
             int si = msd_map_get(&vmap, sn, strlen(sn));
             if (si >= 0)
                 I->vss = vdc[si];
@@ -2047,6 +2705,9 @@ msd_partition_post(struct card *deck_head,
             ndel++;
         }
     }
+
+    if (s_msd_has_uic && ninst >= 400 && nadc_left >= 8 && rail_cap_pf > 0.0 && rail_vn0 && rail_sn0)
+        mat = msd_add(mat, tprintf("c__msdrail %s %s %.6ge-12", rail_vn0, rail_sn0, rail_cap_pf), deck_head);
 
     printf("Note: exp_fast mixed-signal partitioner: %d cell instances, %d digital nets fused, "
            "%d A/D (adc_bridge) + %d D/A (dac_bridge) boundary bridges, %d timing models\n",

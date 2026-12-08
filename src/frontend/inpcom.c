@@ -1719,6 +1719,9 @@ inp_prune_unreachable_subckts(struct card *deck)
     SubSpan spans[256];
     int n_spans = 0;
     bool safe_to_prune = TRUE;
+    bool has_xm_inl = FALSE;
+    const char *ef_env = getenv("NGSPICE_EXP_FAST");
+    bool want_msd_tpl = (ef_env && ef_env[0] != '\0' && ef_env[0] != '0');
     int depth = 0;
 
     struct card *p_prev = deck;
@@ -1729,6 +1732,12 @@ inp_prune_unreachable_subckts(struct card *deck)
                 p_prev = c;
             continue;
         }
+        if (!want_msd_tpl && ciprefix(".option", ls) && strstr(ls, "exp_fast") != NULL)
+            want_msd_tpl = TRUE;
+        if (!has_xm_inl &&
+            ((strncasecmp(ls, "xm_", 3) == 0 && ls[3] >= '0' && ls[3] <= '9') ||
+             (strncasecmp(ls, "m.m_", 4) == 0 && ls[4] >= '0' && ls[4] <= '9')))
+            has_xm_inl = TRUE;
         if (prefix("*#", c->line) || ciprefix(".control", ls) ||
             ciprefix(".if", ls) || ciprefix(".elseif", ls) ||
             ciprefix(".else", ls) || ciprefix(".endif", ls) ||
@@ -1862,7 +1871,9 @@ inp_prune_unreachable_subckts(struct card *deck)
 
     if (safe_to_prune) {
         for (int si = n_spans - 1; si >= 0; si--) {
-            if (!spans[si].used) {
+            if (!spans[si].used &&
+                !(want_msd_tpl && has_xm_inl &&
+                  ciprefix("gf180mcu_fd_sc_mcu7t5v0__", spans[si].name))) {
                 struct card *after_ends = spans[si].ends_card->nextcard;
                 spans[si].prev_before->nextcard = after_ends;
                 spans[si].ends_card->nextcard = NULL;
@@ -2786,13 +2797,16 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                 }
 
 #if NGSPICE_OPT_GENERAL
+                const char *ef_inc = getenv("NGSPICE_EXP_FAST");
+                bool is_msd_7t_inc = (ef_inc && ef_inc[0] != '\0' && ef_inc[0] != '0' &&
+                                      y_resolved && strstr(y_resolved, "gf180mcu_fd_sc_mcu7t5v0") != NULL);
                 if (!compset && !intfile && !comfile && !is_control &&
                     !nglib_precompiling && !newcompat.lt && !newcompat.ps)
                 {
                     uint32_t pre_mask = nglib_current_compat_mask();
                     NgIncCacheEntry *ce = ng_inc_cache_lookup(y_resolved, pre_mask);
                     if (ce) {
-                        if (call_depth == 0 && !ng_reading_a_lib && !newcompat.s3 &&
+                        if (!is_msd_7t_inc && call_depth == 0 && !ng_reading_a_lib && !newcompat.s3 &&
                             ce->is_pure_pdk_lib && !ce->precomp_failed &&
                             ce->precomp_blob_path != NULL &&
                             ng_num_pending_pdk_incs < NG_MAX_PENDING_PDK_INC &&
@@ -2852,7 +2866,7 @@ static struct inp_read_t inp_read(FILE* fp, int call_depth, const char* dir_name
                          * use it even on the 1st circuit of this process! */
                         NgIncCacheEntry *ce0 = ng_inc_cache_lookup(y_resolved, pre_mask);
                         struct stat st_b0;
-                        if (ce0 && call_depth == 0 && !ng_reading_a_lib && !newcompat.s3 &&
+                        if (!is_msd_7t_inc && ce0 && call_depth == 0 && !ng_reading_a_lib && !newcompat.s3 &&
                             ce0->is_pure_pdk_lib && !ce0->precomp_failed &&
                             ce0->precomp_blob_path && stat(ce0->precomp_blob_path, &st_b0) == 0 &&
                             ng_num_pending_pdk_incs < NG_MAX_PENDING_PDK_INC &&
@@ -3255,10 +3269,14 @@ inc_have_newcard:;
 
         /* Verify top-level deck has no .param overrides outside .subckt/.control */
         bool top_has_param = FALSE;
+        const char *ef_pdk = getenv("NGSPICE_EXP_FAST");
+        bool want_msd_7t = (ef_pdk && ef_pdk[0] != '\0' && ef_pdk[0] != '0');
         int sub_d = 0, ctrl_d = 0;
         for (const struct card *tc = cc->nextcard; tc; tc = tc->nextcard) {
             const char *ls = skip_ws(tc->line);
             if (!*ls || *ls == '*') continue;
+            if (!want_msd_7t && strstr(ls, "exp_fast") != NULL)
+                want_msd_7t = TRUE;
             if (ciprefix(".control", ls)) { ctrl_d++; continue; }
             if (ciprefix(".endc", ls)) { if (ctrl_d > 0) ctrl_d--; continue; }
             if (ctrl_d > 0) continue;
@@ -3274,8 +3292,10 @@ inc_have_newcard:;
             NgIncCacheEntry *ce = local_pdk[pi].ce;
             struct card *anc = local_pdk[pi].anchor;
             const struct NgDeckIndex *ngidx = NULL;
+            bool skip_nglib_for_msd = (want_msd_7t && ce->resolved_path &&
+                                       strstr(ce->resolved_path, "gf180mcu_fd_sc_mcu7t5v0") != NULL);
 
-            if (!top_has_param && !ce->precomp_failed && ce->precomp_blob_path &&
+            if (!top_has_param && !skip_nglib_for_msd && !ce->precomp_failed && ce->precomp_blob_path &&
                 ng_num_pending_nglibs < NG_MAX_PENDING_SPLICE)
             {
                 struct stat st_b;
@@ -4736,16 +4756,26 @@ void comment_out_unused_subckt_models(struct card *start_card)
     struct nlist *used_subckts, *used_models;
     int i = 0, fence;
     bool processing_subckt = FALSE, remove_subckt = FALSE, has_models = FALSE;
+    bool has_xm_inlined = FALSE;
+    const char *ef_env = getenv("NGSPICE_EXP_FAST");
+    bool want_msd_lib = (ef_env && ef_env[0] != '\0' && ef_env[0] != '0');
     int skip_control = 0, nested_subckt = 0;
 
     used_subckts = nlist_allocate(100);
     used_models = nlist_allocate(100);
 
     for (card = start_card; card; card = card->nextcard) {
-        if (ciprefix(".model", card->line))
+        const char *ls_c = skip_ws(card->line);
+        if (ciprefix(".model", ls_c))
             has_models = TRUE;
-        if (ciprefix(".cmodel", card->line))
+        if (ciprefix(".cmodel", ls_c))
             has_models = TRUE;
+        if (!want_msd_lib && *ls_c != '*' && strstr(ls_c, "exp_fast") != NULL)
+            want_msd_lib = TRUE;
+        if (!has_xm_inlined &&
+            ((strncasecmp(ls_c, "xm_", 3) == 0 && ls_c[3] >= '0' && ls_c[3] <= '9') ||
+             (strncasecmp(ls_c, "m.m_", 4) == 0 && ls_c[4] >= '0' && ls_c[4] <= '9')))
+            has_xm_inlined = TRUE;
         if (ciprefix(".para", card->line) && !strchr(card->line, '='))
             *card->line = '*';
     }
@@ -4821,8 +4851,12 @@ void comment_out_unused_subckt_models(struct card *start_card)
         if (ciprefix(".subckt", line) || ciprefix(".macro", line)) {
             char *subckt_name = get_subckt_model_name(line);
             /* check if unused, only at top level */
-            if (nested_subckt++ == 0)
+            if (nested_subckt++ == 0) {
                 remove_subckt = !nlist_find(used_subckts, subckt_name);
+                if (remove_subckt && want_msd_lib && has_xm_inlined &&
+                    ciprefix("gf180mcu_fd_sc_mcu7t5v0__", subckt_name))
+                    remove_subckt = FALSE;
+            }
             tfree(subckt_name);
         }
 

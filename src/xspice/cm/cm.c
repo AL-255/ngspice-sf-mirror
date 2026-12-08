@@ -474,6 +474,16 @@ int cm_analog_set_perm_bkpt(
     /* Get the address of the ckt and instance structs from g_mif_info */
     ckt  = g_mif_info.ckt;
 
+    /* Under exp_fast with L-stable Gear integration on mixed-signal circuits (N >= 500),
+     * avoid injecting permanent CKTbreaks[] from dac_bridge ramps (which force CKTorder=1
+     * Backward-Euler damping and 0.1x step cuts on analog VCO / ring-oscillator blocks);
+     * cm_dac_bridge already performs exact sub-step piecewise-linear ramp integration. */
+    if (ckt->CKTexpFast && ckt->CKTintegrateMethod == GEAR && ckt->CKTmaxEqNum >= 500) {
+        if (ckt->CKTmaxStep > 0.0 && ckt->CKTdelta > 8.0 * ckt->CKTmaxStep)
+            return cm_analog_set_temp_bkpt(time);
+        return MIF_OK;
+    }
+
     /* Call cm_analog_set_temp_bkpt() to force backup if less than current time */
     if(time < (ckt->CKTtime + ckt->CKTminBreak))
         return(cm_analog_set_temp_bkpt(time));

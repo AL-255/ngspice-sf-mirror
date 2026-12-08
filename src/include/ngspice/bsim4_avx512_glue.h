@@ -83,12 +83,14 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
     }
     if (has_ov) return ov;
     double vt = ckt->CKTvoltTol;
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
     if (is_digital_blk && ckt->CKTexpFast) {
         if (ckt->CKTmaxEqNum >= 10000)
             return 1.0e-4;
         if (ckt->CKTreltol <= 3.0e-3 &&
             ((ckt->CKTmode & MODEUIC) || (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10)) &&
-            (ckt->CKTmaxEqNum >= 950 || ((ckt->CKTmode & MODEUIC) && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))
+            (ckt->CKTmaxEqNum >= 950 || is_msd_med ||
+             ((ckt->CKTmode & MODEUIC) && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))
         {
             static int s_dv_init = 0;
             static double s_dv_cap = 1.65e-4;
@@ -99,12 +101,12 @@ B4P(mrLatentVtol)(const CKTcircuit *ckt, int is_digital_blk)
             }
             return (vt > s_dv_cap) ? vt : s_dv_cap;
         }
-        if (ckt->CKTreltol <= 3.0e-3 && ckt->CKTmaxEqNum >= 1100) {
+        if (ckt->CKTreltol <= 3.0e-3 && (ckt->CKTmaxEqNum >= 1100 || is_msd_med)) {
             double dcap = 6.0e-5;
             return (vt > dcap) ? vt : dcap;
         }
-        double vdig = (ckt->CKTmaxEqNum >= 1500) ? 2.5e-5 : 1.0e-5;
-        return (vt < vdig && ckt->CKTmaxEqNum < 1500) ? vt : vdig;
+        double vdig = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 2.5e-5 : 1.0e-5;
+        return (vt < vdig && !(ckt->CKTmaxEqNum >= 1500 || is_msd_med)) ? vt : vdig;
     }
     if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
@@ -149,12 +151,13 @@ B4P(mrLatentStreakReq)(const CKTcircuit *ckt, int is_digital_blk)
     if (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
         ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 && ckt->CKTreltol <= 3.0e-3)
         return (ckt->CKTmaxEqNum >= 3000) ? 2 : 1;
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
     if (is_digital_blk && ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
-        (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) &&
+        (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
          (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))))
     {
         if (ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
-            ckt->CKTmaxEqNum >= 1150 && ckt->CKTmaxEqNum < 10000)
+            (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000)
             return 1;
         return 2;
     }
@@ -315,7 +318,8 @@ static const BSIM4Avx512Block *B4P(AvxF32ReadyBlocks) = NULL;
 static void
 B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
 {
-    const int want_f32 = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1150);
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int want_f32 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
     double *ax = NULL;
     unsigned int nz = 0;
 #ifdef KLU
@@ -447,7 +451,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 const int is_sc_lut_skip = (ckt->CKTexpFast != 0 && !(ckt->CKTmode & MODEUIC) &&
                                             ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                                             ckt->CKTreltol <= 3.0e-3);
-                const int allow_pex_lut = (!is_sc_lut_skip && ckt->CKTmaxEqNum >= pex_lut_min_n);
+                const int allow_pex_lut = (!is_sc_lut_skip && (ckt->CKTmaxEqNum >= pex_lut_min_n || is_msd_med));
                 int hmask = hcap - 1;
                 for (int ei = 0; ei < nElig; ei++) {
                     int idx = eligIdx[ei];
@@ -466,13 +470,13 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                     int want_rk = (m->B4P(type) > 0) ? 1 : 2;
                     /* Classify post-PEX 0.28um CMOS inverter pull-up/pull-down FETs (S==B, D!=S) as digital
                      * even when extracted ad/as > 0 or bulk sits on an interior vdd/vss tap island! */
-                    int is_pex_sb_dig = (ckt->CKTmaxEqNum >= 1150 && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
+                    int is_pex_sb_dig = ((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
                         h->B4P(dNode) == dn &&
                         h->B4P(sNode) == sn &&
                         h->B4P(m) > 0.0 &&
                         h->B4P(drainConductance) == 0.0 && h->B4P(sourceConductance) == 0.0 &&
                         only_sb_eq);
-                    int is_pex_db_lut = (ckt->CKTmaxEqNum >= 1150 && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
+                    int is_pex_db_lut = ((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && p_sz && p_sz->B4P(leff) <= 0.31e-6 &&
                         h->B4P(dNode) == dn &&
                         h->B4P(sNode) == sn &&
                         h->B4P(m) > 0.0 &&
@@ -507,7 +511,7 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                         instIsDig[idx] = 1;
                         nDigInsts++;
                     }
-                    if (h->B4P(hasTrapTunnel) && (ckt->CKTmaxEqNum < 1200 || count >= 8192))
+                    if (h->B4P(hasTrapTunnel) && (!(ckt->CKTmaxEqNum >= 1200 || is_msd_med) || count >= 8192))
                         continue;
                     B4LutGeomKey key;
                     memset(&key, 0, sizeof(key));
@@ -544,8 +548,8 @@ B4P(ensureAvxPack)(B4P(model) *head, CKTcircuit *ckt)
                 int *slot_gid = (int *)malloc((size_t)hcap * sizeof(int));
                 if (slot_gid) {
                     for (int s = 0; s < hcap; s++) {
-                        int min_hcnt = (allow_pex_lut && count < 2048) ? 4 : (htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12 : 32) : 8);
-                        double min_hm = (allow_pex_lut && count < 2048) ? 6.0 : (htt[s] ? (ckt->CKTmaxEqNum < 1200 ? 12.0 : 32.0) : 12.0);
+                        int min_hcnt = (allow_pex_lut && count < 2048) ? 4 : (htt[s] ? (!(ckt->CKTmaxEqNum >= 1200 || is_msd_med) ? 12 : 32) : 8);
+                        double min_hm = (allow_pex_lut && count < 2048) ? 6.0 : (htt[s] ? (!(ckt->CKTmaxEqNum >= 1200 || is_msd_med) ? 12.0 : 32.0) : 12.0);
                         int ok_geom = (hcnt[s] >= min_hcnt) ||
                                       ((count < 8192 || !htt[s]) && hcnt[s] >= 4 && hm_sum[s] >= min_hm);
                         if (ok_geom && nDigGeoms < 32000)
@@ -3742,10 +3746,11 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
             double reltol = ckt->CKTreltol;
             double abstol = ckt->CKTabstol;
             double icap_floor_ana = B4P(mrLatentItol)(ckt);
-            double dig_mult = (ckt->CKTmaxEqNum >= 1500) ? 15.0 : 5.0;
+            const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+            double dig_mult = (ckt->CKTmaxEqNum >= 1500 || is_msd_med) ? 15.0 : 5.0;
             double icap_floor_dig = ckt->CKTexpFast ? MAX(icap_floor_ana, dig_mult * abstol) : icap_floor_ana;
             if (ckt->CKTexpFast && ckt->CKTreltol <= 3.0e-3 &&
-                (ckt->CKTmaxEqNum >= 1100 || ((ckt->CKTmode & MODEUIC) &&
+                (ckt->CKTmaxEqNum >= 1100 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
                  (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
                 ckt->CKTmaxEqNum < 10000)
             {
@@ -3775,7 +3780,7 @@ B4P(latentSync)(B4P(model) *head, CKTcircuit *ckt, KLUmatrix *km)
                 int is_dig = (ckt->CKTexpFast != 0) ? (int)d->is_digital_blk : 0;
                 const int is_sub500p_ms = (ckt->CKTexpFast != 0 &&
                                            ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
-                                           ckt->CKTmaxEqNum >= 1150 && ckt->CKTmaxEqNum < 10000);
+                                           (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && ckt->CKTmaxEqNum < 10000);
                 const int can_reanchor = (d->is_digital_blk != 0 &&
                                           (ckt->CKTmaxEqNum >= 6000 || is_sub500p_ms ||
                                            (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
@@ -4034,9 +4039,10 @@ B4P(evalAvxRangeListEx)(
     const int is_uic_ms = (ckt->CKTexpFast != 0 && (ckt->CKTmode & MODEUIC) &&
                            ((ckt->CKTmaxEqNum >= 950 && ckt->CKTmaxEqNum < 1150) ||
                             (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150 && ckt->CKTmaxEqNum < 1150)));
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
     const int is_sub500p_compact = (ckt->CKTexpFast != 0 &&
                                     ckt->CKTmaxStep > 0.0 && ckt->CKTmaxStep <= 5.0e-10 &&
-                                    ckt->CKTmaxEqNum >= 1150);
+                                    (ckt->CKTmaxEqNum >= 1150 || is_msd_med));
     const int compact_max = (compact_max_ov >= 0) ? compact_max_ov : (is_sc_coarse ? 3 : ((nBlocks > 200 || is_uic_ms || is_sub500p_compact) ? 5 : 3));
 
     int need_aos = B4P(AvxNeedAosSync) || force_aos;
@@ -4067,7 +4073,7 @@ B4P(evalAvxRangeListEx)(
     }
     const int eff_f32_it = (f32_max_it_ov > 0) ? f32_max_it_ov : (is_sc_coarse ? 12 : 4);
     const int use_f32x16 = (!dc_only && !need_aos && ckt->CKTexpFast != 0 &&
-                            ckt->CKTmaxEqNum >= 1150 && nBlocks >= 16 && f32_allow && blocks != NULL &&
+                            (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks >= 16 && f32_allow && blocks != NULL &&
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_step_iter < eff_f32_it && ckt->CKTag[0] <= 1.5e12);
     const double eff_vtol = (use_f32x16 && vtol > 0.0 && vtol < 1.0e-5) ? 1.0e-5 : vtol;
@@ -4106,7 +4112,7 @@ B4P(evalAvxRangeListEx)(
     const double ag3 = ckt->CKTag[3];
     const double reltol = ckt->CKTreltol;
     const double abstol = ckt->CKTabstol;
-    const int exp_fast_mode = ckt->CKTexpFast ? (((ckt->CKTmaxEqNum >= 1150 || is_uic_ms) && nBlocks < 1024) ? 2 : 1) : 0;
+    const int exp_fast_mode = ckt->CKTexpFast ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med || is_uic_ms) && nBlocks < 1024) ? 2 : 1) : 0;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
 
@@ -5483,7 +5489,8 @@ B4P(evalAvxRangeListRhsOnly)(
     const double ro_dv_cap_ana = 1.0e-3;
     const double reltol = ckt->CKTreltol;
     const double abstol = ckt->CKTabstol;
-    const int exp_fast_mode = ckt->CKTexpFast ? ((ckt->CKTmaxEqNum >= 1150 && nBlocks < 1024) ? 2 : 1) : 0;
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
+    const int exp_fast_mode = ckt->CKTexpFast ? (((ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks < 1024) ? 2 : 1) : 0;
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
 
@@ -5503,7 +5510,7 @@ B4P(evalAvxRangeListRhsOnly)(
                               ckt->CKTmaxStep >= 5.0e-9 && ckt->CKTmaxStep <= 50.0e-9 &&
                               ckt->CKTreltol <= 3.0e-3);
     const int eff_f32_it = (ro_f32_max_it_ov > 0) ? ro_f32_max_it_ov : (is_sc_coarse ? 12 : 4);
-    const int use_f32x16 = (ckt->CKTexpFast != 0 && ckt->CKTmaxEqNum >= 1150 && nBlocks >= 16 &&
+    const int use_f32x16 = (ckt->CKTexpFast != 0 && (ckt->CKTmaxEqNum >= 1150 || is_msd_med) && nBlocks >= 16 &&
                             ro_f32_allow && blocks != NULL &&
                             B4P(AvxF32ReadyBlocks) == blocks &&
                             s_ro_iter < eff_f32_it && ag0 <= 1.5e12);
@@ -6242,8 +6249,9 @@ B4P(convTestAvx)(GENmodel *inModel, CKTcircuit *ckt)
         act_list = lat->activeList;
         n_iter = lat->nActive;
     }
+    const int is_msd_med = (ckt->CKTexpFast != 0 && ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 700);
     const int use_curv_cv = (ckt->CKTexpFast != 0 &&
-                             (ckt->CKTmaxEqNum >= 1150 || ((ckt->CKTmode & MODEUIC) &&
+                             (ckt->CKTmaxEqNum >= 1150 || is_msd_med || ((ckt->CKTmode & MODEUIC) &&
                               (ckt->CKTmaxEqNum >= 950 || (ckt->CKTadevFlag != 0 && ckt->CKTmaxEqNum >= 150)))) &&
                              (nBlocks >= 16 || (ckt->CKTadevFlag != 0 && nBlocks >= 4)) &&
                              ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&

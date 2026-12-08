@@ -466,7 +466,6 @@ CKTload(CKTcircuit *ckt)
                               ckt->CKTdiagGmin == 0.0);
 #ifdef XSPICE
             if (step0_elig && ((!ckt->CKTexpFast && ckt->CKTadevFlag) ||
-                               ckt->enh->rshunt_data.enabled ||
                                g_mif_info.circuit.init || g_mif_info.circuit.anal_init))
                 step0_elig = 0;
 #endif

@@ -3015,7 +3015,7 @@ DCtran(CKTcircuit *ckt,
     double osc_lock_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_GAMMA", osc_disp_gamma);
     double osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA", osc_disp_alpha);
 #ifdef XSPICE
-    if (is_exp_fast && ckt->evt && ckt->evt->counts.num_insts > 0) {
+    if (is_exp_fast && ckt->CKTmaxEqNum < 500 && ckt->evt && ckt->evt->counts.num_insts > 0) {
         osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA_EVT", 0.00735);
         osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA_EVT", osc_disp_alpha);
     }
@@ -3935,8 +3935,12 @@ resume:
 #endif
 
 #ifdef XSPICE
-    /* Cut integration order if first timepoint after breakpoint */
-    if ( AlmostEqualUlps( ckt->CKTtime, g_mif_info.breakpoint.last, 100 ) ) {
+    /* Cut integration order if first timepoint after breakpoint
+     * (under exp_fast with L-stable Gear-2 on mixed-signal circuits N >= 500,
+     * keep order 2 across XSPICE dac_bridge temporary breakpoints to avoid
+     * injecting first-order Backward-Euler phase damping into analog oscillators). */
+    if ( !(is_exp_fast && ckt->CKTintegrateMethod == GEAR && ckt->CKTmaxEqNum >= 500) &&
+         AlmostEqualUlps( ckt->CKTtime, g_mif_info.breakpoint.last, 100 ) ) {
         ckt->CKTorder = 1;
 #if NGSPICE_OPT_GENERAL
         if ((ta_pred_mode > 0 || uic_large_stabilize) && ckt->CKTtaSolCount > 1)
