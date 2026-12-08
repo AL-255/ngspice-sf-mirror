@@ -138,7 +138,8 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
         int cold_op_lim = iterlim;
         int cold_cap = ckt->CKTexpFast ? 18 : 24;
         int use_exact_cap = 0;
-        if ((firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
+        if ((ckt->CKTprobeOnlyMode || ckt->CKTfromStash || ckt->CKTexpFast) &&
+            (firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
             ckt->CKTnumGminSteps >= 1 && !ckt->CKTsenInfo &&
             ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && cold_op_lim > cold_cap)
         {
@@ -309,7 +310,8 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
 
     factor = ckt->CKTgminFactor;
 #if NGSPICE_OPT_GENERAL
-    int fast_tiny_cmos = (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && !ckt->CKTsenInfo);
+    int fast_tiny_cmos = ((ckt->CKTprobeOnlyMode || ckt->CKTfromStash || ckt->CKTexpFast) &&
+                          ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && !ckt->CKTsenInfo);
     int on_first_gmin_step = 1;
     int exact_at_gshunt = 0;
     OldGmin = fast_tiny_cmos ? 1e-3 : 1e-2;

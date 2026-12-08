@@ -21,6 +21,15 @@ Author: 1985 Thomas L. Quarles
 #include "ngspice/enh.h"
 #endif
 
+#if NGSPICE_OPT_GENERAL
+uint64_t
+CKTnextUniqueId(void)
+{
+    static uint64_t s_ckt_uid_seq = 0;
+    return __atomic_add_fetch(&s_ckt_uid_seq, 1ULL, __ATOMIC_RELAXED);
+}
+#endif
+
 int
 CKTdestroy(CKTcircuit *ckt)
 {
@@ -90,6 +99,10 @@ CKTdestroy(CKTcircuit *ckt)
     FREE(ckt->CKTirhsOld);
     FREE(ckt->CKTirhsSpare);
 #if NGSPICE_OPT_GENERAL
+    if (ckt->CKTuniqueId != 0) {
+        DCtran_invalidate_ckt_caches(ckt->CKTuniqueId);
+        ACan_invalidate_ckt_caches(ckt->CKTuniqueId);
+    }
     {
         extern const void *g_exp_rail_ckt;
         if (g_exp_rail_ckt == (const void *)ckt)

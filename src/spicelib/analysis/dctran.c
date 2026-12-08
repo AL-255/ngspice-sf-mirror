@@ -174,6 +174,8 @@ ta_get_env_double(const char *name, double defval)
 typedef struct {
     int enabled;
     int all_src_match_dcop;
+    int has_dcop_ref;
+    int t0_verified;
     int n_eq;
     int quiet_streak;
     int steps_past_pwl;
@@ -201,13 +203,17 @@ pvt_coast_init(PvtQuietCoastState *pc, CKTcircuit *ckt, bool have_autostop)
 {
     pc->enabled = 0;
     pc->all_src_match_dcop = 0;
+    pc->has_dcop_ref = 0;
+    pc->t0_verified = 0;
     if (!ckt || !ckt->CKTfromStash || have_autostop || dbs != NULL ||
-        (ckt->CKTmode & MODEUIC) || ckt->CKTsenInfo != NULL || !ckt->CKTmatrix)
+        (ckt->CKTmode & MODEUIC) || ckt->CKThadNodeset ||
+        ckt->CKTsenInfo != NULL || !ckt->CKTmatrix)
         return;
     if (ta_get_env_int("NGSPICE_NO_PVT_COAST", 0) != 0)
         return;
 #ifdef XSPICE
-    if (ckt->evt && ckt->evt->counts.num_insts != 0)
+    if ((ckt->evt && ckt->evt->counts.num_insts != 0) ||
+        (ckt->enh && ckt->enh->ramp.ramptime > 0.0))
         return;
 #endif
     int n_eq = ckt->CKTmaxEqNum - 1;
@@ -309,10 +315,20 @@ pvt_coast_init(PvtQuietCoastState *pc, CKTcircuit *ckt, bool have_autostop)
         }
     }
 
+    int has_ic_ns = (ckt->CKThadNodeset || (ckt->CKTmode & MODEUIC)) ? 1 : 0;
     memset(pc->is_volt, 0, sizeof(pc->is_volt));
-    for (CKTnode *nd = ckt->CKTnodes ? ckt->CKTnodes->next : NULL; nd; nd = nd->next) {
+    for (CKTnode *nd = ckt->CKTnodes; nd; nd = nd->next) {
+        if (nd->icGiven || nd->nsGiven)
+            has_ic_ns = 1;
         if (nd->number > 0 && nd->number <= n_eq && nd->type == SP_VOLTAGE)
             pc->is_volt[nd->number] = 1;
+    }
+    if (has_ic_ns)
+        all_match_dcop = 0;
+
+    if (!has_ic_ns && ckt->CKTdcOpValid && ckt->CKTdcOpRhs && ckt->CKTdcOpRhsLen >= n_eq + 1) {
+        memcpy(pc->prev_rhs + 1, ckt->CKTdcOpRhs + 1, (size_t)n_eq * sizeof(double));
+        pc->has_dcop_ref = 1;
     }
 
     pc->enabled = 1;
@@ -322,7 +338,8 @@ pvt_coast_init(PvtQuietCoastState *pc, CKTcircuit *ckt, bool have_autostop)
     pc->steps_past_pwl = 0;
     pc->just_accepted = 0;
     pc->last_dt = 0.0;
-    pc->pre_flat_ok = (all_match_dcop && n_pwl > 0 && flat_until > 2.0 * ckt->CKTmaxStep) ? 1 : 0;
+    pc->pre_flat_ok = (!has_ic_ns && all_match_dcop && n_pwl > 0 &&
+                       flat_until > 2.0 * ckt->CKTmaxStep) ? 1 : 0;
     pc->flat_until = (n_pwl > 0) ? flat_until : ckt->CKTfinalTime;
     pc->pwl_end = pwl_end;
 }
@@ -332,17 +349,28 @@ pvt_coast_on_accept(PvtQuietCoastState *pc, const CKTcircuit *ckt, double accept
 {
     int n = pc->n_eq;
     const double * restrict cur = ckt->CKTrhsOld;
+    const unsigned char * restrict iv = pc->is_volt;
+    double max_dv_volt = 0.0;
+
     if (ckt->CKTtime == 0.0) {
+        if (pc->has_dcop_ref) {
+            for (int k = 1; k <= n; k++) {
+                double dv = fabs(cur[k] - pc->prev_rhs[k]);
+                if (iv[k] && dv > max_dv_volt)
+                    max_dv_volt = dv;
+            }
+            if (max_dv_volt > 1.0e-9)
+                pc->pre_flat_ok = 0;
+        }
         memcpy(pc->prev_rhs + 1, cur + 1, (size_t)n * sizeof(double));
         pc->quiet_streak = 0;
         pc->steps_past_pwl = 0;
+        pc->t0_verified = 0;
         pc->just_accepted = 1;
         pc->last_dt = 0.0;
         return;
     }
 
-    double max_dv_volt = 0.0;
-    const unsigned char * restrict iv = pc->is_volt;
     for (int k = 1; k <= n; k++) {
         double dv = fabs(cur[k] - pc->prev_rhs[k]);
         if (iv[k] && dv > max_dv_volt)
@@ -350,8 +378,12 @@ pvt_coast_on_accept(PvtQuietCoastState *pc, const CKTcircuit *ckt, double accept
         pc->prev_rhs[k] = cur[k];
     }
 
-    if (ckt->CKTtime < pc->flat_until && max_dv_volt > 1.0e-9)
-        pc->pre_flat_ok = 0;
+    if (ckt->CKTtime < pc->flat_until) {
+        if (max_dv_volt > 1.0e-9)
+            pc->pre_flat_ok = 0;
+        else
+            pc->t0_verified = 1;
+    }
 
     if (ckt->CKTtime > pc->pwl_end) {
         if (pc->steps_past_pwl < 1000)
@@ -382,8 +414,9 @@ pvt_coast_apply_step(PvtQuietCoastState *pc, CKTcircuit *ckt)
     }
     pc->just_accepted = 0;
 
-    /* 1. Pre-step exact DC equilibrium plateau [0, flat_until]: jump directly to flat_until */
-    if (pc->pre_flat_ok && ckt->CKTtime + 1.5 * ckt->CKTmaxStep < pc->flat_until) {
+    /* 1. Pre-step exact DC equilibrium plateau [t > 0, flat_until] after t=0+ probe verification:
+     *    jump directly to flat_until with CKTterr LTE check active! */
+    if (pc->pre_flat_ok && pc->t0_verified && ckt->CKTtime + 1.5 * ckt->CKTmaxStep < pc->flat_until) {
         ckt->CKTdelta = (pc->flat_until - ckt->CKTtime) * (1.0 + 1.0e-11);
         return;
     }
@@ -449,6 +482,25 @@ pvt_lti_ws_ensure(int n, int nc, int max_pts)
     return 1;
 }
 
+typedef struct {
+    uint64_t     uid;
+    int          peq0;
+    unsigned int dc_op_gen;
+    double       gamma_p;
+} LtiLinCacheSlot;
+
+static LtiLinCacheSlot s_lti_lin_cache[16384];
+
+void
+DCtran_invalidate_ckt_caches(uint64_t uid)
+{
+    if (uid == 0)
+        return;
+    size_t lslot = (size_t)((uid ^ (uid >> 14)) & 16383ULL);
+    if (s_lti_lin_cache[lslot].uid == uid)
+        s_lti_lin_cache[lslot].uid = 0;
+}
+
 /*
  * 3-Gate Self-Validating Secant-Calibrated Small-Signal BDF2 Step-Response Solver.
  * Reuses the exact small-signal (G, C) linearization computed by CKTacLoad at the current DCOP,
@@ -509,50 +561,32 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     VSRCinstance *step_vsrc = NULL;
     double v0_step = 0.0, v1_step = 0.0, t1_step = 0.0, t2_step = 0.0;
 
-    if (ckt->CKTltiMetaN == n && !ckt->CKTtopologyDirty &&
-        ckt->CKTltiIsVolt != NULL && ckt->CKTltiStepVsrc != NULL)
-    {
-        VSRCinstance *vi = (VSRCinstance *)ckt->CKTltiStepVsrc;
-        if (!vi->VSRCtrnoise_state && !vi->VSRCtrrandom_state &&
-            vi->VSRCfuncTGiven && vi->VSRCfunctionType == PWL && !vi->VSRCrGiven &&
-            vi->VSRCfunctionOrder == 6 && vi->VSRCcoeffs &&
-            vi->VSRCbranch > 0 && vi->VSRCbranch <= n)
-        {
-            double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
-            double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
-            double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
-            double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
-            if (pt0 == 0.0 && fabs(pv0 - dcv) <= 1.0e-12 &&
-                fabs(pv1 - pv0) <= 1.0e-14 && pt1 >= 0.0 && pt2 > pt1 &&
-                pt2 < 0.5 * ckt->CKTfinalTime && fabs(pv2 - pv0) <= 0.025)
-            {
-                is_volt = ckt->CKTltiIsVolt;
-                step_vsrc = vi;
-                v0_step = pv0;
-                v1_step = pv2;
-                t1_step = pt1;
-                t2_step = pt2;
-            }
-        }
+    static int codes_init = 0, v_code = -1, i_code = -1, b_code = -1, l_code = -1;
+    if (!codes_init) {
+        v_code = CKTtypelook("Vsource");
+        i_code = CKTtypelook("Isource");
+        b_code = CKTtypelook("ASRC");
+        l_code = CKTtypelook("Inductor");
+        codes_init = 1;
+    }
+
+    if (ckt->CKTvsrcTempDirty || ckt->CKTtopologyDirty) {
+        ckt->CKTltiMetaN = 0;
+        ckt->CKTltiStepVsrc = NULL;
     }
 
     unsigned char is_volt_stack[513];
-    if (!step_vsrc) {
+    if (ckt->CKTltiMetaN == n && !ckt->CKTtopologyDirty && !ckt->CKTvsrcTempDirty &&
+        ckt->CKTltiIsVolt != NULL)
+    {
+        is_volt = ckt->CKTltiIsVolt;
+    } else {
         memset(is_volt_stack, 0, sizeof(is_volt_stack));
         for (CKTnode *nd = ckt->CKTnodes ? ckt->CKTnodes->next : NULL; nd; nd = nd->next) {
             if (nd->icGiven || nd->nsGiven)
                 return 0;
             if (nd->number > 0 && nd->number <= n && nd->type == SP_VOLTAGE)
                 is_volt_stack[nd->number - 1] = 1;
-        }
-
-        static int codes_init = 0, v_code = -1, i_code = -1, b_code = -1, l_code = -1;
-        if (!codes_init) {
-            v_code = CKTtypelook("Vsource");
-            i_code = CKTtypelook("Isource");
-            b_code = CKTtypelook("ASRC");
-            l_code = CKTtypelook("Inductor");
-            codes_init = 1;
         }
         if (l_code >= 0 && ckt->CKThead[l_code] != NULL)
             return 0;
@@ -564,52 +598,56 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
                 }
             }
         }
-        if (i_code >= 0 && ckt->CKThead[i_code] != NULL) {
-            for (ISRCmodel *im = (ISRCmodel *)ckt->CKThead[i_code]; im; im = ISRCnextModel(im)) {
-                for (ISRCinstance *ii = ISRCinstances(im); ii; ii = ISRCnextInstance(ii)) {
-                    if (ii->ISRCtrnoise_state || ii->ISRCtrrandom_state)
+    }
+
+    /* Always verify all Vsource/Isource instances so any alter on Vsrc/Isrc is immediately observed */
+    if (i_code >= 0 && ckt->CKThead[i_code] != NULL) {
+        for (ISRCmodel *im = (ISRCmodel *)ckt->CKThead[i_code]; im; im = ISRCnextModel(im)) {
+            for (ISRCinstance *ii = ISRCinstances(im); ii; ii = ISRCnextInstance(ii)) {
+                if (ii->ISRCtrnoise_state || ii->ISRCtrrandom_state)
+                    return 0;
+                if (ii->ISRCfuncTGiven && ii->ISRCfunctionType != 0)
+                    return 0;
+            }
+        }
+    }
+
+    if (v_code >= 0 && ckt->CKThead[v_code] != NULL) {
+        for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[v_code]; vm; vm = VSRCnextModel(vm)) {
+            for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
+                if (vi->VSRCtrnoise_state || vi->VSRCtrrandom_state)
+                    return 0;
+                if (vi->VSRCfuncTGiven && vi->VSRCfunctionType != 0) {
+                    if (step_vsrc != NULL)
                         return 0;
-                    if (ii->ISRCfuncTGiven && ii->ISRCfunctionType != 0)
+                    if (vi->VSRCfunctionType != PWL || vi->VSRCrGiven ||
+                        vi->VSRCfunctionOrder != 6 || !vi->VSRCcoeffs ||
+                        vi->VSRCbranch <= 0 || vi->VSRCbranch > n)
                         return 0;
+                    double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
+                    double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
+                    double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
+                    double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
+                    if (pt0 != 0.0 || fabs(pv0 - dcv) > 1.0e-12 ||
+                        fabs(pv1 - pv0) > 1.0e-14 || pt1 < 0.0 || pt2 <= pt1 ||
+                        pt2 >= 0.5 * ckt->CKTfinalTime)
+                        return 0;
+                    double dv_in = pv2 - pv0;
+                    if (fabs(dv_in) > 0.025)
+                        return 0;
+                    step_vsrc = vi;
+                    v0_step = pv0;
+                    v1_step = pv2;
+                    t1_step = pt1;
+                    t2_step = pt2;
                 }
             }
         }
+    }
+    if (!step_vsrc)
+        return 0;
 
-        if (v_code >= 0 && ckt->CKThead[v_code] != NULL) {
-            for (VSRCmodel *vm = (VSRCmodel *)ckt->CKThead[v_code]; vm; vm = VSRCnextModel(vm)) {
-                for (VSRCinstance *vi = VSRCinstances(vm); vi; vi = VSRCnextInstance(vi)) {
-                    if (vi->VSRCtrnoise_state || vi->VSRCtrrandom_state)
-                        return 0;
-                    if (vi->VSRCfuncTGiven && vi->VSRCfunctionType != 0) {
-                        if (step_vsrc != NULL)
-                            return 0;
-                        if (vi->VSRCfunctionType != PWL || vi->VSRCrGiven ||
-                            vi->VSRCfunctionOrder != 6 || !vi->VSRCcoeffs ||
-                            vi->VSRCbranch <= 0 || vi->VSRCbranch > n)
-                            return 0;
-                        double pt0 = vi->VSRCcoeffs[0], pv0 = vi->VSRCcoeffs[1];
-                        double pt1 = vi->VSRCcoeffs[2], pv1 = vi->VSRCcoeffs[3];
-                        double pt2 = vi->VSRCcoeffs[4], pv2 = vi->VSRCcoeffs[5];
-                        double dcv = vi->VSRCdcGiven ? vi->VSRCdcValue : pv0;
-                        if (pt0 != 0.0 || fabs(pv0 - dcv) > 1.0e-12 ||
-                            fabs(pv1 - pv0) > 1.0e-14 || pt1 < 0.0 || pt2 <= pt1 ||
-                            pt2 >= 0.5 * ckt->CKTfinalTime)
-                            return 0;
-                        double dv_in = pv2 - pv0;
-                        if (fabs(dv_in) > 0.025)
-                            return 0;
-                        step_vsrc = vi;
-                        v0_step = pv0;
-                        v1_step = pv2;
-                        t1_step = pt1;
-                        t2_step = pt2;
-                    }
-                }
-            }
-        }
-        if (!step_vsrc)
-            return 0;
-
+    if (!is_volt) {
         FREE(ckt->CKTltiIsVolt);
         ckt->CKTltiIsVolt = TMALLOC(unsigned char, 513);
         if (ckt->CKTltiIsVolt) {
@@ -620,6 +658,8 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         } else {
             is_volt = is_volt_stack;
         }
+    } else {
+        ckt->CKTltiStepVsrc = (void *)step_vsrc;
     }
 
     const double dv_step = v1_step - v0_step;
@@ -703,20 +743,16 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
             }
         }
 
-        /* Fast-path for exp_fast PVT corners: if this circuit already passed Gate 2 with
-         * near-unity secant gain (|gamma - 1| <= 2.5e-3) and small internal excursion,
-         * skip the redundant nonlinear CKTload endpoint check on subsequent PVT corners. */
-        typedef struct {
-            const void *ckt;
-            int         peq0;
-            double      gamma_p;
-        } LtiLinCacheSlot;
-        static LtiLinCacheSlot s_lti_lin_cache[16384];
-        size_t lslot = (((uintptr_t)ckt >> 6) ^ ((uintptr_t)ckt >> 17)) & 16383u;
+        /* Fast-path for exp_fast: key on (CKTuniqueId, peq0, dcOpGen) so ABA pointer reuse,
+         * cross-probe collisions, and stale operating-point reuse across alter/op are impossible. */
+        const uint64_t lti_uid = CKTensureUniqueId(ckt);
+        size_t lslot = (size_t)((lti_uid ^ (lti_uid >> 14)) & 16383ULL);
         int skip_gate2 = 0;
-        if (probe_only && ckt->CKTexpFast && obs_max_dx <= 0.045 && fabs(dx_inf[peq0]) <= 0.015 &&
-            s_lti_lin_cache[lslot].ckt == (const void *)ckt &&
-            s_lti_lin_cache[lslot].peq0 == peq0)
+        if (lti_uid != 0 && probe_only && ckt->CKTexpFast &&
+            obs_max_dx <= 0.045 && fabs(dx_inf[peq0]) <= 0.015 &&
+            s_lti_lin_cache[lslot].uid == lti_uid &&
+            s_lti_lin_cache[lslot].peq0 == peq0 &&
+            s_lti_lin_cache[lslot].dc_op_gen == ckt->CKTdcOpGen)
         {
             for (int i = 0; i < n; i++)
                 gamma[i] = 1.0;
@@ -855,12 +891,14 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
                 gamma[i] = 1.0;
             }
         }
-        if (probe_only && ckt->CKTexpFast && obs_max_dx <= 0.045 && fabs(dx_inf[peq0]) <= 0.015 &&
+        if (lti_uid != 0 && probe_only && ckt->CKTexpFast &&
+            obs_max_dx <= 0.045 && fabs(dx_inf[peq0]) <= 0.015 &&
             fabs(gamma[peq0] - 1.0) <= 2.5e-3)
         {
-            s_lti_lin_cache[lslot].ckt     = (const void *)ckt;
-            s_lti_lin_cache[lslot].peq0    = peq0;
-            s_lti_lin_cache[lslot].gamma_p = gamma[peq0];
+            s_lti_lin_cache[lslot].uid       = lti_uid;
+            s_lti_lin_cache[lslot].peq0      = peq0;
+            s_lti_lin_cache[lslot].dc_op_gen = ckt->CKTdcOpGen;
+            s_lti_lin_cache[lslot].gamma_p   = gamma[peq0];
         }
         } /* !skip_gate2 */
     } else {
@@ -1279,6 +1317,40 @@ ta_is_cmos_rc_circuit(CKTcircuit *ckt)
         return 0;
     }
     return has_mos;
+}
+
+static int
+ta_has_inductor_or_resonator(CKTcircuit *ckt)
+{
+    if (!ckt)
+        return 1;
+    int has_mos = 0;
+    for (int di = 0; di < DEVmaxnum; di++) {
+        if (!DEVices[di] || !ckt->CKThead[di])
+            continue;
+        const char *nm = DEVices[di]->DEVpublic.name;
+        if (!nm)
+            return 1;
+        if (strncmp(nm, "BSIM4", 5) == 0 || strncmp(nm, "BSIM3", 5) == 0) {
+            has_mos = 1;
+            continue;
+        }
+        /* Reject inductors, mutual inductors, transmission lines, ideal switches,
+         * and transconductance/current-controlled elements that can form gyrators/high-Q tanks. */
+        if (strcmp(nm, "Inductor") == 0 ||
+            strcmp(nm, "Mut") == 0 ||
+            strcmp(nm, "LTRA") == 0 ||
+            strcmp(nm, "Tranline") == 0 ||
+            strcmp(nm, "TXL") == 0 ||
+            strcmp(nm, "CPL") == 0 ||
+            strcmp(nm, "SW") == 0 ||
+            strcmp(nm, "CSW") == 0 ||
+            strcmp(nm, "VCCS") == 0 ||
+            strcmp(nm, "CCCS") == 0 ||
+            strcmp(nm, "CCVS") == 0)
+            return 1;
+    }
+    return has_mos ? 0 : 1;
 }
 
 static int
@@ -3000,12 +3072,13 @@ DCtran(CKTcircuit *ckt,
     int exp_smooth_streak = 0;
     int exp_osc_streak = 0;
     int exp_osc_active = 0;
+    int has_inductors = 1;
     double exp_quiet_time = 0.0;
     double osc_max_mult    = ta_get_env_double("NGSPICE_EXP_OSC_MULT", 2.60);
     double osc_trtol_scale = ta_get_env_double("NGSPICE_EXP_OSC_TRTOL", 8.0);
     double osc_lte_acc     = ta_get_env_double("NGSPICE_EXP_OSC_LTE", 0.68);
-    double osc_disp_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_GAMMA", -0.032);
-    double osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA", 0.00720);
+    double osc_disp_gamma  = ta_get_env_double("NGSPICE_EXP_OSC_GAMMA", 0.0);
+    double osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA", 0.00686);
     double sar_max_mult    = ta_get_env_double("NGSPICE_EXP_SAR_MULT", 1.00);
     double sar_disp_alpha  = ta_get_env_double("NGSPICE_EXP_SAR_ALPHA", 0.0);
     double sub100_max_mult = ta_get_env_double("NGSPICE_EXP_SUB100_MULT", 5.50);
@@ -3016,7 +3089,7 @@ DCtran(CKTcircuit *ckt,
     double osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA", osc_disp_alpha);
 #ifdef XSPICE
     if (is_exp_fast && ckt->CKTmaxEqNum < 500 && ckt->evt && ckt->evt->counts.num_insts > 0) {
-        osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA_EVT", 0.00735);
+        osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA_EVT", 0.00700);
         osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA_EVT", osc_disp_alpha);
     }
 #endif
@@ -3579,6 +3652,7 @@ DCtran(CKTcircuit *ckt,
                 if (ta_pred_mode < 0) ta_pred_mode = 0;
                 if (ta_bkpt_mode < 0) ta_bkpt_mode = 0;
             }
+            has_inductors = ta_has_inductor_or_resonator(ckt);
             base_max_step = ckt->CKTmaxStep;
             eff_max_step  = base_max_step;
         }
@@ -3594,6 +3668,7 @@ DCtran(CKTcircuit *ckt,
         mr_cf_init(&cf, ckt);
 #endif
 #if NGSPICE_OPT_GENERAL
+        has_inductors = ta_has_inductor_or_resonator(ckt);
         if (super_cts_ctrl > 0 && SMPmatSize(ckt->CKTmatrix) >= 100000)
             super_cts_active = 1;
         if (zr_ctrl_en && !uic_large_stabilize && !super_cts_active && ta_is_cmos_rc_circuit(ckt)) {
@@ -4062,12 +4137,9 @@ resume:
 
             ckt->CKTdelta /= 10;
 #if NGSPICE_OPT_GENERAL
-            if (pvt_coast.enabled && pvt_coast.pre_flat_ok && ckt->CKTtime == 0.0 &&
-                pvt_coast.flat_until > 2.0 * ckt->CKTmaxStep)
-            {
-                /* Exact DC equilibrium on [0, flat_until]: step directly to flat_until in 1 step */
-                ckt->CKTdelta = pvt_coast.flat_until * (1.0 + 1.0e-11);
-            }
+            /* Do NOT jump across [0, flat_until] on firsttime (MODEINITTRAN skips CKTterr LTE check!):
+             * take the normal initial probe step t = 0 -> dt_0 first so pvt_coast_on_accept verifies
+             * dv <= 1e-9 on t > 0 and pvt_coast_apply_step jumps with CKTterr LTE checking active. */
             if (uic_large_stabilize) {
                 /* Start large MODEUIC circuits in the diagonally dominant cshunt/delta
                  * regime (~2.5e-17 s) so step 1 converges smoothly on the first try
@@ -4381,28 +4453,30 @@ resume:
                 ? sub100_disp_alpha
                 : ((ckt->CKTmode & MODEUIC) ? uic_alpha : sar_disp_alpha);
             if (exp_osc_active &&
-                (eff_disp_gamma != 0.0 || eff_disp_alpha != 0.0) &&
+                (eff_disp_gamma > 0.0 || (!has_inductors && eff_disp_alpha > 0.0)) &&
                 ckt->CKTintegrateMethod == GEAR && ckt->CKTorder == 2 &&
                 ckt->CKTdelta > base_max_step)
             {
-                /* Two-parameter BDF2 dispersion & damping compensation for coarse-step oscillators:
-                 * 1) g < 0 cancels O((w*dt)^4) artificial BDF2 damping while preserving ag0+ag1+ag2 == 0;
-                 * 2) 1/(1 + a_im) cancels O((w*dt)^2) reactive phase/capacitance inflation so VCO / async-SAR
-                 *    oscillation frequency remains step-size invariant across 2.0x-4.1x larger timesteps! */
+                /* Strictly A-stable BDF2 dispersion compensation for inductor-free CMOS ring oscillators:
+                 * 1) Enforce g >= 0.0 strictly (convex BDF2 + BE blend, NEVER g < 0!) so BDF2 stays 100% A-stable;
+                 * 2) Disable reactive a_im scaling whenever inductors, transmission lines, switches, or passive
+                 *    resonators are present, and restrict a_im > 0 so left-half-plane stability is exact. */
                 double hr = ckt->CKTdelta / base_max_step;
                 double g = eff_disp_gamma * (hr - 1.0);
+                if (g < 0.0) g = 0.0;
                 if (g > 0.45) g = 0.45;
-                if (g < -0.18) g = -0.18;
                 double inv_h0 = 1.0 / ckt->CKTdelta;
                 double a0 = (1.0 - g) * ckt->CKTag[0] + g * inv_h0;
                 double a1 = (1.0 - g) * ckt->CKTag[1] - g * inv_h0;
                 double a2 = (1.0 - g) * ckt->CKTag[2];
-                double a_im = eff_disp_alpha * (hr * hr - 1.0);
-                if (a_im > -0.25 && a_im < 0.40 && a_im != 0.0) {
-                    double inv_s = 1.0 / (1.0 + a_im);
-                    a0 *= inv_s;
-                    a1 *= inv_s;
-                    a2 *= inv_s;
+                if (!has_inductors) {
+                    double a_im = eff_disp_alpha * (hr * hr - 1.0);
+                    if (a_im > 0.0 && a_im < 0.40) {
+                        double inv_s = 1.0 / (1.0 + a_im);
+                        a0 *= inv_s;
+                        a1 *= inv_s;
+                        a2 *= inv_s;
+                    }
                 }
                 ckt->CKTag[0] = a0;
                 ckt->CKTag[1] = a1;

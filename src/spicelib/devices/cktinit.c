@@ -30,6 +30,9 @@ CKTinit(CKTcircuit **ckt)		/* new circuit to create */
     *ckt = sckt;
     if (sckt == NULL)
         return(E_NOMEM);
+#if NGSPICE_OPT_GENERAL
+    sckt->CKTuniqueId = CKTnextUniqueId();
+#endif
 
     /* dynamically allocate the array of model lists */
     sckt->CKThead = TMALLOC(GENmodel *, DEVmaxnum);

@@ -45,7 +45,7 @@ ni_seconds(const CKTcircuit *ckt)
 #if defined(KLU) && NGSPICE_OPT_GENERAL
 static double *s_super_lu_x = NULL;
 static int s_super_lu_cap = 0;
-static const CKTcircuit *s_super_lu_ckt = NULL;
+static uint64_t s_super_lu_uid = 0;
 static int s_super_lu_nmax = 0;
 static int s_super_lu_valid = 0;
 
@@ -137,17 +137,17 @@ ni_save_super_lu_x(const CKTcircuit *ckt)
     {
         memcpy(dst, src, (size_t)nmax * sizeof(double));
     }
-    s_super_lu_ckt = ckt;
+    s_super_lu_uid = ckt->CKTuniqueId;
     s_super_lu_nmax = nmax;
-    s_super_lu_valid = 1;
+    s_super_lu_valid = (s_super_lu_uid != 0) ? 1 : 0;
 }
 
 static double
 ni_max_drift_from_lu(const CKTcircuit *ckt)
 {
     int nmax = ckt->CKTmaxEqNum;
-    if (!s_super_lu_valid || s_super_lu_ckt != ckt || s_super_lu_nmax != nmax ||
-        !s_super_lu_x || !ckt->CKTrhsOld || nmax <= 1)
+    if (!s_super_lu_valid || ckt->CKTuniqueId == 0 || s_super_lu_uid != ckt->CKTuniqueId ||
+        s_super_lu_nmax != nmax || !s_super_lu_x || !ckt->CKTrhsOld || nmax <= 1)
     {
         return 0.0;
     }
@@ -296,6 +296,177 @@ ni_chord_volt_dx_norm(const CKTcircuit *ckt, double raw_dx_norm)
     }
     return mx;
 }
+
+/*
+ * Verify true KCL/KVL residual ||F(X_k)|| <= tol before accepting any non-contracting
+ * small-dx Chord step (ANA-H1), preventing false convergence when J_frozen is much stiffer
+ * than the true tangent Jacobian (where ||dx|| is small only because J_frozen is huge).
+ */
+static int
+ni_chord_kcl_residual_ok(const CKTcircuit *ckt, int is_rhs_only)
+{
+    if (!ckt || !ckt->CKTmatrix || !ckt->CKTmatrix->CKTkluMODE || !ckt->CKTmatrix->SMPkluMatrix)
+        return 0;
+    const KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
+    const unsigned int n = km->KLUmatrixN;
+    const int nmax = ckt->CKTmaxEqNum;
+    if (n == 0 || nmax <= 1 || !ckt->CKTrhs || !ckt->CKTrhsOld ||
+        !km->KLUmatrixAp || !km->KLUmatrixAi || !km->KLUmatrixAx ||
+        !km->KLUmatrixNodeCollapsingNewToOld)
+        return 0;
+    const unsigned char * restrict isVolt =
+        (ckt->CKTnodeIsVolt && ckt->CKTnodeIsVoltSize >= nmax - 1) ? ckt->CKTnodeIsVolt : NULL;
+    const double i_abstol = ckt->CKTabstol;
+    const double v_abstol = ckt->CKTvoltTol;
+    const double reltol   = ckt->CKTreltol;
+    const double gmin     = ckt->CKTdiagGmin;
+    const unsigned int * restrict map = km->KLUmatrixNodeCollapsingNewToOld;
+    const int * restrict Ap = km->KLUmatrixAp;
+    const int * restrict Ai = km->KLUmatrixAi;
+    const double * restrict Ax = km->KLUmatrixAx;
+    const double * restrict xold = ckt->CKTrhsOld;
+
+    if (is_rhs_only) {
+        /* In Pre-Load RHS-Only mode, Ax still holds J_frozen; bound max voltage drift from X_lu
+         * to <= 35 mV so no MOSFET/junction conductance can drop sharply vs J_frozen. */
+        if (ni_max_ckt_drift_from_lu(ckt) > 0.035)
+            return 0;
+        const double * restrict mf = ckt->CKTrhs;
+        if (km->KLUmatrixIdentityMap == 1 && (int)n == nmax - 1) {
+            for (unsigned int j = 0; j < n; j++) {
+                int idx = (int)j + 1;
+                double r = fabs(mf[idx]);
+                if (isVolt && !isVolt[idx]) {
+                    if (!(r <= v_abstol))
+                        return 0;
+                    continue;
+                }
+                double diag_g = fabs(gmin);
+                int p0 = Ap[j], p1 = Ap[j + 1];
+                for (int p = p0; p < p1; p++) {
+                    if (Ai[p] == (int)j) {
+                        diag_g += fabs(Ax[p]);
+                        break;
+                    }
+                }
+                double v_tol = reltol * fabs(xold[idx]) + v_abstol;
+                double lim = 0.25 * diag_g * v_tol + i_abstol;
+                if (!(r <= lim))
+                    return 0;
+            }
+            return 1;
+        }
+        for (unsigned int j = 0; j < n; j++) {
+            unsigned int idx = map[j + 1];
+            if (idx == 0 || (int)idx >= nmax)
+                continue;
+            double r = fabs(mf[idx]);
+            if (isVolt && !isVolt[idx]) {
+                if (!(r <= v_abstol))
+                    return 0;
+                continue;
+            }
+            double diag_g = fabs(gmin);
+            int p0 = Ap[j], p1 = Ap[j + 1];
+            for (int p = p0; p < p1; p++) {
+                if (Ai[p] == (int)j) {
+                    diag_g += fabs(Ax[p]);
+                    break;
+                }
+            }
+            double v_tol = reltol * fabs(xold[idx]) + v_abstol;
+            double lim = 0.25 * diag_g * v_tol + i_abstol;
+            if (!(r <= lim))
+                return 0;
+        }
+        return 1;
+    }
+
+    if (!ckt->CKTrhsSpare)
+        return 0;
+
+    const double * restrict rhs = ckt->CKTrhs;
+    double * restrict res = ckt->CKTrhsSpare;
+
+    if (km->KLUmatrixIdentityMap == 1 && (int)n == nmax - 1) {
+        for (unsigned int i = 0; i < n; i++)
+            res[i] = rhs[i + 1];
+        for (unsigned int j = 0; j < n; j++) {
+            double xj = xold[j + 1];
+            if (xj == 0.0)
+                continue;
+            if (gmin != 0.0)
+                res[j] -= gmin * xj;
+            int p0 = Ap[j], p1 = Ap[j + 1];
+            for (int p = p0; p < p1; p++)
+                res[Ai[p]] -= Ax[p] * xj;
+        }
+        for (unsigned int j = 0; j < n; j++) {
+            int idx = (int)j + 1;
+            double r = fabs(res[j]);
+            if (isVolt && !isVolt[idx]) {
+                if (!(r <= v_abstol))
+                    return 0;
+                continue;
+            }
+            /* Ax holds the exact freshly-loaded tangent Jacobian J_true(X_k): if J_frozen was
+             * 100x too stiff (e.g. opened switch/cutoff FET), diag_g reflects the true small J_true! */
+            double diag_g = fabs(gmin);
+            int p0 = Ap[j], p1 = Ap[j + 1];
+            for (int p = p0; p < p1; p++) {
+                if (Ai[p] == (int)j) {
+                    diag_g += fabs(Ax[p]);
+                    break;
+                }
+            }
+            double v_tol = reltol * fabs(xold[idx]) + v_abstol;
+            double lim = 0.25 * diag_g * v_tol + i_abstol;
+            if (!(r <= lim))
+                return 0;
+        }
+        return 1;
+    }
+
+    for (unsigned int i = 0; i < n; i++) {
+        unsigned int idx = map[i + 1];
+        res[i] = (idx > 0 && (int)idx < nmax) ? rhs[idx] : 0.0;
+    }
+    for (unsigned int j = 0; j < n; j++) {
+        unsigned int idx_j = map[j + 1];
+        double xj = (idx_j > 0 && (int)idx_j < nmax) ? xold[idx_j] : 0.0;
+        if (xj == 0.0)
+            continue;
+        if (gmin != 0.0)
+            res[j] -= gmin * xj;
+        int p0 = Ap[j], p1 = Ap[j + 1];
+        for (int p = p0; p < p1; p++)
+            res[Ai[p]] -= Ax[p] * xj;
+    }
+    for (unsigned int j = 0; j < n; j++) {
+        unsigned int idx = map[j + 1];
+        if (idx == 0 || (int)idx >= nmax)
+            continue;
+        double r = fabs(res[j]);
+        if (isVolt && !isVolt[idx]) {
+            if (!(r <= v_abstol))
+                return 0;
+            continue;
+        }
+        double diag_g = fabs(gmin);
+        int p0 = Ap[j], p1 = Ap[j + 1];
+        for (int p = p0; p < p1; p++) {
+            if (Ai[p] == (int)j) {
+                diag_g += fabs(Ax[p]);
+                break;
+            }
+        }
+        double v_tol = reltol * fabs(xold[idx]) + v_abstol;
+        double lim = 0.25 * diag_g * v_tol + i_abstol;
+        if (!(r <= lim))
+            return 0;
+    }
+    return 1;
+}
 #endif
 
 /* NIiter() - return value is non-zero for convergence failure */
@@ -317,7 +488,8 @@ NIiter(CKTcircuit *ckt, int maxIter)
     int step_chord_rejects = 0;
     int noncon_chord_streak = 0;
     int reorders_this_step = 0;
-    static const CKTcircuit *s_last_reord_ckt = NULL;
+    const uint64_t ckt_uid = CKTensureUniqueId(ckt);
+    static uint64_t s_last_reord_uid = 0;
     static double s_last_reord_ag0 = 0.0;
     static int chord_init = 0, chord_disabled = 0, chord_max_cnt = 10;
     static int ni_trace_mode = 0;
@@ -332,7 +504,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
     static double super_i2_nc_lim = 1.10;
     static double super_drift_lim = 0.50;
     static double super_contract = 0.60;
-    static double super_nc_contract = 0.75;
+    static double super_nc_contract = 0.72;
     static double super_prev_dx_lim = 1.20;
     static double super_prev_dx_nc = 8.00;
     static double super_ag0_lo = 0.50;
@@ -382,7 +554,9 @@ NIiter(CKTcircuit *ckt, int maxIter)
         super_i1_nc_dx      = ni_env_double("NGSPICE_SUPER_CHORD_I1_NC_DX", 0.32);
         super_i1_drift_lim  = ni_env_double("NGSPICE_SUPER_CHORD_I1_DRIFT", 0.08);
         super_i2_nc_lim     = ni_env_double("NGSPICE_SUPER_CHORD_I2_NC", 1.10);
-        super_nc_contract   = ni_env_double("NGSPICE_SUPER_CHORD_NC_CONTRACT", 0.75);
+        super_nc_contract   = ni_env_double("NGSPICE_SUPER_CHORD_NC_CONTRACT", 0.72);
+        if (super_contract > 0.72) super_contract = 0.72;
+        if (super_nc_contract > 0.72) super_nc_contract = 0.72;
         super_prev_dx_nc    = ni_env_double("NGSPICE_SUPER_CHORD_PREV_DX_NC", 8.00);
         double ag_r = ni_env_double("NGSPICE_SUPER_CHORD_AG0_RATIO", 2.00);
         if (ag_r > 1.0) {
@@ -620,7 +794,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                             accept = (dx_norm < lim1);
                                         } else if (ckt->CKTnoncon > 0) {
                                             double s_i2_nc = (eff_fast ? 1.40 : super_i2_nc_lim) * v_sc;
-                                            double s_cr_nc = eff_fast ? 0.82 : super_nc_contract;
+                                            double s_cr_nc = super_nc_contract;
                                             accept = (dx_norm < s_i2_nc &&
                                                       (dx_norm <= s_cr_nc * prev_dx_norm ||
                                                        (next_it == 2 && dx_norm < ((eff_fast ? 0.50 : 0.35) * v_sc))));
@@ -628,7 +802,10 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                             double s_i2 = (eff_fast ? 0.42 : super_i2_lim) * v_sc;
                                             double s_cr = eff_fast ? 0.68 : super_contract;
                                             accept = (dx_norm < s_i2 &&
-                                                      (dx_norm <= s_cr * prev_dx_norm || dx_norm <= 2.5e-4 * v_sc));
+                                                      (dx_norm <= s_cr * prev_dx_norm ||
+                                                       (dx_norm <= 2.5e-4 * v_sc &&
+                                                        (dx_norm <= 0.72 * prev_dx_norm ||
+                                                         ni_chord_kcl_residual_ok(ckt, 1)))));
                                         }
                                     } else if (vlsi_pre) {
                                         if (next_it == 1) {
@@ -642,14 +819,20 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                         } else {
                                             double cr = eff_fast ? 0.58 : 0.50;
                                             accept = (dx_norm < ((eff_fast ? 0.32 : 0.24) * v_sc) &&
-                                                      (dx_norm <= cr * prev_dx_norm || dx_norm <= 2.0e-4 * v_sc));
+                                                      (dx_norm <= cr * prev_dx_norm ||
+                                                       (dx_norm <= 2.0e-4 * v_sc &&
+                                                        (dx_norm <= 0.72 * prev_dx_norm ||
+                                                         ni_chord_kcl_residual_ok(ckt, 1)))));
                                         }
                                     } else {
                                         double i1_lim = ckt->CKTtaPredActive ? 0.004 : 0.015;
                                         accept = (next_it == 1)
                                             ? (dx_norm < i1_lim)
                                             : (dx_norm < 0.04 &&
-                                               (dx_norm <= 0.35 * prev_dx_norm || dx_norm <= 5.0e-5));
+                                               (dx_norm <= 0.35 * prev_dx_norm ||
+                                                (dx_norm <= 5.0e-5 &&
+                                                 (dx_norm <= 0.72 * prev_dx_norm ||
+                                                  ni_chord_kcl_residual_ok(ckt, 1)))));
                                     }
                                     if (accept) {
                                         SMPkluChordCommit(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld);
@@ -765,7 +948,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 (ckt->CKTmode & MODETRAN) && super_reord_ag0_drop > 0.0 &&
                 ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
                 ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 100000u &&
-                s_last_reord_ckt == ckt && s_last_reord_ag0 > 0.0 &&
+                ckt_uid != 0 && s_last_reord_uid == ckt_uid && s_last_reord_ag0 > 0.0 &&
                 ckt->CKTag[0] > 0.0 && ckt->CKTag[0] < super_reord_ag0_drop * s_last_reord_ag0)
             {
                 if (ni_trace_mode >= 1) {
@@ -814,7 +997,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
 #if defined(KLU) && NGSPICE_OPT_GENERAL
                 reordered_this_iter = 1;
                 if (ckt->CKTkluMODE && (ckt->CKTmode & MODETRAN)) {
-                    s_last_reord_ckt = ckt;
+                    s_last_reord_uid = ckt_uid;
                     s_last_reord_ag0 = ckt->CKTag[0];
                     ckt->CKTkluLuValid = 1;
                     ckt->CKTkluLuAg0 = ckt->CKTag[0];
@@ -972,7 +1155,10 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                                (iterno == 2 && dx_norm < 0.35)));
                                 } else {
                                     accept = (dx_norm < super_i2_lim &&
-                                              (dx_norm <= super_contract * prev_dx_norm || dx_norm <= 2.5e-4));
+                                              (dx_norm <= super_contract * prev_dx_norm ||
+                                               (dx_norm <= 2.5e-4 &&
+                                                (dx_norm <= 0.72 * prev_dx_norm ||
+                                                 ni_chord_kcl_residual_ok(ckt, 0)))));
                                 }
                             } else if (vlsi_lu) {
                                 double v_sc_v = ni_ckt_vdd_scale(ckt);
@@ -991,13 +1177,20 @@ NIiter(CKTcircuit *ckt, int maxIter)
                                                (iterno == 2 && dx_norm < 0.16 * v_sc_v)));
                                 } else {
                                     accept = (dx_norm < 0.28 * v_sc_v &&
-                                              (dx_norm <= 0.56 * prev_dx_norm || dx_norm <= 1.5e-4 * v_sc_v));
+                                              (dx_norm <= 0.56 * prev_dx_norm ||
+                                               (dx_norm <= 1.5e-4 * v_sc_v &&
+                                                (dx_norm <= 0.72 * prev_dx_norm ||
+                                                 ni_chord_kcl_residual_ok(ckt, 0)))));
                                 }
                             } else {
                                 double i1_lim = ckt->CKTtaPredActive ? 0.004 : 0.015;
                                 accept = (iterno == 1)
                                     ? (dx_norm < i1_lim)
-                                    : (dx_norm < 0.04 && (dx_norm <= 0.35 * prev_dx_norm || dx_norm <= 5.0e-5));
+                                    : (dx_norm < 0.04 &&
+                                       (dx_norm <= 0.35 * prev_dx_norm ||
+                                        (dx_norm <= 5.0e-5 &&
+                                         (dx_norm <= 0.72 * prev_dx_norm ||
+                                          ni_chord_kcl_residual_ok(ckt, 0)))));
                             }
                             if (accept) {
                                 SMPkluChordCommit(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld);
@@ -1038,7 +1231,11 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     if (SMPkluChordSolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld,
                                          ckt->CKTdiagGmin, &dx_norm))
                     {
-                        if (dx_norm < 0.02 && (dx_norm <= 0.30 * prev_dx_norm || dx_norm <= 2.0e-5)) {
+                        if (dx_norm < 0.02 &&
+                            (dx_norm <= 0.30 * prev_dx_norm ||
+                             (dx_norm <= 2.0e-5 &&
+                              (dx_norm <= 0.72 * prev_dx_norm || ni_chord_kcl_residual_ok(ckt, 0)))))
+                        {
                             SMPkluChordCommit(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld);
                             ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
                             ckt->CKTkluChordCount++;
@@ -1107,7 +1304,7 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     ckt->CKTniState &= ~NISHOULDREORDER;
                     reordered_this_iter = 1;
                     if (ckt->CKTmode & MODETRAN) {
-                        s_last_reord_ckt = ckt;
+                        s_last_reord_uid = ckt_uid;
                         s_last_reord_ag0 = ckt->CKTag[0];
                     }
 #endif
@@ -1320,10 +1517,10 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 static int allow_rclamp = -1;
                 if (allow_rclamp < 0)
                     allow_rclamp = (getenv("NGSPICE_NO_RAIL_CLAMP") == NULL) ? 1 : 0;
-                if (allow_rclamp && !used_chord && (ckt->CKTmode & MODETRAN) &&
+                if (ckt->CKTexpFast && allow_rclamp && !used_chord && (ckt->CKTmode & MODETRAN) &&
                     !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX)) &&
                     ((ckt->CKTmode & MODEUIC) || ckt->CKTmaxStep <= 1.0e-9) &&
-                    iterno <= ((ckt->CKTexpFast && (ckt->CKTmode & MODEUIC)) ? 32 : 8) && ckt->CKTmaxEqNum < 100000 &&
+                    iterno <= ((ckt->CKTmode & MODEUIC) ? 32 : 8) && ckt->CKTmaxEqNum < 100000 &&
                     g_exp_rail_ckt == (const void *)ckt &&
                     g_exp_rail_flags != NULL && g_exp_rail_vdd >= 1.2)
                 {

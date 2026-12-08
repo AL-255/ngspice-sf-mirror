@@ -112,6 +112,35 @@ typedef struct {
 
 static AcFastWorkspace g_ac_ws;
 
+#if NGSPICE_OPT_GENERAL
+typedef struct {
+    uint64_t uid;
+    int      nfreqs;
+    int      probe_eq;
+    int      peak_idx;
+    int      knee_idx;
+    int      peak_is_dc;
+} AcPvtPeakSlot;
+
+#if NGSPICE_OPT_ZEN4
+static AcPvtPeakSlot s_ac_pvt_cache[16384];
+#endif
+
+void
+ACan_invalidate_ckt_caches(uint64_t uid)
+{
+#if NGSPICE_OPT_ZEN4
+    if (uid == 0)
+        return;
+    size_t ac_slot = (size_t)((uid ^ (uid >> 14)) & 16383ULL);
+    if (s_ac_pvt_cache[ac_slot].uid == uid)
+        s_ac_pvt_cache[ac_slot].uid = 0;
+#else
+    NG_IGNORE(uid);
+#endif
+}
+#endif
+
 static void *
 ac_aligned_realloc64(void *old_ptr, size_t bytes)
 {
@@ -984,22 +1013,17 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         return 0;
 
     /* PVT-guided 1-batch8 FP64 fast-path for exp_fast corners 1..15:
-     * Corner 0 records the exact peak frequency index; subsequent PVT corners of the same
-     * circuit bracket that peak with a single 8-lane (1-ZMM) FP64 batch (lane 0 = exact f[0]),
-     * cutting AC solve work by 2-4x while preserving full FP64 accuracy! */
-    typedef struct {
-        const void *ckt;
-        int         nfreqs;
-        int         peak_idx;
-        int         knee_idx;
-        int         peak_is_dc;
-    } AcPvtPeakSlot;
-    static AcPvtPeakSlot s_ac_pvt_cache[16384];
-    const size_t ac_slot = (((uintptr_t)ckt >> 6) ^ ((uintptr_t)ckt >> 17)) & 16383u;
+     * Keyed on (CKTuniqueId, nfreqs, CKTprobeEq) and invalidated on CKTdestroy so ABA pointer
+     * reuse and cross-probe collisions are impossible. Guards both boundaries and inter-probe
+     * phase/slope/curvature so any uncaptured pole or shifted peak falls back cleanly to coarse-fine. */
+    const uint64_t ac_uid = CKTensureUniqueId(ckt);
+    const int ac_probe_eq = ckt->CKTprobeEq;
+    const size_t ac_slot = (size_t)((ac_uid ^ (ac_uid >> 14)) & 16383ULL);
     const int is_exp_fast_ac_entry = ckt->CKTexpFast;
-    if (is_exp_fast_ac_entry && start_f == 0 &&
-        s_ac_pvt_cache[ac_slot].ckt == (const void *)ckt &&
-        s_ac_pvt_cache[ac_slot].nfreqs == nfreqs)
+    if (is_exp_fast_ac_entry && ac_uid != 0 && start_f == 0 &&
+        s_ac_pvt_cache[ac_slot].uid == ac_uid &&
+        s_ac_pvt_cache[ac_slot].nfreqs == nfreqs &&
+        s_ac_pvt_cache[ac_slot].probe_eq == ac_probe_eq)
     {
         int pidx = s_ac_pvt_cache[ac_slot].peak_idx;
         int kidx = s_ac_pvt_cache[ac_slot].knee_idx;
@@ -1035,21 +1059,42 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         if (ac_solve_batch8_avx512(Sym, Num, G, C, w8, probe_q_idx, ckt, 1, 8, m8, r8, i8)) {
             if (is_dc) {
                 int still_dc = 1;
-                for (int k = 1; k < 8; k++) {
+                /* Guard left gap (0, idx8[1]) and right boundary idx8[7] for >40-bin shifted knees/peaks */
+                if (idx8[1] > 1) {
+                    double dot01 = r8[0] * r8[1] + i8[0] * i8[1];
+                    if (m8[1] < 0.70 * m8[0] || dot01 < 0.58 * m8[0] * m8[1])
+                        still_dc = 0;
+                }
+                if (still_dc && idx8[7] < nfreqs - 1 && m8[7] > 0.88 * m8[0]) {
+                    /* Knee shifted >40 bins higher than Corner 0: peaking region lies above idx8[7] */
+                    still_dc = 0;
+                }
+                if (still_dc && m8[7] > 0.99 * m8[6] && m8[7] > 0.15 * m8[0] && idx8[7] > idx8[6]) {
+                    /* Flattening/rising tail at upper probe boundary indicates uncaptured zero/resonance */
+                    still_dc = 0;
+                }
+                for (int k = 1; still_dc && k < 8; k++) {
                     if (m8[k] > 0.999 * m8[0]) {
                         still_dc = 0;
                         break;
                     }
-                    if (k > 1 && m8[k] > 1.003 * m8[k - 1] && m8[k] > 0.25 * m8[0]) {
+                    if (k > 1 && m8[k] > 1.002 * m8[k - 1] && m8[k] > 0.15 * m8[0]) {
                         still_dc = 0;
                         break;
                     }
                     if (k > 1) {
                         double dot = r8[k - 1] * r8[k] + i8[k - 1] * i8[k];
-                        if (dot < 0.35 * m8[k - 1] * m8[k] && m8[k] > 0.25 * m8[0] && m8[k] >= 0.22 * m8[k - 1]) {
+                        if (dot < 0.45 * m8[k - 1] * m8[k] && m8[k] > 0.22 * m8[0] && m8[k] >= 0.20 * m8[k - 1]) {
                             still_dc = 0;
                             break;
                         }
+                    }
+                    if (k >= 2 && k <= 6 && m8[k - 1] > 0.0 &&
+                        m8[k] * m8[k] > 1.40 * m8[k - 1] * m8[k + 1] && m8[k] > 0.40 * m8[0])
+                    {
+                        /* Sharp positive log-curvature corner where an inter-probe conjugate peak can hide */
+                        still_dc = 0;
+                        break;
                     }
                 }
                 if (still_dc) {
@@ -1063,11 +1108,23 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                     if (m8[k] > bm) { bm = m8[k]; bj = k; }
                 }
                 if (bm <= m8[0]) {
-                    /* Corner shifted from slight peak to DC-peaked: accept if no sharp phase flip */
+                    /* Corner shifted from slight peak to DC-peaked: require captured passband, rolloff,
+                     * monotonic decay, and no sharp phase rotation across all 8 probes. */
                     int dc_clean = 1;
-                    for (int k = 2; k < 8; k++) {
+                    if (idx8[1] > 1) {
+                        double dot01 = r8[0] * r8[1] + i8[0] * i8[1];
+                        if (m8[1] < 0.70 * m8[0] || dot01 < 0.58 * m8[0] * m8[1])
+                            dc_clean = 0;
+                    }
+                    if (dc_clean && idx8[7] < nfreqs - 1 && m8[7] > 0.88 * m8[0])
+                        dc_clean = 0;
+                    for (int k = 2; dc_clean && k < 8; k++) {
+                        if (m8[k] > 1.002 * m8[k - 1] && m8[k] > 0.15 * m8[0]) {
+                            dc_clean = 0;
+                            break;
+                        }
                         double dot = r8[k - 1] * r8[k] + i8[k - 1] * i8[k];
-                        if (dot < 0.35 * m8[k - 1] * m8[k] && m8[k] > 0.25 * m8[0] && m8[k] >= 0.22 * m8[k - 1]) {
+                        if (dot < 0.45 * m8[k - 1] * m8[k] && m8[k] > 0.22 * m8[0] && m8[k] >= 0.20 * m8[k - 1]) {
                             dc_clean = 0;
                             break;
                         }
@@ -1076,7 +1133,10 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                         ckt->CKTomega = 2.0 * M_PI * g_ac_ws.freqs[nfreqs - 1];
                         return 1;
                     }
-                } else if (bj >= 2 && bj <= 6) {
+                } else if (bj >= 2 && bj <= 6 &&
+                           !(idx8[7] < nfreqs - 1 && idx8[7] > idx8[6] && m8[7] > m8[6]) &&
+                           !(idx8[1] > 1 && idx8[2] > idx8[1] && m8[1] > m8[2] && m8[1] > 1.002 * m8[0]))
+                {
                     double ml = m8[bj - 1], mc = m8[bj], mr = m8[bj + 1];
                     double denom = 2.0 * mc - ml - mr;
                     double m_parab = mc;
@@ -1084,7 +1144,10 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                         double dm = mr - ml;
                         m_parab = mc + 0.125 * (dm * dm) / denom;
                     }
-                    if (ml >= 0.90 * mc && mr >= 0.90 * mc && m_parab <= 1.008 * mc) {
+                    double dot_lr = r8[bj - 1] * r8[bj + 1] + i8[bj - 1] * i8[bj + 1];
+                    if (ml >= 0.90 * mc && mr >= 0.90 * mc && m_parab <= 1.008 * mc &&
+                        dot_lr > 0.30 * ml * mr)
+                    {
                         if (m_parab > ckt->CKTprobeResMax)
                             ckt->CKTprobeResMax = m_parab;
                         ckt->CKTomega = 2.0 * M_PI * g_ac_ws.freqs[nfreqs - 1];
@@ -1343,7 +1406,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         }
     }
 
-    if (is_exp_fast_ac_entry) {
+    if (is_exp_fast_ac_entry && ac_uid != 0) {
         int knee_fi = nfreqs / 2;
         for (int j = 1; j < ncoarse; j++) {
             if (c_mag[j] < 0.92 * c_mag[0]) {
@@ -1351,8 +1414,9 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 break;
             }
         }
-        s_ac_pvt_cache[ac_slot].ckt = (const void *)ckt;
+        s_ac_pvt_cache[ac_slot].uid = ac_uid;
         s_ac_pvt_cache[ac_slot].nfreqs = nfreqs;
+        s_ac_pvt_cache[ac_slot].probe_eq = ac_probe_eq;
         s_ac_pvt_cache[ac_slot].peak_idx = best_fi;
         s_ac_pvt_cache[ac_slot].knee_idx = knee_fi;
         s_ac_pvt_cache[ac_slot].peak_is_dc = (best_fi == 0) ? 1 : 0;

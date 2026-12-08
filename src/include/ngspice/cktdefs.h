@@ -9,6 +9,7 @@
 #include "ngspice/typedefs.h"
 /* ensure config is always included to avoid missmatching type definitions*/
 #include "ngspice/config.h"
+#include <stdint.h>
 
 /* gtri - evt - wbk - 5/20/91 - add event-driven and enhancements data */
 #ifdef XSPICE
@@ -433,8 +434,24 @@ struct CKTcircuit {
     int CKTltiMetaN;
     unsigned char *CKTltiIsVolt;
     void *CKTltiStepVsrc;
+    uint64_t CKTuniqueId;
 #endif
 };
+
+#if NGSPICE_OPT_GENERAL
+extern uint64_t CKTnextUniqueId(void);
+extern void DCtran_invalidate_ckt_caches(uint64_t uid);
+extern void ACan_invalidate_ckt_caches(uint64_t uid);
+static inline uint64_t
+CKTensureUniqueId(CKTcircuit *ckt)
+{
+    if (!ckt)
+        return 0;
+    if (ckt->CKTuniqueId == 0)
+        ckt->CKTuniqueId = CKTnextUniqueId();
+    return ckt->CKTuniqueId;
+}
+#endif
 
 
 /* Now function prottypes */
