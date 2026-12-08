@@ -7,6 +7,9 @@
 
 #include "ngspice/bool.h"
 #include "ngspice/opt_config.h"
+#if NGSPICE_OPT_GENERAL
+#include <stdint.h>
+#endif
 
 struct comm;
 
@@ -49,8 +52,10 @@ struct control {
     int co_peep_teq[6];
     int co_peep_shared_eq;
     double co_peep_tsign[6];
-    const void *co_peep_ckt;
-    const void *co_peep_plot;
+    uint64_t co_peep_ckt_id;
+    uint64_t co_peep_plot_id;
+    uint64_t co_peep_lhs_id[6];
+    uint64_t co_peep_idx_id[6];
     struct dvec *co_peep_lhs_vec[6];
     struct dvec *co_peep_idx_vec[6];
     int co_peep_fixed_idx[6];
@@ -58,9 +63,10 @@ struct control {
     struct control *co_peep_after_destroy;
     struct comm *co_fast_com;
 
-    /* Compiled scalar 'let' & direct-instance 'alter' bytecode cache */
+    /* Compiled scalar 'let' & direct-instance 'alter' bytecode cache (monotonic uint64_t gen IDs) */
     unsigned char co_clet_kind; /* 0=uncompiled, 1=dst=c0*$var+c1, 2=dst=dst+c1, 255=ineligible */
-    const void *co_clet_plot;
+    uint64_t co_clet_plot_id;
+    uint64_t co_clet_dst_id;
     struct dvec *co_clet_dst;
     char co_clet_varname[32];
     double co_clet_c0;
@@ -69,8 +75,11 @@ struct control {
     unsigned char co_calter_kind; /* 0=uncompiled, 1=real_from_vec, 2=pwl6_from_2vecs, 255=ineligible */
     unsigned char co_calter_is_src;
     int co_calter_pid;
-    const void *co_calter_ckt;
-    const void *co_calter_plot;
+    uint64_t co_calter_ckt_id;
+    uint64_t co_calter_plot_id;
+    uint64_t co_calter_inst_id;
+    uint64_t co_calter_vec0_id;
+    uint64_t co_calter_vec1_id;
     void *co_calter_inst;
     struct dvec *co_calter_vec0;
     struct dvec *co_calter_vec1;
@@ -78,6 +87,26 @@ struct control {
     double co_calter_t2;
 #endif
 };
+
+#if NGSPICE_OPT_GENERAL
+extern size_t ng_fe_tracked_dvec_cnt;
+uint64_t ng_fe_obj_register_ckt(const void *ckt);
+void     ng_fe_obj_bump_ckt_topo(const void *ckt);
+void     ng_fe_obj_unregister_ckt(const void *ckt);
+uint64_t ng_fe_obj_get_ckt_id(const void *ckt);
+
+uint64_t ng_fe_obj_register_plot(const void *pl);
+uint64_t ng_fe_obj_ensure_plot_id(const void *pl);
+void     ng_fe_obj_unregister_plot(const void *pl);
+uint64_t ng_fe_obj_get_plot_id(const void *pl);
+
+uint64_t ng_fe_obj_track_dvec(const void *dv);
+void     ng_fe_obj_unregister_dvec(const void *dv);
+uint64_t ng_fe_obj_get_dvec_id(const void *dv);
+
+uint64_t ng_fe_obj_track_inst(uint64_t ckt_id, const void *inst);
+uint64_t ng_fe_obj_get_inst_id(uint64_t ckt_id, const void *inst);
+#endif
 
 enum co_command {
     CO_UNFILLED,

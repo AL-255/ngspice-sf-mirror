@@ -19,6 +19,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #include "com_display.h"
 
 #include "completion.h"
+#include "control.h"
 #include "postcoms.h"
 #include "variable.h"
 #include "parser/complete.h" /* va: throwaway */
@@ -1077,6 +1078,9 @@ static void killplot(struct plot *pl)
         fprintf(cp_err, "Error: can't destroy the constant plot\n");
         return;
     }
+#if NGSPICE_OPT_GENERAL
+    ng_fe_obj_unregister_plot(pl);
+#endif
     /*  pl_dvecs, pl_scale */
     {
         struct dvec *v;
@@ -1139,6 +1143,9 @@ destroy_const_plot(void)
 {
     struct dvec *v, *nv = NULL;
     struct plot *pl = &constantplot;
+#if NGSPICE_OPT_GENERAL
+    ng_fe_obj_unregister_plot(pl);
+#endif
 
     /*  pl_dvecs, pl_scale */
     for (v = pl->pl_dvecs; v; v = nv) {

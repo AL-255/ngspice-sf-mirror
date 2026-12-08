@@ -146,8 +146,27 @@ int EVTop(
                 (firstmode & MODEUIC))
                 return(0);
             if (ckt->evt->data.statistics->op_alternations >=
-                    ckt->evt->limits.max_op_alternations)
-                return(0);
+                    ckt->evt->limits.max_op_alternations) {
+                SPfrontEnd->IFerrorf(ERR_WARNING,
+                    "Too many analog/event-driven solution alternations");
+                err_msg = TMALLOC(char, 10000);
+                output_queue = &(ckt->evt->queue.output);
+                output_table = ckt->evt->info.output_table;
+                port_table = ckt->evt->info.port_table;
+                for (i = 0; i < output_queue->num_changed; i++) {
+                    output_index = output_queue->changed_index[i];
+                    port_index = output_table[output_index]->port_index;
+                    sprintf(err_msg, "\n    Instance: %s\n    Connection: %s\n    Port: %d",
+                            port_table[port_index]->inst_name,
+                            port_table[port_index]->conn_name,
+                            port_table[port_index]->port_num);
+                    ENHreport_conv_prob(ENH_EVENT_NODE,
+                                        port_table[port_index]->node_name,
+                                        err_msg);
+                }
+                FREE(err_msg);
+                return(E_ITERLIM);
+            }
         }
     }
 

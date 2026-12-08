@@ -275,19 +275,6 @@ int EVTiter(
 
     /* Too many passes through loop, report problems and exit with error */
 
-    if (g_mif_info.circuit.anal_type == MIF_DC && ckt->CKTexpFast) {
-        for (i = 0; i < output_queue->num_changed; i++)
-            output_queue->changed[output_queue->changed_index[i]] = MIF_FALSE;
-        output_queue->num_changed = 0;
-        for (i = 0; i < node_queue->num_to_eval; i++)
-            node_queue->to_eval[node_queue->to_eval_index[i]] = MIF_FALSE;
-        node_queue->num_to_eval = 0;
-        for (i = 0; i < inst_queue->num_to_call; i++)
-            inst_queue->to_call[inst_queue->to_call_index[i]] = MIF_FALSE;
-        inst_queue->num_to_call = 0;
-        return(0);
-    }
-
     err_msg = TMALLOC(char, 10000);
     for(i = 0; i < output_queue->num_changed; i++) {
         output_index = output_queue->changed_index[i];

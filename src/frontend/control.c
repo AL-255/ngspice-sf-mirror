@@ -88,6 +88,279 @@ control_ast_needs_deck_copy(const struct control *root)
 }
 extern bool com_let_resolve_fast_lhs(char *lhs, struct dvec **out_vec, bool *out_has_idx, int *out_idx);
 extern bool com_let_fast_line(char *line);
+
+/* ========================================================================== */
+/* FE-C6: Monotonic uint64_t Generation-ID Registry (ABA-Immune Object Keys)  */
+/* ========================================================================== */
+
+#define NG_FE_TOMB ((const void *)(uintptr_t)1)
+
+typedef struct {
+    const void **keys;
+    uint64_t    *ids;
+    uint64_t    *aux; /* optional secondary key (e.g. parent ckt_id for GENinstance*) */
+    size_t       cap;
+    size_t       cnt;
+    size_t       tombs;
+    const void  *mru_key;
+    uint64_t     mru_aux;
+    uint64_t     mru_id;
+} NgFeObjIdMap;
+
+static uint64_t s_fe_next_gen_id = 1;
+size_t ng_fe_tracked_dvec_cnt = 0;
+
+static NgFeObjIdMap s_fe_ckt_map;
+static NgFeObjIdMap s_fe_plot_map;
+static NgFeObjIdMap s_fe_dvec_map;
+static NgFeObjIdMap s_fe_inst_map;
+
+static inline size_t
+ng_fe_ptr_hash(const void *p, uint64_t aux)
+{
+    uint64_t x = ((uint64_t)(uintptr_t)p) ^ (aux * 0x9e3779b97f4a7c15ULL);
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static void
+ng_fe_map_grow(NgFeObjIdMap *m, size_t min_cap)
+{
+    size_t ncap = m->cap ? (m->cap * 2) : 256;
+    if (m->cap && m->cnt * 4 < m->cap)
+        ncap = m->cap; /* compact tombstones in-place at same capacity */
+    while (ncap < min_cap)
+        ncap <<= 1;
+    const void **nk = TMALLOC(const void *, ncap);
+    uint64_t *ni = TMALLOC(uint64_t, ncap);
+    uint64_t *na = TMALLOC(uint64_t, ncap);
+    memset(nk, 0, ncap * sizeof(const void *));
+    memset(ni, 0, ncap * sizeof(uint64_t));
+    memset(na, 0, ncap * sizeof(uint64_t));
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < m->cap; i++) {
+        const void *k = m->keys[i];
+        if (!k || k == NG_FE_TOMB)
+            continue;
+        size_t idx = ng_fe_ptr_hash(k, m->aux[i]) & mask;
+        while (nk[idx])
+            idx = (idx + 1) & mask;
+        nk[idx] = k;
+        ni[idx] = m->ids[i];
+        na[idx] = m->aux[i];
+    }
+    FREE(m->keys);
+    FREE(m->ids);
+    FREE(m->aux);
+    m->keys = nk;
+    m->ids = ni;
+    m->aux = na;
+    m->cap = ncap;
+    m->tombs = 0;
+}
+
+static uint64_t
+ng_fe_map_put(NgFeObjIdMap *m, const void *ptr, uint64_t aux, int overwrite_new_id)
+{
+    if (!ptr || ptr == NG_FE_TOMB)
+        return 0;
+    if (!m->cap || (m->cnt + m->tombs + 1) * 2 >= m->cap)
+        ng_fe_map_grow(m, 256);
+    size_t mask = m->cap - 1;
+    size_t idx = ng_fe_ptr_hash(ptr, aux) & mask;
+    size_t first_tomb = (size_t)-1;
+    while (m->keys[idx]) {
+        if (m->keys[idx] == ptr && m->aux[idx] == aux) {
+            if (overwrite_new_id)
+                m->ids[idx] = ++s_fe_next_gen_id;
+            m->mru_key = ptr;
+            m->mru_aux = aux;
+            m->mru_id  = m->ids[idx];
+            return m->ids[idx];
+        }
+        if (m->keys[idx] == NG_FE_TOMB && first_tomb == (size_t)-1)
+            first_tomb = idx;
+        idx = (idx + 1) & mask;
+    }
+    if (first_tomb != (size_t)-1) {
+        idx = first_tomb;
+        m->tombs--;
+    }
+    uint64_t nid = ++s_fe_next_gen_id;
+    m->keys[idx] = ptr;
+    m->ids[idx]  = nid;
+    m->aux[idx]  = aux;
+    m->cnt++;
+    m->mru_key = ptr;
+    m->mru_aux = aux;
+    m->mru_id  = nid;
+    return nid;
+}
+
+static inline uint64_t
+ng_fe_map_get(NgFeObjIdMap *m, const void *ptr, uint64_t aux)
+{
+    if (!ptr || ptr == NG_FE_TOMB || m->cnt == 0)
+        return 0;
+    if (m->mru_key == ptr && m->mru_aux == aux && m->mru_id != 0)
+        return m->mru_id;
+    size_t mask = m->cap - 1;
+    size_t idx = ng_fe_ptr_hash(ptr, aux) & mask;
+    while (m->keys[idx]) {
+        if (m->keys[idx] == ptr && m->aux[idx] == aux) {
+            m->mru_key = ptr;
+            m->mru_aux = aux;
+            m->mru_id  = m->ids[idx];
+            return m->ids[idx];
+        }
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static int
+ng_fe_map_del(NgFeObjIdMap *m, const void *ptr, uint64_t aux)
+{
+    ++s_fe_next_gen_id;
+    if (!ptr || ptr == NG_FE_TOMB || m->cnt == 0)
+        return 0;
+    if (m->mru_key == ptr) {
+        m->mru_key = NULL;
+        m->mru_id = 0;
+    }
+    size_t mask = m->cap - 1;
+    size_t idx = ng_fe_ptr_hash(ptr, aux) & mask;
+    while (m->keys[idx]) {
+        if (m->keys[idx] == ptr && m->aux[idx] == aux) {
+            m->keys[idx] = NG_FE_TOMB;
+            m->ids[idx]  = 0;
+            m->aux[idx]  = 0;
+            m->cnt--;
+            m->tombs++;
+            return 1;
+        }
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static void
+ng_fe_purge_insts_for_ckt_id(uint64_t old_ckt_id)
+{
+    if (!old_ckt_id || s_fe_inst_map.cnt == 0)
+        return;
+    for (size_t i = 0; i < s_fe_inst_map.cap; i++) {
+        const void *k = s_fe_inst_map.keys[i];
+        if (k && k != NG_FE_TOMB && s_fe_inst_map.aux[i] == old_ckt_id) {
+            s_fe_inst_map.keys[i] = NG_FE_TOMB;
+            s_fe_inst_map.ids[i]  = 0;
+            s_fe_inst_map.aux[i]  = 0;
+            s_fe_inst_map.cnt--;
+            s_fe_inst_map.tombs++;
+        }
+    }
+    s_fe_inst_map.mru_key = NULL;
+    s_fe_inst_map.mru_id  = 0;
+}
+
+uint64_t
+ng_fe_obj_register_ckt(const void *ckt)
+{
+    return ng_fe_map_put(&s_fe_ckt_map, ckt, 0, 1);
+}
+
+void
+ng_fe_obj_bump_ckt_topo(const void *ckt)
+{
+    uint64_t old_id = ng_fe_map_get(&s_fe_ckt_map, ckt, 0);
+    if (old_id)
+        ng_fe_purge_insts_for_ckt_id(old_id);
+    (void)ng_fe_map_put(&s_fe_ckt_map, ckt, 0, 1);
+}
+
+void
+ng_fe_obj_unregister_ckt(const void *ckt)
+{
+    uint64_t old_id = ng_fe_map_get(&s_fe_ckt_map, ckt, 0);
+    if (old_id)
+        ng_fe_purge_insts_for_ckt_id(old_id);
+    (void)ng_fe_map_del(&s_fe_ckt_map, ckt, 0);
+}
+
+uint64_t
+ng_fe_obj_get_ckt_id(const void *ckt)
+{
+    return ng_fe_map_get(&s_fe_ckt_map, ckt, 0);
+}
+
+uint64_t
+ng_fe_obj_register_plot(const void *pl)
+{
+    return ng_fe_map_put(&s_fe_plot_map, pl, 0, 1);
+}
+
+uint64_t
+ng_fe_obj_ensure_plot_id(const void *pl)
+{
+    return ng_fe_map_put(&s_fe_plot_map, pl, 0, 0);
+}
+
+void
+ng_fe_obj_unregister_plot(const void *pl)
+{
+    (void)ng_fe_map_del(&s_fe_plot_map, pl, 0);
+}
+
+uint64_t
+ng_fe_obj_get_plot_id(const void *pl)
+{
+    return ng_fe_map_get(&s_fe_plot_map, pl, 0);
+}
+
+uint64_t
+ng_fe_obj_track_dvec(const void *dv)
+{
+    size_t before = s_fe_dvec_map.cnt;
+    uint64_t id = ng_fe_map_put(&s_fe_dvec_map, dv, 0, 0);
+    if (s_fe_dvec_map.cnt > before)
+        ng_fe_tracked_dvec_cnt = s_fe_dvec_map.cnt;
+    return id;
+}
+
+void
+ng_fe_obj_unregister_dvec(const void *dv)
+{
+    if (ng_fe_tracked_dvec_cnt == 0) {
+        ++s_fe_next_gen_id;
+        return;
+    }
+    if (ng_fe_map_del(&s_fe_dvec_map, dv, 0))
+        ng_fe_tracked_dvec_cnt = s_fe_dvec_map.cnt;
+}
+
+uint64_t
+ng_fe_obj_get_dvec_id(const void *dv)
+{
+    return ng_fe_map_get(&s_fe_dvec_map, dv, 0);
+}
+
+uint64_t
+ng_fe_obj_track_inst(uint64_t ckt_id, const void *inst)
+{
+    if (!ckt_id || !inst)
+        return 0;
+    return ng_fe_map_put(&s_fe_inst_map, inst, ckt_id, 0);
+}
+
+uint64_t
+ng_fe_obj_get_inst_id(uint64_t ckt_id, const void *inst)
+{
+    if (!ckt_id || !inst)
+        return 0;
+    return ng_fe_map_get(&s_fe_inst_map, inst, ckt_id);
+}
 extern bool com_alter_try_fast_wl(wordlist *wl);
 extern bool if_resolve_fast_inst_param(CKTcircuit *ckt, const char *dev_in, const char *param_in,
                                        int want_vec, void **out_inst, int *out_pid, unsigned char *out_is_src);
@@ -555,8 +828,12 @@ control_try_compiled_let(struct control *bl)
     if (bl->co_clet_kind == 255 || !plot_cur)
         return FALSE;
 
-    if (bl->co_clet_kind != 0 && bl->co_clet_plot == (const void *)plot_cur &&
-        bl->co_clet_dst && !bl->co_clet_dst->v_link2 &&
+    uint64_t cur_plot_id = ng_fe_obj_get_plot_id(plot_cur);
+    if (bl->co_clet_kind != 0 && cur_plot_id != 0 && bl->co_clet_plot_id == cur_plot_id &&
+        bl->co_clet_dst && bl->co_clet_dst_id != 0 &&
+        ng_fe_obj_get_dvec_id(bl->co_clet_dst) == bl->co_clet_dst_id &&
+        (bl->co_clet_dst->v_flags & VF_PERMANENT) &&
+        !bl->co_clet_dst->v_link2 &&
         isreal(bl->co_clet_dst) && bl->co_clet_dst->v_realdata &&
         bl->co_clet_dst->v_alloc_length >= 1)
     {
@@ -584,6 +861,10 @@ control_try_compiled_let(struct control *bl)
         ng_skip_vlink2_gc = 1;
         return TRUE;
     }
+
+    bl->co_clet_kind = 0;
+    bl->co_clet_dst  = NULL;
+    bl->co_clet_dst_id = 0;
 
     /* Attempt 1-time compile for 'let <lhs> = <c0> * $<var> [+- <c1>]' or 'let <lhs> = <lhs> + <c1>' */
     if (cp_getvar("plainlet", CP_BOOL, NULL, 0) || cp_getvar("sanelet", CP_BOOL, NULL, 0)) {
@@ -615,15 +896,20 @@ control_try_compiled_let(struct control *bl)
         double c1 = 0.0;
         if (control_parse_pure_dbl(w5->wl_word, &c1)) {
             struct dvec *dv = vec_get(lhs_exp);
-            if (dv && !dv->v_link2 && isreal(dv) && dv->v_realdata &&
+            if (dv && (dv->v_flags & VF_PERMANENT) && !dv->v_link2 && isreal(dv) && dv->v_realdata &&
                 dv->v_length == 1 && dv->v_alloc_length >= 1)
             {
-                bl->co_clet_kind = 2;
-                bl->co_clet_plot = (const void *)plot_cur;
-                bl->co_clet_dst  = dv;
-                bl->co_clet_c0   = 1.0;
-                bl->co_clet_c1   = c1;
-                return control_try_compiled_let(bl);
+                uint64_t pl_id = ng_fe_obj_ensure_plot_id(plot_cur);
+                uint64_t dv_id = ng_fe_obj_track_dvec(dv);
+                if (pl_id && dv_id) {
+                    bl->co_clet_kind    = 2;
+                    bl->co_clet_plot_id = pl_id;
+                    bl->co_clet_dst_id  = dv_id;
+                    bl->co_clet_dst     = dv;
+                    bl->co_clet_c0      = 1.0;
+                    bl->co_clet_c1      = c1;
+                    return control_try_compiled_let(bl);
+                }
             }
         }
     }
@@ -657,14 +943,19 @@ control_try_compiled_let(struct control *bl)
                     /* Let com_let_fast_line create the 1-element vector on the very first execution */
                     return FALSE;
                 }
-                if (!dv->v_link2 && isreal(dv) && dv->v_realdata && dv->v_alloc_length >= 1) {
-                    bl->co_clet_kind = 1;
-                    bl->co_clet_plot = (const void *)plot_cur;
-                    bl->co_clet_dst  = dv;
-                    strcpy(bl->co_clet_varname, vn);
-                    bl->co_clet_c0   = c0;
-                    bl->co_clet_c1   = c1;
-                    return control_try_compiled_let(bl);
+                if ((dv->v_flags & VF_PERMANENT) && !dv->v_link2 && isreal(dv) && dv->v_realdata && dv->v_alloc_length >= 1) {
+                    uint64_t pl_id = ng_fe_obj_ensure_plot_id(plot_cur);
+                    uint64_t dv_id = ng_fe_obj_track_dvec(dv);
+                    if (pl_id && dv_id) {
+                        bl->co_clet_kind    = 1;
+                        bl->co_clet_plot_id = pl_id;
+                        bl->co_clet_dst_id  = dv_id;
+                        bl->co_clet_dst     = dv;
+                        strcpy(bl->co_clet_varname, vn);
+                        bl->co_clet_c0      = c0;
+                        bl->co_clet_c1      = c1;
+                        return control_try_compiled_let(bl);
+                    }
                 }
             }
         }
@@ -698,7 +989,7 @@ control_resolve_dollar_amp_vec(const char *tok, char *out_trailing)
         return NULL;
     }
     struct dvec *dv = vec_get(vname);
-    if (!dv || dv->v_link2 || !isreal(dv) || dv->v_length != 1 || !dv->v_realdata)
+    if (!dv || !(dv->v_flags & VF_PERMANENT) || dv->v_link2 || !isreal(dv) || dv->v_length != 1 || !dv->v_realdata)
         return NULL;
     return dv;
 }
@@ -709,14 +1000,21 @@ control_try_compiled_alter(struct control *bl)
     if (bl->co_calter_kind == 255 || !ft_curckt || !ft_curckt->ci_ckt || !plot_cur)
         return FALSE;
     CKTcircuit *ckt = ft_curckt->ci_ckt;
+    uint64_t cur_ckt_id  = ng_fe_obj_get_ckt_id(ckt);
+    uint64_t cur_plot_id = ng_fe_obj_get_plot_id(plot_cur);
 
-    if (bl->co_calter_kind != 0 && bl->co_calter_ckt == (const void *)ckt &&
-        bl->co_calter_plot == (const void *)plot_cur && !ckt->CKTtopologyDirty &&
-        bl->co_calter_inst != NULL)
+    if (bl->co_calter_kind != 0 && cur_ckt_id != 0 && bl->co_calter_ckt_id == cur_ckt_id &&
+        cur_plot_id != 0 && bl->co_calter_plot_id == cur_plot_id && !ckt->CKTtopologyDirty &&
+        bl->co_calter_inst != NULL && bl->co_calter_inst_id != 0 &&
+        ng_fe_obj_get_inst_id(cur_ckt_id, bl->co_calter_inst) == bl->co_calter_inst_id)
     {
         if (bl->co_calter_kind == 1) {
             struct dvec *v0 = bl->co_calter_vec0;
-            if (v0 && !v0->v_link2 && isreal(v0) && v0->v_length == 1 && v0->v_realdata) {
+            if (v0 && bl->co_calter_vec0_id != 0 &&
+                ng_fe_obj_get_dvec_id(v0) == bl->co_calter_vec0_id &&
+                (v0->v_flags & VF_PERMANENT) && !v0->v_link2 &&
+                isreal(v0) && v0->v_length == 1 && v0->v_realdata)
+            {
                 double rv = control_round_csnumprec(v0->v_realdata[0]);
                 if_exec_fast_inst_real(ckt, bl->co_calter_inst, bl->co_calter_pid,
                                        bl->co_calter_is_src, rv);
@@ -726,7 +1024,11 @@ control_try_compiled_alter(struct control *bl)
         } else if (bl->co_calter_kind == 2) {
             struct dvec *v0 = bl->co_calter_vec0;
             struct dvec *v1 = bl->co_calter_vec1;
-            if (v0 && v1 && !v0->v_link2 && !v1->v_link2 &&
+            if (v0 && v1 && bl->co_calter_vec0_id != 0 && bl->co_calter_vec1_id != 0 &&
+                ng_fe_obj_get_dvec_id(v0) == bl->co_calter_vec0_id &&
+                ng_fe_obj_get_dvec_id(v1) == bl->co_calter_vec1_id &&
+                (v0->v_flags & VF_PERMANENT) && (v1->v_flags & VF_PERMANENT) &&
+                !v0->v_link2 && !v1->v_link2 &&
                 isreal(v0) && isreal(v1) && v0->v_length == 1 && v1->v_length == 1 &&
                 v0->v_realdata && v1->v_realdata)
             {
@@ -740,6 +1042,16 @@ control_try_compiled_alter(struct control *bl)
             }
         }
     }
+
+    bl->co_calter_kind    = 0;
+    bl->co_calter_inst    = NULL;
+    bl->co_calter_inst_id = 0;
+    bl->co_calter_vec0    = NULL;
+    bl->co_calter_vec1    = NULL;
+    bl->co_calter_vec0_id = 0;
+    bl->co_calter_vec1_id = 0;
+    if (!cur_ckt_id || ckt->CKTtopologyDirty)
+        return FALSE;
 
     /* Compile 1: 'alter <dev|@dev[p]> = $&<vec>' (3 tokens after 'alter') */
     const wordlist *w1 = bl->co_text->wl_next;
@@ -780,14 +1092,21 @@ control_try_compiled_alter(struct control *bl)
         int pid = 0;
         unsigned char is_src = 0;
         if (dv0 && if_resolve_fast_inst_param(ckt, dev_s, param_s, 0, &inst, &pid, &is_src)) {
-            bl->co_calter_kind   = 1;
-            bl->co_calter_is_src = is_src;
-            bl->co_calter_pid    = pid;
-            bl->co_calter_ckt    = (const void *)ckt;
-            bl->co_calter_plot   = (const void *)plot_cur;
-            bl->co_calter_inst   = inst;
-            bl->co_calter_vec0   = dv0;
-            return control_try_compiled_alter(bl);
+            uint64_t pl_id   = ng_fe_obj_ensure_plot_id(plot_cur);
+            uint64_t inst_id = ng_fe_obj_track_inst(cur_ckt_id, inst);
+            uint64_t v0_id   = ng_fe_obj_track_dvec(dv0);
+            if (pl_id && inst_id && v0_id) {
+                bl->co_calter_kind    = 1;
+                bl->co_calter_is_src  = is_src;
+                bl->co_calter_pid     = pid;
+                bl->co_calter_ckt_id  = cur_ckt_id;
+                bl->co_calter_plot_id = pl_id;
+                bl->co_calter_inst_id = inst_id;
+                bl->co_calter_vec0_id = v0_id;
+                bl->co_calter_inst    = inst;
+                bl->co_calter_vec0    = dv0;
+                return control_try_compiled_alter(bl);
+            }
         }
     }
 
@@ -829,17 +1148,26 @@ control_try_compiled_alter(struct control *bl)
                 int pid = 0;
                 unsigned char is_src = 0;
                 if (if_resolve_fast_inst_param(ckt, dev_s, param_s, 1, &inst, &pid, &is_src)) {
-                    bl->co_calter_kind   = 2;
-                    bl->co_calter_is_src = is_src;
-                    bl->co_calter_pid    = pid;
-                    bl->co_calter_ckt    = (const void *)ckt;
-                    bl->co_calter_plot   = (const void *)plot_cur;
-                    bl->co_calter_inst   = inst;
-                    bl->co_calter_vec0   = dv0;
-                    bl->co_calter_vec1   = dv1;
-                    bl->co_calter_t1     = t1;
-                    bl->co_calter_t2     = t2;
-                    return control_try_compiled_alter(bl);
+                    uint64_t pl_id   = ng_fe_obj_ensure_plot_id(plot_cur);
+                    uint64_t inst_id = ng_fe_obj_track_inst(cur_ckt_id, inst);
+                    uint64_t v0_id   = ng_fe_obj_track_dvec(dv0);
+                    uint64_t v1_id   = ng_fe_obj_track_dvec(dv1);
+                    if (pl_id && inst_id && v0_id && v1_id) {
+                        bl->co_calter_kind    = 2;
+                        bl->co_calter_is_src  = is_src;
+                        bl->co_calter_pid     = pid;
+                        bl->co_calter_ckt_id  = cur_ckt_id;
+                        bl->co_calter_plot_id = pl_id;
+                        bl->co_calter_inst_id = inst_id;
+                        bl->co_calter_vec0_id = v0_id;
+                        bl->co_calter_vec1_id = v1_id;
+                        bl->co_calter_inst    = inst;
+                        bl->co_calter_vec0    = dv0;
+                        bl->co_calter_vec1    = dv1;
+                        bl->co_calter_t1      = t1;
+                        bl->co_calter_t2      = t2;
+                        return control_try_compiled_alter(bl);
+                    }
                 }
             }
         }
@@ -1347,12 +1675,15 @@ control_try_peephole_probe(struct control *ch, struct control **out_next)
     struct control *cur = ch->co_next;
     struct control *after_destroy = NULL;
 
-    bool have_cached_rhs = (ch->co_peep_ckt == (const void *)ckt &&
+    uint64_t cur_ckt_id  = ng_fe_obj_get_ckt_id(ckt);
+    uint64_t cur_plot_id = plot_cur ? ng_fe_obj_get_plot_id(plot_cur) : 0;
+
+    bool have_cached_rhs = (cur_ckt_id != 0 && ch->co_peep_ckt_id == cur_ckt_id &&
                             !ckt->CKTtopologyDirty &&
                             ch->co_peep_nlets >= 1 && ch->co_peep_nlets <= 6 &&
                             ch->co_peep_after_destroy != NULL);
 
-    if (have_cached_rhs && plot_cur != NULL && ch->co_peep_plot == (const void *)plot_cur) {
+    if (have_cached_rhs && plot_cur != NULL && cur_plot_id != 0 && ch->co_peep_plot_id == cur_plot_id) {
         n_lets = (int)ch->co_peep_nlets;
         shared_eq = ch->co_peep_shared_eq;
         after_destroy = ch->co_peep_after_destroy;
@@ -1360,14 +1691,21 @@ control_try_peephole_probe(struct control *ch, struct control **out_next)
         for (int li = 0; li < n_lets; li++) {
             struct dvec *lv = ch->co_peep_lhs_vec[li];
             struct dvec *iv = ch->co_peep_idx_vec[li];
-            if (!lv || lv->v_link2 || !isreal(lv) || !lv->v_realdata) {
+            uint64_t lv_id  = ch->co_peep_lhs_id[li];
+            uint64_t iv_id  = ch->co_peep_idx_id[li];
+            if (!lv || !lv_id || ng_fe_obj_get_dvec_id(lv) != lv_id ||
+                !(lv->v_flags & VF_PERMANENT) || lv->v_link2 || !isreal(lv) || !lv->v_realdata)
+            {
                 fast_lhs_ok = FALSE;
                 break;
             }
             int idx = ch->co_peep_fixed_idx[li];
             bool has_idx = FALSE;
             if (iv != NULL) {
-                if (iv->v_link2 || !isreal(iv) || iv->v_length != 1 || !iv->v_realdata) {
+                if (!iv_id || ng_fe_obj_get_dvec_id(iv) != iv_id ||
+                    !(iv->v_flags & VF_PERMANENT) ||
+                    iv->v_link2 || !isreal(iv) || iv->v_length != 1 || !iv->v_realdata)
+                {
                     fast_lhs_ok = FALSE;
                     break;
                 }
@@ -1563,7 +1901,7 @@ control_try_peephole_probe(struct control *ch, struct control **out_next)
             if (targets[li].eq_num < 0)
                 any_deferred = TRUE;
         }
-        if (!ckt->CKTtopologyDirty && !any_deferred) {
+        if (!ckt->CKTtopologyDirty && !any_deferred && cur_ckt_id != 0) {
             ch->co_peep_nlets = (unsigned char)n_lets;
             ch->co_peep_shared_eq = shared_eq;
             struct control *lcur = ch->co_next;
@@ -1573,7 +1911,12 @@ control_try_peephole_probe(struct control *ch, struct control **out_next)
                 ch->co_peep_teq[li]   = targets[li].eq_num;
                 ch->co_peep_tsign[li] = targets[li].sign;
                 ch->co_peep_lhs_vec[li] = targets[li].vec;
+                ch->co_peep_lhs_id[li]  = (targets[li].vec && (targets[li].vec->v_flags & VF_PERMANENT))
+                                          ? ng_fe_obj_track_dvec(targets[li].vec) : 0;
+                if (!ch->co_peep_lhs_id[li])
+                    all_lhs_cacheable = FALSE;
                 ch->co_peep_idx_vec[li] = NULL;
+                ch->co_peep_idx_id[li]  = 0;
                 ch->co_peep_fixed_idx[li] = targets[li].has_idx ? targets[li].idx : -1;
                 if (all_lhs_cacheable && targets[li].has_idx && lcur && lcur->co_text && lcur->co_text->wl_next) {
                     const char *raw_lhs = lcur->co_text->wl_next->wl_word;
@@ -1590,9 +1933,14 @@ control_try_peephole_probe(struct control *ch, struct control **out_next)
                             idx_raw[il] = '\0';
                             if (control_expand_word_fast(idx_raw, idx_exp, sizeof(idx_exp), &el)) {
                                 struct dvec *iv = vec_get(idx_exp);
-                                if (iv && !iv->v_link2 && isreal(iv) && iv->v_length == 1 && iv->v_realdata)
+                                if (iv && (iv->v_flags & VF_PERMANENT) && !iv->v_link2 &&
+                                    isreal(iv) && iv->v_length == 1 && iv->v_realdata)
+                                {
                                     ch->co_peep_idx_vec[li] = iv;
-                                else
+                                    ch->co_peep_idx_id[li]  = ng_fe_obj_track_dvec(iv);
+                                    if (!ch->co_peep_idx_id[li])
+                                        all_lhs_cacheable = FALSE;
+                                } else
                                     all_lhs_cacheable = FALSE;
                             } else {
                                 all_lhs_cacheable = FALSE;
@@ -1606,9 +1954,9 @@ control_try_peephole_probe(struct control *ch, struct control **out_next)
                 }
                 if (lcur) lcur = lcur->co_next;
             }
-            ch->co_peep_plot = all_lhs_cacheable ? (const void *)plot_cur : NULL;
+            ch->co_peep_plot_id = all_lhs_cacheable ? ng_fe_obj_ensure_plot_id(plot_cur) : 0;
             ch->co_peep_after_destroy = after_destroy;
-            ch->co_peep_ckt = (const void *)ckt;
+            ch->co_peep_ckt_id = cur_ckt_id;
         }
     }
 
@@ -1758,51 +2106,64 @@ peep_run_direct:
         vd->v_scale = NULL;
     }
     if (had_defer_resolved && !ckt->CKTtopologyDirty) {
-        ch->co_peep_nlets = (unsigned char)n_lets;
-        ch->co_peep_shared_eq = shared_eq;
-        struct control *lcur = ch->co_next;
-        bool all_lhs_cacheable = (plot_cur != NULL);
-        for (int li = 0; li < n_lets; li++) {
-            ch->co_peep_tkind[li] = (unsigned char)targets[li].kind;
-            ch->co_peep_teq[li]   = targets[li].eq_num;
-            ch->co_peep_tsign[li] = targets[li].sign;
-            ch->co_peep_lhs_vec[li] = targets[li].vec;
-            ch->co_peep_idx_vec[li] = NULL;
-            ch->co_peep_fixed_idx[li] = targets[li].has_idx ? targets[li].idx : -1;
-            if (all_lhs_cacheable && targets[li].has_idx && lcur && lcur->co_text && lcur->co_text->wl_next) {
-                const char *raw_lhs = lcur->co_text->wl_next->wl_word;
-                const char *lb = raw_lhs ? strchr(raw_lhs, '[') : NULL;
-                const char *rb = lb ? strchr(lb + 1, ']') : NULL;
-                if (lb && rb && strncmp(lb + 1, "$&", 2) == 0 &&
-                    (rb[1] == '\0' || rb[1] == '='))
-                {
-                    char idx_raw[128], idx_exp[128];
-                    size_t il = (size_t)(rb - (lb + 3));
-                    size_t el = 0;
-                    if (il > 0 && il < sizeof(idx_raw)) {
-                        memcpy(idx_raw, lb + 3, il);
-                        idx_raw[il] = '\0';
-                        if (control_expand_word_fast(idx_raw, idx_exp, sizeof(idx_exp), &el)) {
-                            struct dvec *iv = vec_get(idx_exp);
-                            if (iv && !iv->v_link2 && isreal(iv) && iv->v_length == 1 && iv->v_realdata)
-                                ch->co_peep_idx_vec[li] = iv;
-                            else
+        uint64_t post_ckt_id = ng_fe_obj_get_ckt_id(ckt);
+        if (post_ckt_id != 0) {
+            ch->co_peep_nlets = (unsigned char)n_lets;
+            ch->co_peep_shared_eq = shared_eq;
+            struct control *lcur = ch->co_next;
+            bool all_lhs_cacheable = (plot_cur != NULL);
+            for (int li = 0; li < n_lets; li++) {
+                ch->co_peep_tkind[li] = (unsigned char)targets[li].kind;
+                ch->co_peep_teq[li]   = targets[li].eq_num;
+                ch->co_peep_tsign[li] = targets[li].sign;
+                ch->co_peep_lhs_vec[li] = targets[li].vec;
+                ch->co_peep_lhs_id[li]  = (targets[li].vec && (targets[li].vec->v_flags & VF_PERMANENT))
+                                          ? ng_fe_obj_track_dvec(targets[li].vec) : 0;
+                if (!ch->co_peep_lhs_id[li])
+                    all_lhs_cacheable = FALSE;
+                ch->co_peep_idx_vec[li] = NULL;
+                ch->co_peep_idx_id[li]  = 0;
+                ch->co_peep_fixed_idx[li] = targets[li].has_idx ? targets[li].idx : -1;
+                if (all_lhs_cacheable && targets[li].has_idx && lcur && lcur->co_text && lcur->co_text->wl_next) {
+                    const char *raw_lhs = lcur->co_text->wl_next->wl_word;
+                    const char *lb = raw_lhs ? strchr(raw_lhs, '[') : NULL;
+                    const char *rb = lb ? strchr(lb + 1, ']') : NULL;
+                    if (lb && rb && strncmp(lb + 1, "$&", 2) == 0 &&
+                        (rb[1] == '\0' || rb[1] == '='))
+                    {
+                        char idx_raw[128], idx_exp[128];
+                        size_t il = (size_t)(rb - (lb + 3));
+                        size_t el = 0;
+                        if (il > 0 && il < sizeof(idx_raw)) {
+                            memcpy(idx_raw, lb + 3, il);
+                            idx_raw[il] = '\0';
+                            if (control_expand_word_fast(idx_raw, idx_exp, sizeof(idx_exp), &el)) {
+                                struct dvec *iv = vec_get(idx_exp);
+                                if (iv && (iv->v_flags & VF_PERMANENT) && !iv->v_link2 &&
+                                    isreal(iv) && iv->v_length == 1 && iv->v_realdata)
+                                {
+                                    ch->co_peep_idx_vec[li] = iv;
+                                    ch->co_peep_idx_id[li]  = ng_fe_obj_track_dvec(iv);
+                                    if (!ch->co_peep_idx_id[li])
+                                        all_lhs_cacheable = FALSE;
+                                } else
+                                    all_lhs_cacheable = FALSE;
+                            } else {
                                 all_lhs_cacheable = FALSE;
+                            }
                         } else {
                             all_lhs_cacheable = FALSE;
                         }
-                    } else {
+                    } else if (lb && strchr(lb, '$') != NULL) {
                         all_lhs_cacheable = FALSE;
                     }
-                } else if (lb && strchr(lb, '$') != NULL) {
-                    all_lhs_cacheable = FALSE;
                 }
+                if (lcur) lcur = lcur->co_next;
             }
-            if (lcur) lcur = lcur->co_next;
+            ch->co_peep_plot_id = all_lhs_cacheable ? ng_fe_obj_ensure_plot_id(plot_cur) : 0;
+            ch->co_peep_after_destroy = after_destroy;
+            ch->co_peep_ckt_id = post_ckt_id;
         }
-        ch->co_peep_plot = all_lhs_cacheable ? (const void *)plot_cur : NULL;
-        ch->co_peep_after_destroy = after_destroy;
-        ch->co_peep_ckt = (const void *)ckt;
     }
 
     ng_skip_vlink2_gc = 1;

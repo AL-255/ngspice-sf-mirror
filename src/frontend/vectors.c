@@ -16,6 +16,7 @@ Author: 1985 Wayne A. Christopher, U. C. Berkeley CAD Group
 #include "ngspice/stringskip.h"
 
 #include "circuits.h"
+#include "control.h"
 #include "completion.h"
 #include "variable.h"
 #include "dimens.h"
@@ -529,6 +530,9 @@ plot_add(struct plot *pl)
 
     pl->pl_typename = copy(buf);
     plot_new(pl);
+#if NGSPICE_OPT_GENERAL
+    (void)ng_fe_obj_register_plot(pl);
+#endif
     cp_addkword(CT_PLOT, buf);
     pl->pl_ccom = cp_kwswitch(CT_VECTOR, NULL);
     plot_setcur(pl->pl_typename);
@@ -551,6 +555,7 @@ vec_remove(const char *name)
 
     ov->v_flags &= ~VF_PERMANENT;
 #if NGSPICE_OPT_GENERAL
+    ng_fe_obj_unregister_dvec(ov);
     ng_has_temp_vecs = 1;
 #endif
 
@@ -954,6 +959,9 @@ struct plot * plot_alloc(char *name)
     ccom = cp_kwswitch(CT_VECTOR, NULL);
     cp_addkword(CT_VECTOR, "all");
     pl->pl_ccom = cp_kwswitch(CT_VECTOR, ccom);
+#if NGSPICE_OPT_GENERAL
+    (void)ng_fe_obj_register_plot(pl);
+#endif
     /* va: keyword tree is old tree again, new tree is linked to pl->pl_ccom */
     return (pl);
 }

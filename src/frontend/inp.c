@@ -49,6 +49,10 @@ Author: 1985 Wayne A. Christopher
 #if NGSPICE_OPT_GENERAL
 #include <sys/stat.h>
 #include <stdint.h>
+#include <limits.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include "ngspice/tskdefs.h"
 #ifdef XSPICE
 #include "ngspice/evt.h"
@@ -105,20 +109,32 @@ typedef struct {
 #define NG_CIRC_STASH_BUCKETS 4096
 
 typedef struct {
+    char  *path;
+    dev_t  st_dev;
+    ino_t  st_ino;
+    off_t  st_size;
+    time_t mtime_sec;
+    long   mtime_nsec;
+} NgStashIncDep;
+
+typedef struct {
     TSKtask task; /* MUST remain first field at offset 0 */
     char *raw_word;
+    uint64_t parse_vars_sig;
     dev_t st_dev;
     ino_t st_ino;
     off_t st_size;
     time_t mtime_sec;
     long mtime_nsec;
     int has_stat;
+    int num_deps;
+    NgStashIncDep *deps;
 } NgDefTaskSnap;
 
 typedef struct NgCircStashNode {
     char *key;
-    char *raw_word;
     uint32_t compat_mask;
+    uint64_t parse_vars_sig;
     dev_t st_dev;
     ino_t st_ino;
     off_t st_size;
@@ -126,13 +142,11 @@ typedef struct NgCircStashNode {
     long mtime_nsec;
     struct circ *ct;
     struct NgCircStashNode *hnext;
-    struct NgCircStashNode *rnext;
     struct NgCircStashNode *lru_prev;
     struct NgCircStashNode *lru_next;
 } NgCircStashNode;
 
 static NgCircStashNode *ng_stash_buckets[NG_CIRC_STASH_BUCKETS];
-static NgCircStashNode *ng_stash_raw_buckets[NG_CIRC_STASH_BUCKETS];
 static NgCircStashNode *ng_stash_node_freelist = NULL;
 static NgCircStashNode *ng_stash_lru_head = NULL;
 static NgCircStashNode *ng_stash_lru_tail = NULL;
@@ -171,14 +185,180 @@ ng_stat_get_mtime(const struct stat *st, time_t *sec, long *nsec)
 }
 
 static uint32_t
-ng_stash_hash(const char *s, uint32_t mask)
+ng_stash_hash(const char *s, uint32_t mask, uint64_t pvars)
 {
-    uint32_t h = 2166136261u ^ mask;
+    uint32_t h = 2166136261u ^ mask ^ (uint32_t)pvars ^ (uint32_t)(pvars >> 32);
     for (; *s; s++) {
         h ^= (unsigned char)(*s);
         h *= 16777619u;
     }
     return h & (NG_CIRC_STASH_BUCKETS - 1);
+}
+
+static char *
+ng_canonicalize_stash_path(const char *rpath)
+{
+    if (!rpath || !*rpath)
+        return NULL;
+#ifdef _WIN32
+    return copy(rpath);
+#else
+    if (rpath[0] == '/')
+        return copy(rpath);
+    char cwdbuf[4096];
+    if (!getcwd(cwdbuf, sizeof(cwdbuf)))
+        return copy(rpath);
+    while (rpath[0] == '.' && rpath[1] == '/')
+        rpath += 2;
+    return tprintf("%s/%s", cwdbuf, rpath);
+#endif
+}
+
+static uint64_t
+ng_hash_mix_bytes(uint64_t h, const void *buf, size_t n)
+{
+    const unsigned char *p = (const unsigned char *)buf;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t
+ng_get_parse_vars_sig(void)
+{
+    /* Kind mask: 1 = REAL|NUM, 2 = BOOL|NUM, 4 = STRING */
+    static const struct { const char *name; unsigned char kinds; } k_vars[] = {
+        { "scale",       1 },
+        { "scalm",       1 },
+        { "exp_fast",    2 },
+        { "no_auto_gnd", 2 },
+        { "nosubckt",    2 },
+        { "statlocal",   2 },
+        { "cshunt",      1 },
+        { "reltol",      1 },
+        { "ngbehavior",  4 },
+        { "addcontrol",  2 }
+    };
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); i++) {
+        const char *vn = k_vars[i].name;
+        unsigned char kinds = k_vars[i].kinds;
+        bool bv = FALSE;
+        int iv = 0;
+        double dv = 0.0;
+        char sv[128];
+        if ((kinds & 1) && cp_getvar((char *)vn, CP_REAL, &dv, 0)) {
+            unsigned char tag = 3;
+            h = ng_hash_mix_bytes(h, &tag, 1);
+            h = ng_hash_mix_bytes(h, &dv, sizeof(dv));
+        } else if ((kinds & 2) && cp_getvar((char *)vn, CP_BOOL, &bv, 0)) {
+            unsigned char tag = bv ? 1 : 0;
+            h = ng_hash_mix_bytes(h, &tag, 1);
+        } else if ((kinds & 3) && cp_getvar((char *)vn, CP_NUM, &iv, 0)) {
+            unsigned char tag = 2;
+            h = ng_hash_mix_bytes(h, &tag, 1);
+            h = ng_hash_mix_bytes(h, &iv, sizeof(iv));
+        } else if ((kinds & 4) && cp_getvar((char *)vn, CP_STRING, sv, sizeof(sv))) {
+            unsigned char tag = 4;
+            h = ng_hash_mix_bytes(h, &tag, 1);
+            h = ng_hash_mix_bytes(h, sv, strlen(sv) + 1);
+        } else {
+            unsigned char tag = 0xff;
+            h = ng_hash_mix_bytes(h, &tag, 1);
+        }
+    }
+    return h;
+}
+
+static void
+ng_capture_stash_inc_deps(NgDefTaskSnap *ds, const char *top_canon, const wordlist *sinfo)
+{
+    if (!ds || !sinfo)
+        return;
+    int cap = 0;
+    for (const wordlist *w = sinfo; w; w = w->wl_next) {
+        const char *raw = w->wl_word;
+        if (!raw || !*raw || strcmp(raw, "circbyline") == 0 || strcmp(raw, "internal") == 0)
+            continue;
+        /* Strip surrounding quotes if present */
+        char clean[1024];
+        const char *s = raw;
+        while (*s == ' ' || *s == '\t') s++;
+        size_t cl = strlen(s);
+        while (cl > 0 && (s[cl - 1] == ' ' || s[cl - 1] == '\t')) cl--;
+        if (cl >= 2 && ((s[0] == '"' && s[cl - 1] == '"') || (s[0] == '\'' && s[cl - 1] == '\''))) {
+            s++;
+            cl -= 2;
+        }
+        if (cl == 0 || cl >= sizeof(clean))
+            continue;
+        memcpy(clean, s, cl);
+        clean[cl] = '\0';
+
+        struct stat st;
+        char *canon = NULL;
+        if (stat(clean, &st) == 0) {
+            canon = ng_canonicalize_stash_path(clean);
+        } else {
+            char *rp = inp_pathresolve(clean);
+            if (rp) {
+                if (stat(rp, &st) == 0)
+                    canon = ng_canonicalize_stash_path(rp);
+                txfree(rp);
+            }
+        }
+        if (!canon)
+            continue;
+        if (top_canon && strcmp(canon, top_canon) == 0) {
+            tfree(canon);
+            continue;
+        }
+        bool dup = FALSE;
+        for (int i = 0; i < ds->num_deps; i++) {
+            if (strcmp(ds->deps[i].path, canon) == 0) {
+                dup = TRUE;
+                break;
+            }
+        }
+        if (dup) {
+            tfree(canon);
+            continue;
+        }
+        if (ds->num_deps == cap) {
+            cap = cap ? cap * 2 : 8;
+            ds->deps = TREALLOC(NgStashIncDep, ds->deps, cap);
+        }
+        NgStashIncDep *d = &ds->deps[ds->num_deps++];
+        d->path = canon;
+        d->st_dev = st.st_dev;
+        d->st_ino = st.st_ino;
+        d->st_size = st.st_size;
+        ng_stat_get_mtime(&st, &d->mtime_sec, &d->mtime_nsec);
+    }
+}
+
+static int
+ng_validate_stash_inc_deps(const NgDefTaskSnap *ds)
+{
+    if (!ds)
+        return 0;
+    for (int i = 0; i < ds->num_deps; i++) {
+        const NgStashIncDep *d = &ds->deps[i];
+        struct stat st;
+        if (!d->path || stat(d->path, &st) != 0)
+            return 0;
+        time_t ms; long mn;
+        ng_stat_get_mtime(&st, &ms, &mn);
+        if (st.st_dev != d->st_dev ||
+            st.st_ino != d->st_ino ||
+            st.st_size != d->st_size ||
+            ms != d->mtime_sec ||
+            mn != d->mtime_nsec)
+            return 0;
+    }
+    return 1;
 }
 
 static int
@@ -212,6 +392,9 @@ ng_circ_free_stash_meta(struct circ *ct)
     if (ct->ci_def_task_snap) {
         NgDefTaskSnap *ds = (NgDefTaskSnap *)ct->ci_def_task_snap;
         tfree(ds->raw_word);
+        for (int i = 0; i < ds->num_deps; i++)
+            tfree(ds->deps[i].path);
+        tfree(ds->deps);
         tfree(ds);
         ct->ci_def_task_snap = NULL;
     }
@@ -418,26 +601,10 @@ ng_circ_restore_snapshots(struct circ *ct)
 }
 
 static void
-ng_stash_raw_unlink(NgCircStashNode *n)
-{
-    if (!n->raw_word)
-        return;
-    uint32_t rb = ng_stash_hash(n->raw_word, n->compat_mask);
-    for (NgCircStashNode **pp = &ng_stash_raw_buckets[rb]; *pp; pp = &(*pp)->rnext) {
-        if (*pp == n) {
-            *pp = n->rnext;
-            break;
-        }
-    }
-    n->rnext = NULL;
-}
-
-static void
 ng_stash_recycle_node(NgCircStashNode *n)
 {
     tfree(n->key);
     n->key = NULL;
-    n->raw_word = NULL;
     n->ct = NULL;
     n->hnext = ng_stash_node_freelist;
     ng_stash_node_freelist = n;
@@ -521,7 +688,6 @@ ng_circ_stash_clear(void)
         n = next;
     }
     memset(ng_stash_buckets, 0, sizeof(ng_stash_buckets));
-    memset(ng_stash_raw_buckets, 0, sizeof(ng_stash_raw_buckets));
     ng_stash_lru_head = ng_stash_lru_tail = NULL;
     ng_stash_count = 0;
 }
@@ -529,10 +695,9 @@ ng_circ_stash_clear(void)
 int
 ng_circ_stash_try_push(struct circ *ct)
 {
-    static int env_checked = 0, stash_disabled = 0, strict_stat = 0;
+    static int env_checked = 0, stash_disabled = 0;
     if (!env_checked) {
         stash_disabled = (getenv("NGSPICE_NO_CIRC_STASH") != NULL) ? 1 : 0;
-        strict_stat    = (getenv("NGSPICE_STASH_STRICT_STAT") != NULL) ? 1 : 0;
         env_checked = 1;
     }
     if (stash_disabled || ng_remcirc_no_stash || !ct || ct->ci_stash_ineligible ||
@@ -540,38 +705,25 @@ ng_circ_stash_try_push(struct circ *ct)
         return 0;
 
     NgDefTaskSnap *ds = (NgDefTaskSnap *)ct->ci_def_task_snap;
-    dev_t s_dev; ino_t s_ino; off_t s_size; time_t s_msec; long s_mnsec;
-    if (!strict_stat && ds->has_stat) {
-        s_dev   = ds->st_dev;
-        s_ino   = ds->st_ino;
-        s_size  = ds->st_size;
-        s_msec  = ds->mtime_sec;
-        s_mnsec = ds->mtime_nsec;
-    } else {
-        struct stat st;
-        if (stat(ct->ci_stash_key, &st) != 0)
-            return 0;
-        s_dev  = st.st_dev;
-        s_ino  = st.st_ino;
-        s_size = st.st_size;
-        ng_stat_get_mtime(&st, &s_msec, &s_mnsec);
-        ds->st_dev = s_dev;
-        ds->st_ino = s_ino;
-        ds->st_size = s_size;
-        ds->mtime_sec = s_msec;
-        ds->mtime_nsec = s_mnsec;
-        ds->has_stat = 1;
-    }
+    if (!ds->has_stat)
+        return 0;
+    dev_t s_dev = ds->st_dev;
+    ino_t s_ino = ds->st_ino;
+    off_t s_size = ds->st_size;
+    time_t s_msec = ds->mtime_sec;
+    long s_mnsec = ds->mtime_nsec;
 
     uint32_t cmask = ng_get_compat_mask();
-    uint32_t b = ng_stash_hash(ct->ci_stash_key, cmask);
+    uint64_t pvars = ds->parse_vars_sig;
+    uint32_t b = ng_stash_hash(ct->ci_stash_key, cmask, pvars);
 
     /* If an older entry for the exact same key already sits in stash, evict it first */
     for (NgCircStashNode **pp = &ng_stash_buckets[b]; *pp; pp = &(*pp)->hnext) {
         NgCircStashNode *cur = *pp;
-        if (cur->compat_mask == cmask && strcmp(cur->key, ct->ci_stash_key) == 0) {
+        if (cur->compat_mask == cmask && cur->parse_vars_sig == pvars &&
+            strcmp(cur->key, ct->ci_stash_key) == 0)
+        {
             *pp = cur->hnext;
-            ng_stash_raw_unlink(cur);
             ng_stash_lru_remove(cur);
             ng_stash_count--;
             ng_stash_destroy_detached_circ(cur->ct);
@@ -582,14 +734,13 @@ ng_circ_stash_try_push(struct circ *ct)
 
     while (ng_stash_count >= NG_CIRC_STASH_CAP && ng_stash_lru_tail) {
         NgCircStashNode *victim = ng_stash_lru_tail;
-        uint32_t vb = ng_stash_hash(victim->key, victim->compat_mask);
+        uint32_t vb = ng_stash_hash(victim->key, victim->compat_mask, victim->parse_vars_sig);
         for (NgCircStashNode **pp = &ng_stash_buckets[vb]; *pp; pp = &(*pp)->hnext) {
             if (*pp == victim) {
                 *pp = victim->hnext;
                 break;
             }
         }
-        ng_stash_raw_unlink(victim);
         ng_stash_lru_remove(victim);
         ng_stash_count--;
         ng_stash_destroy_detached_circ(victim->ct);
@@ -679,8 +830,8 @@ ng_circ_stash_try_push(struct circ *ct)
         node = TMALLOC(NgCircStashNode, 1);
     }
     node->key = copy(ct->ci_stash_key);
-    node->raw_word = ds->raw_word; /* borrowed from ct->ci_def_task_snap */
     node->compat_mask = cmask;
+    node->parse_vars_sig = pvars;
     node->st_dev = s_dev;
     node->st_ino = s_ino;
     node->st_size = s_size;
@@ -689,11 +840,6 @@ ng_circ_stash_try_push(struct circ *ct)
     node->ct = ct;
     node->hnext = ng_stash_buckets[b];
     ng_stash_buckets[b] = node;
-    if (node->raw_word) {
-        uint32_t rb = ng_stash_hash(node->raw_word, cmask);
-        node->rnext = ng_stash_raw_buckets[rb];
-        ng_stash_raw_buckets[rb] = node;
-    }
     ng_stash_lru_push_front(node);
     ng_stash_count++;
     return 1;
@@ -708,70 +854,82 @@ ng_circ_stash_try_pop(const char *word)
     if (ng_stash_count <= 0)
         return 0;
 
-    static int strict_checked = 0, strict_stat = 0;
-    if (!strict_checked) {
-        strict_stat = (getenv("NGSPICE_STASH_STRICT_STAT") != NULL) ? 1 : 0;
-        strict_checked = 1;
-    }
+    /* FE-C4: ALWAYS resolve against current cwd/sourcepath, stat() the resolved file,
+     * match key parser 'set' vars (scale, exp_fast, no_auto_gnd, ...), and validate
+     * stat() (mtime + size) of ALL included files! */
+    char stack_canon[4096];
+    char *heap_canon = NULL;
+    const char *canon_path = NULL;
+    struct stat st;
 
-    uint32_t cmask = ng_get_compat_mask();
-    NgCircStashNode *found = NULL;
-
-    /* Fast O(1) zero-syscall raw-word lookup */
-    if (!strict_stat) {
-        uint32_t rb = ng_stash_hash(word, cmask);
-        for (NgCircStashNode **rpp = &ng_stash_raw_buckets[rb]; *rpp; rpp = &(*rpp)->rnext) {
-            NgCircStashNode *cur = *rpp;
-            if (cur->compat_mask == cmask && cur->raw_word && strcmp(cur->raw_word, word) == 0) {
-                *rpp = cur->rnext;
-                cur->rnext = NULL;
-                uint32_t b = ng_stash_hash(cur->key, cmask);
-                for (NgCircStashNode **pp = &ng_stash_buckets[b]; *pp; pp = &(*pp)->hnext) {
-                    if (*pp == cur) {
-                        *pp = cur->hnext;
-                        break;
-                    }
-                }
-                found = cur;
-                break;
-            }
+#ifndef _WIN32
+    if (word[0] == '/') {
+        if (stat(word, &st) == 0)
+            canon_path = word;
+    } else {
+        char cwdbuf[3072];
+        if (getcwd(cwdbuf, sizeof(cwdbuf)) != NULL) {
+            const char *rel = word;
+            while (rel[0] == '.' && rel[1] == '/')
+                rel += 2;
+            int n = snprintf(stack_canon, sizeof(stack_canon), "%s/%s", cwdbuf, rel);
+            if (n > 0 && (size_t)n < sizeof(stack_canon) && stat(stack_canon, &st) == 0)
+                canon_path = stack_canon;
         }
     }
-
-    if (!found) {
+#endif
+    if (!canon_path) {
         char *rpath = inp_pathresolve(word);
         if (!rpath)
             return 0;
-
-        struct stat st;
-        if (stat(rpath, &st) != 0) {
-            txfree(rpath);
+        heap_canon = ng_canonicalize_stash_path(rpath);
+        txfree(rpath);
+        if (!heap_canon)
+            return 0;
+        if (stat(heap_canon, &st) != 0) {
+            tfree(heap_canon);
             return 0;
         }
-        time_t ms; long mn;
-        ng_stat_get_mtime(&st, &ms, &mn);
-        uint32_t b = ng_stash_hash(rpath, cmask);
+        canon_path = heap_canon;
+    }
+    time_t ms; long mn;
+    ng_stat_get_mtime(&st, &ms, &mn);
 
-        for (NgCircStashNode **pp = &ng_stash_buckets[b]; *pp; pp = &(*pp)->hnext) {
-            NgCircStashNode *cur = *pp;
-            if (cur->compat_mask == cmask &&
-                cur->st_ino == st.st_ino &&
+    uint32_t cmask = ng_get_compat_mask();
+    uint64_t pvars = ng_get_parse_vars_sig();
+    uint32_t b = ng_stash_hash(canon_path, cmask, pvars);
+    NgCircStashNode *found = NULL;
+
+    for (NgCircStashNode **pp = &ng_stash_buckets[b]; *pp; ) {
+        NgCircStashNode *cur = *pp;
+        if (cur->compat_mask == cmask && cur->parse_vars_sig == pvars &&
+            strcmp(cur->key, canon_path) == 0)
+        {
+            const NgDefTaskSnap *ds = cur->ct ? (const NgDefTaskSnap *)cur->ct->ci_def_task_snap : NULL;
+            if (cur->st_ino == st.st_ino &&
                 cur->st_dev == st.st_dev &&
                 cur->st_size == st.st_size &&
                 cur->mtime_sec == ms &&
                 cur->mtime_nsec == mn &&
-                strcmp(cur->key, rpath) == 0)
+                ng_validate_stash_inc_deps(ds))
             {
                 found = cur;
                 *pp = cur->hnext;
-                ng_stash_raw_unlink(cur);
                 break;
             }
+            /* Stale entry (netlist or an included file changed): evict & destroy immediately */
+            *pp = cur->hnext;
+            ng_stash_lru_remove(cur);
+            ng_stash_count--;
+            ng_stash_destroy_detached_circ(cur->ct);
+            ng_stash_recycle_node(cur);
+            break;
         }
-        txfree(rpath);
-        if (!found)
-            return 0;
+        pp = &(*pp)->hnext;
     }
+    tfree(heap_canon);
+    if (!found)
+        return 0;
 
     ng_stash_lru_remove(found);
     ng_stash_count--;
@@ -1278,6 +1436,7 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
     bool expr_w_temper = FALSE;
 #if NGSPICE_OPT_GENERAL
     unsigned long long rng_gen_before = ng_rng_draw_gen;
+    uint64_t parse_vars_sig_before = ng_get_parse_vars_sig();
     bool had_non_stash_card = FALSE;
 #endif
 
@@ -1718,6 +1877,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                         if (err == 0) {
                             cp_vset("scale", CP_REAL, &dscale);
                             printf("option SCALE: Scale is set to %g for instance and model parameters\n", dscale);
+#if NGSPICE_OPT_GENERAL
+                            had_non_stash_card = TRUE;
+#endif
                         }
                         else
                             fprintf(stderr, "\nError: Could not set 'scale' variable\n");
@@ -1730,6 +1892,9 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                         if (err == 0) {
                             cp_vset("scalm", CP_REAL, &dscale);
                             fprintf(stderr, "Warning: option SCALM is not supported\n");
+#if NGSPICE_OPT_GENERAL
+                            had_non_stash_card = TRUE;
+#endif
                         }
                         else
                             fprintf(stderr, "\nError: Could not set 'scalm' variable\n");
@@ -2121,25 +2286,27 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                 ft_curckt->ci_stash_ineligible = 1;
             } else {
                 char *rpath = inp_pathresolve(filename);
-                if (rpath && ng_circ_capture_snapshots(ft_curckt)) {
-                    ft_curckt->ci_stash_key = copy(rpath);
+                char *canon_path = rpath ? ng_canonicalize_stash_path(rpath) : NULL;
+                txfree(rpath);
+                if (canon_path && ng_circ_capture_snapshots(ft_curckt)) {
+                    ft_curckt->ci_stash_key = canon_path;
                     ft_curckt->ci_stash_dir = copy(dir_name);
                     NgDefTaskSnap *ds = (NgDefTaskSnap *)ft_curckt->ci_def_task_snap;
                     ds->raw_word = copy(filename);
+                    ds->parse_vars_sig = parse_vars_sig_before;
                     struct stat st_init;
-                    if (stat(rpath, &st_init) == 0) {
+                    if (stat(canon_path, &st_init) == 0) {
                         ds->st_dev = st_init.st_dev;
                         ds->st_ino = st_init.st_ino;
                         ds->st_size = st_init.st_size;
                         ng_stat_get_mtime(&st_init, &ds->mtime_sec, &ds->mtime_nsec);
                         ds->has_stat = 1;
                     }
-                    if (ng_stash_count > 0 && ft_curckt->ci_ckt)
-                        ft_curckt->ci_ckt->CKTfromStash = 1;
+                    ng_capture_stash_inc_deps(ds, canon_path, ft_curckt->ci_sourceinfo);
                 } else {
+                    tfree(canon_path);
                     ft_curckt->ci_stash_ineligible = 1;
                 }
-                txfree(rpath);
             }
 #endif
         }

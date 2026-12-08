@@ -60,6 +60,7 @@ CDHW*/
 #include "circuits.h"
 #include "spiceif.h"
 #include "variable.h"
+#include "control.h"
 
 
 #ifdef XSPICE
@@ -129,6 +130,7 @@ if_inpdeck(struct card *deck, INPtables **tab)
     }
 #if NGSPICE_OPT_GENERAL
     if (ckt) {
+        (void)ng_fe_obj_register_ckt(ckt);
         double csval_tmp = 0.0;
         int est_devs = n_devs;
         if (cp_getvar("cshunt_value", CP_REAL, &csval_tmp, 0))
@@ -199,18 +201,27 @@ if_inpdeck(struct card *deck, INPtables **tab)
         }
         for (ll = deck->nextcard; ll; ll = ll->nextcard) {
             if (ll->line && ciprefix(".opt", ll->line)) {
-                const char *p = strstr(ll->line, "exp_fast");
-                if (p && (p == ll->line || p[-1] == ' ' || p[-1] == '\t')) {
-                    p += 8;
-                    while (*p == ' ' || *p == '\t') p++;
-                    if (*p == '=') {
-                        p++;
-                        while (*p == ' ' || *p == '\t') p++;
-                        dtsk->TSKexpFast = atoi(p);
-                    } else if (*p == '\0' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-                        dtsk->TSKexpFast = 1;
+                for (const char *p = ll->line; *p; p++) {
+                    if (tolower_c(*p) == 'e' && strncasecmp(p, "exp_fast", 8) == 0) {
+                        bool left_ok = (p == ll->line) ||
+                                       (!isalnum_c(p[-1]) && p[-1] != '_' && p[-1] != '.' && p[-1] != '-');
+                        const char *q = p + 8;
+                        if (!left_ok || isalnum_c(*q) || *q == '_') {
+                            p += 7;
+                            continue;
+                        }
+                        while (*q == ' ' || *q == '\t') q++;
+                        if (*q == '=') {
+                            q++;
+                            while (*q == ' ' || *q == '\t') q++;
+                            dtsk->TSKexpFast = (atoi(q) != 0) ? 1 : 0;
+                            ckt->CKTexpFast = dtsk->TSKexpFast;
+                        } else if (*q == '\0' || isspace_c(*q)) {
+                            dtsk->TSKexpFast = 1;
+                            ckt->CKTexpFast = 1;
+                        }
+                        p += 7;
                     }
-                    ckt->CKTexpFast = dtsk->TSKexpFast;
                 }
             }
         }
@@ -680,6 +691,10 @@ if_dump(CKTcircuit *ckt, FILE *file)
 void
 if_cktfree(CKTcircuit *ckt, INPtables *tab)
 {
+#if NGSPICE_OPT_GENERAL
+    if (ckt)
+        ng_fe_obj_unregister_ckt(ckt);
+#endif
     ft_sim->deleteCircuit (ckt);
     INPtabEnd(tab);
 }
@@ -1006,6 +1021,7 @@ if_setparam_model(CKTcircuit *ckt, char **name, char *val)
 #if NGSPICE_OPT_GENERAL
     if (ckt) {
         ckt->CKTtopologyDirty = 1;
+        ng_fe_obj_bump_ckt_topo(ckt);
         ckt->CKTtempDirty = 1;
         ckt->CKTdcOpValid = 0;
         ckt->CKTdcOpSmsigValid = 0;
@@ -1056,8 +1072,10 @@ if_setparam(CKTcircuit *ckt, char **name, char *param, struct dvec *val, int do_
             ckt->CKTvsrcTempDirty = 1;
         } else {
             ckt->CKTtempDirty = 1;
-            if (do_model)
+            if (do_model) {
                 ckt->CKTtopologyDirty = 1;
+                ng_fe_obj_bump_ckt_topo(ckt);
+            }
             if (ft_curckt)
                 ft_curckt->ci_stash_ineligible = 1;
         }

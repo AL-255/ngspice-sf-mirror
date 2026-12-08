@@ -22,6 +22,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #if NGSPICE_OPT_GENERAL
 #include <sys/stat.h>
 #endif
@@ -51,15 +54,66 @@ nglib_free_cards(struct card *c)
 
 #define NGLIB_MAGIC      "NGLIB001"
 #define NGLIB_MAGIC_LEN  8
-#define NGLIB_VERSION    1u
+#define NGLIB_VERSION    2u
 
 typedef struct {
     char     magic[NGLIB_MAGIC_LEN];
     uint32_t version;
     uint32_t compat_mask;
+    uint64_t build_sig;
     uint32_t num_cards;
     uint64_t total_str_bytes;
 } NglibHeader;
+
+static uint64_t
+nglib_build_algo_sig(void)
+{
+    static const char sig_str[] = "NGLIB_V2_ALGO_20261208_R2:" __DATE__;
+    uint64_t h = 14695981039346656037ULL;
+    h ^= (uint64_t)NGLIB_VERSION;
+    h *= 1099511628211ULL;
+    for (const char *p = sig_str; *p; p++) {
+        h ^= (uint64_t)(unsigned char)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+#if NGSPICE_OPT_GENERAL
+static const char *
+nglib_get_auto_cache_dir(void)
+{
+    static char dir_buf[128];
+    static int dir_state = 0; /* 0=uninit, 1=valid, -1=invalid */
+    if (dir_state == 1)
+        return dir_buf;
+    if (dir_state == -1)
+        return NULL;
+#ifdef _WIN32
+    snprintf(dir_buf, sizeof(dir_buf), "/var/tmp/ngspice_auto_nglib_v2_0");
+    (void)mkdir(dir_buf);
+    dir_state = 1;
+    return dir_buf;
+#else
+    uid_t uid = getuid();
+    snprintf(dir_buf, sizeof(dir_buf), "/var/tmp/ngspice_auto_nglib_v2_%u", (unsigned)uid);
+    (void)mkdir(dir_buf, 0700);
+    struct stat st;
+    if (lstat(dir_buf, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != uid) {
+        dir_state = -1;
+        return NULL;
+    }
+    if ((st.st_mode & 0077) != 0) {
+        if (chmod(dir_buf, 0700) != 0) {
+            dir_state = -1;
+            return NULL;
+        }
+    }
+    dir_state = 1;
+    return dir_buf;
+#endif
+}
+#endif
 
 static uint32_t
 nglib_current_compat_mask(void)
@@ -89,15 +143,145 @@ nglib_contains_ident(const char *haystack, const char *ident)
     size_t n = strlen(ident);
     if (n == 0 || !haystack)
         return 0;
-    const char *p = haystack;
-    while ((p = strstr(p, ident)) != NULL) {
-        int left_ok  = (p == haystack) || !nglib_is_ident_char((unsigned char)p[-1]);
-        int right_ok = !nglib_is_ident_char((unsigned char)p[n]);
-        if (left_ok && right_ok)
-            return 1;
-        p += n;
+    for (const char *p = haystack; *p; p++) {
+        if (tolower((unsigned char)*p) == tolower((unsigned char)ident[0]) &&
+            strncasecmp(p, ident, n) == 0)
+        {
+            int left_ok  = (p == haystack) || !nglib_is_ident_char((unsigned char)p[-1]);
+            int right_ok = !nglib_is_ident_char((unsigned char)p[n]);
+            if (left_ok && right_ok)
+                return 1;
+            p += n - 1;
+        }
     }
     return 0;
+}
+
+static int
+nglib_line_has_mc_random_fn(const char *s)
+{
+    if (!s)
+        return 0;
+    /* Fast reject unless line contains 'g'/'G', 'u'/'U', or 'r'/'R' */
+    int maybe = 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p | 0x20u;
+        if (c == 'g' || c == 'u' || c == 'r') {
+            maybe = 1;
+            break;
+        }
+    }
+    if (!maybe)
+        return 0;
+    return nglib_contains_ident(s, "agauss") ||
+           nglib_contains_ident(s, "gauss") ||
+           nglib_contains_ident(s, "unif") ||
+           nglib_contains_ident(s, "aunif") ||
+           nglib_contains_ident(s, "rand");
+}
+
+typedef struct {
+    char   **keys;
+    uint64_t *hashes;
+    size_t    cap;
+    size_t    cnt;
+} NglibIdentSet;
+
+static uint64_t
+nglib_fnv1a_ci(const char *s, size_t n)
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)tolower((unsigned char)s[i]);
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void
+nglib_iset_init(NglibIdentSet *st, size_t cap)
+{
+    size_t c = 64;
+    while (c < cap) c <<= 1;
+    st->keys = TMALLOC(char *, c);
+    memset(st->keys, 0, c * sizeof(char *));
+    st->hashes = TMALLOC(uint64_t, c);
+    memset(st->hashes, 0, c * sizeof(uint64_t));
+    st->cap = c;
+    st->cnt = 0;
+}
+
+static void
+nglib_iset_free(NglibIdentSet *st)
+{
+    if (!st->keys) return;
+    for (size_t i = 0; i < st->cap; i++)
+        tfree(st->keys[i]);
+    FREE(st->keys);
+    FREE(st->hashes);
+    st->keys = NULL;
+    st->hashes = NULL;
+    st->cap = st->cnt = 0;
+}
+
+static int
+nglib_iset_has_n(const NglibIdentSet *st, const char *s, size_t n)
+{
+    if (!st || !st->keys || n == 0) return 0;
+    uint64_t h = nglib_fnv1a_ci(s, n);
+    size_t mask = st->cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (st->keys[idx]) {
+        if (st->hashes[idx] == h && strlen(st->keys[idx]) == n &&
+            strncasecmp(st->keys[idx], s, n) == 0)
+            return 1;
+        idx = (idx + 1) & mask;
+    }
+    return 0;
+}
+
+static int
+nglib_iset_has(const NglibIdentSet *st, const char *s)
+{
+    return s ? nglib_iset_has_n(st, s, strlen(s)) : 0;
+}
+
+static void
+nglib_iset_add_n(NglibIdentSet *st, const char *s, size_t n)
+{
+    if (!s || n == 0) return;
+    if ((st->cnt + 1) * 2 >= st->cap) {
+        size_t ncap = st->cap * 2;
+        char **nk = TMALLOC(char *, ncap);
+        memset(nk, 0, ncap * sizeof(char *));
+        uint64_t *nh = TMALLOC(uint64_t, ncap);
+        memset(nh, 0, ncap * sizeof(uint64_t));
+        size_t nmask = ncap - 1;
+        for (size_t i = 0; i < st->cap; i++) {
+            if (!st->keys[i]) continue;
+            size_t idx = (size_t)st->hashes[i] & nmask;
+            while (nk[idx]) idx = (idx + 1) & nmask;
+            nk[idx] = st->keys[i];
+            nh[idx] = st->hashes[i];
+        }
+        FREE(st->keys);
+        FREE(st->hashes);
+        st->keys = nk;
+        st->hashes = nh;
+        st->cap = ncap;
+    }
+    uint64_t h = nglib_fnv1a_ci(s, n);
+    size_t mask = st->cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (st->keys[idx]) {
+        if (st->hashes[idx] == h && strlen(st->keys[idx]) == n &&
+            strncasecmp(st->keys[idx], s, n) == 0)
+            return;
+        idx = (idx + 1) & mask;
+    }
+    st->keys[idx] = copy_substring(s, s + n);
+    st->hashes[idx] = h;
+    st->cnt++;
 }
 
 typedef struct {
@@ -269,7 +453,7 @@ nglib_expr_is_zero_prod(const char *s, const char *e,
             if (flen > 0) {
                 int is_z = 0;
                 for (int zi = 0; zi < nzeros; zi++) {
-                    if (strlen(zeros[zi]) == flen && memcmp(zeros[zi], a, flen) == 0) {
+                    if (strlen(zeros[zi]) == flen && strncasecmp(zeros[zi], a, flen) == 0) {
                         is_z = 1;
                         break;
                     }
@@ -277,7 +461,7 @@ nglib_expr_is_zero_prod(const char *s, const char *e,
                 if (is_z) {
                     int is_sh = 0;
                     for (int si = 0; si < nshadow; si++) {
-                        if (strlen(shadow[si]) == flen && memcmp(shadow[si], a, flen) == 0) {
+                        if (strlen(shadow[si]) == flen && strncasecmp(shadow[si], a, flen) == 0) {
                             is_sh = 1;
                             break;
                         }
@@ -345,7 +529,7 @@ nglib_term_has_zero_num_factor(const char *s, const char *e,
                 if (flen > 0) {
                     int is_z = 0;
                     for (int zi = 0; zi < nzeros; zi++) {
-                        if (strlen(zeros[zi]) == flen && memcmp(zeros[zi], a, flen) == 0) {
+                        if (strlen(zeros[zi]) == flen && strncasecmp(zeros[zi], a, flen) == 0) {
                             is_z = 1;
                             break;
                         }
@@ -353,7 +537,7 @@ nglib_term_has_zero_num_factor(const char *s, const char *e,
                     if (is_z) {
                         int is_sh = 0;
                         for (int si = 0; si < nshadow; si++) {
-                            if (strlen(shadow[si]) == flen && memcmp(shadow[si], a, flen) == 0) {
+                            if (strlen(shadow[si]) == flen && strncasecmp(shadow[si], a, flen) == 0) {
                                 is_sh = 1;
                                 break;
                             }
@@ -571,16 +755,232 @@ nglib_fold_zero_switches_line(const char *line,
     return out;
 }
 
+/* Scan parameter assignments (name=...) on a .subckt header or X instance card into dyn_params */
+static void
+nglib_scan_kv_params_into_set(const char *line, int skip_toks, NglibIdentSet *dyn_params)
+{
+    if (!line || !dyn_params) return;
+    const char *p = line;
+    for (int t = 0; t < skip_toks; t++) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        while (*p && !isspace((unsigned char)*p)) p++;
+    }
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *ts = p;
+        while (*p && nglib_is_ident_char((unsigned char)*p)) p++;
+        const char *te = p;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '=') {
+            if (te > ts && !(te - ts == 6 && strncasecmp(ts, "params", 6) == 0))
+                nglib_iset_add_n(dyn_params, ts, (size_t)(te - ts));
+            p++;
+            while (*p && isspace((unsigned char)*p)) p++;
+            int dp = 0, db = 0;
+            char iq = 0;
+            while (*p) {
+                if (iq) { if (*p == iq) iq = 0; p++; continue; }
+                if (*p == '\'' || *p == '"') { iq = *p++; continue; }
+                if (*p == '{') { db++; p++; continue; }
+                if (*p == '}') { if (db > 0) db--; p++; continue; }
+                if (*p == '(') { dp++; p++; continue; }
+                if (*p == ')') { if (dp > 0) dp--; p++; continue; }
+                if (dp == 0 && db == 0 && isspace((unsigned char)*p)) break;
+                p++;
+            }
+        } else if (*p && !isspace((unsigned char)*p)) {
+            while (*p && !isspace((unsigned char)*p)) p++;
+        }
+    }
+}
+
+/* Scan identifiers inside {...} or '...' expressions that are not bound in local_bound into ext_refs */
+static void
+nglib_scan_expr_free_idents(const char *line, int whole_expr,
+                            const NglibIdentSet *local_bound, NglibIdentSet *ext_refs)
+{
+    if (!line || !ext_refs) return;
+    const char *p = line;
+    int in_brace = whole_expr ? 1 : 0;
+    char quote = 0;
+    while (*p) {
+        if (!whole_expr) {
+            if (quote) {
+                if (*p == quote) { quote = 0; p++; continue; }
+            } else if (in_brace > 0) {
+                if (*p == '{') { in_brace++; p++; continue; }
+                if (*p == '}') { in_brace--; p++; continue; }
+            } else {
+                if (*p == '{') { in_brace = 1; p++; continue; }
+                if (*p == '\'') { quote = '\''; p++; continue; }
+                p++;
+                continue;
+            }
+        }
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *ts = p;
+            while (*p && nglib_is_ident_char((unsigned char)*p)) p++;
+            size_t n = (size_t)(p - ts);
+            /* Skip scientific notation suffix right after digit (already handled since digit !isalpha)
+             * and skip function calls ident(...) */
+            const char *q = p;
+            while (*q && isspace((unsigned char)*q)) q++;
+            if (*q != '(' && (!local_bound || !nglib_iset_has_n(local_bound, ts, n)))
+                nglib_iset_add_n(ext_refs, ts, n);
+            continue;
+        }
+        if (isdigit((unsigned char)*p) || (*p == '.' && isdigit((unsigned char)p[1]))) {
+            while (*p && (isalnum((unsigned char)*p) || *p == '.' || *p == '_')) p++;
+            continue;
+        }
+        p++;
+    }
+}
+
+/* Collect all parameter names dynamically bound/passed in ANY .subckt header, X call, or
+ * X-calling outer .subckt local .param, plus all free expression identifiers inside .subckts. */
+static void
+nglib_collect_dyn_param_sets(const struct card *head,
+                             NglibIdentSet *dyn_params,
+                             NglibIdentSet *outer_x_locals,
+                             NglibIdentSet *ext_sub_refs)
+{
+    int in_ctrl = 0;
+    for (const struct card *c = head; c; c = c->nextcard) {
+        if (!c->line) continue;
+        const char *s = c->line;
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (!*s || *s == '*') continue;
+        if (*s == '.') {
+            if (ciprefix(".control", s)) { in_ctrl++; continue; }
+            if (ciprefix(".endc", s)) { if (in_ctrl > 0) in_ctrl--; continue; }
+        }
+        if (in_ctrl > 0) continue;
+        if (*s == '.' && ciprefix(".subckt", s)) {
+            nglib_scan_kv_params_into_set(s, 2, dyn_params);
+        } else if (*s == 'x' || *s == 'X') {
+            nglib_scan_kv_params_into_set(s, 1, dyn_params);
+        }
+    }
+
+    /* Second pass over top-level .subckt blocks: record outer local .params (if block calls X)
+     * and record free identifiers inside .subckt expressions for sound dead-local elimination */
+    in_ctrl = 0;
+    for (const struct card *c = head; c; ) {
+        if (!c->line) { c = c->nextcard; continue; }
+        const char *s = c->line;
+        while (*s && isspace((unsigned char)*s)) s++;
+        if (*s == '.') {
+            if (ciprefix(".control", s)) { in_ctrl++; c = c->nextcard; continue; }
+            if (ciprefix(".endc", s)) { if (in_ctrl > 0) in_ctrl--; c = c->nextcard; continue; }
+        }
+        if (in_ctrl == 0 && *s == '.' && ciprefix(".subckt", s)) {
+            const struct card *bh = c;
+            const struct card *bt = c;
+            int d = 1;
+            int has_x = 0, nested = 0;
+            while (bt->nextcard && d > 0) {
+                bt = bt->nextcard;
+                const char *bs = bt->line;
+                if (!bs) continue;
+                while (*bs && isspace((unsigned char)*bs)) bs++;
+                if (!*bs || *bs == '*') continue;
+                if (*bs == '.') {
+                    if (ciprefix(".subckt", bs)) { d++; nested = 1; continue; }
+                    if (ciprefix(".ends", bs)) { d--; if (d == 0) break; continue; }
+                } else if (*bs == 'x' || *bs == 'X') {
+                    has_x = 1;
+                }
+            }
+            NglibIdentSet local_bound;
+            nglib_iset_init(&local_bound, 32);
+            /* Bind header tokens (ports & params) */
+            {
+                const char *p = s;
+                while (*p && !isspace((unsigned char)*p)) p++; /* .subckt */
+                while (*p && isspace((unsigned char)*p)) p++;
+                while (*p && !isspace((unsigned char)*p)) p++; /* name */
+                while (*p) {
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (!*p) break;
+                    const char *ts = p;
+                    while (*p && nglib_is_ident_char((unsigned char)*p)) p++;
+                    if (p > ts)
+                        nglib_iset_add_n(&local_bound, ts, (size_t)(p - ts));
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    if (*p == '=') {
+                        p++;
+                        while (*p && isspace((unsigned char)*p)) p++;
+                        int dp = 0, db = 0; char iq = 0;
+                        while (*p) {
+                            if (iq) { if (*p == iq) iq = 0; p++; continue; }
+                            if (*p == '\'' || *p == '"') { iq = *p++; continue; }
+                            if (*p == '{') { db++; p++; continue; }
+                            if (*p == '}') { if (db > 0) db--; p++; continue; }
+                            if (*p == '(') { dp++; p++; continue; }
+                            if (*p == ')') { if (dp > 0) dp--; p++; continue; }
+                            if (dp == 0 && db == 0 && isspace((unsigned char)*p)) break;
+                            p++;
+                        }
+                    } else if (*p && !isspace((unsigned char)*p)) {
+                        while (*p && !isspace((unsigned char)*p)) p++;
+                    }
+                }
+            }
+            NglibParamAssign *locs = NULL;
+            int nlocs = 0, clocs = 0;
+            for (const struct card *bc = bh->nextcard; bc && bc != bt; bc = bc->nextcard) {
+                if (!bc->line) continue;
+                const char *bs = bc->line;
+                while (*bs && isspace((unsigned char)*bs)) bs++;
+                if (ciprefix(".param", bs))
+                    nglib_parse_param_line(bs, &locs, &nlocs, &clocs);
+            }
+            for (int i = 0; i < nlocs; i++) {
+                nglib_iset_add_n(&local_bound, locs[i].name, strlen(locs[i].name));
+                if ((has_x || nested) && outer_x_locals)
+                    nglib_iset_add_n(outer_x_locals, locs[i].name, strlen(locs[i].name));
+            }
+            for (int i = 0; i < nlocs; i++) {
+                nglib_scan_expr_free_idents(locs[i].rhs, 1, &local_bound, ext_sub_refs);
+                tfree(locs[i].name);
+                tfree(locs[i].rhs);
+            }
+            FREE(locs);
+            for (const struct card *bc = bh->nextcard; bc && bc != bt; bc = bc->nextcard) {
+                if (!bc->line) continue;
+                const char *bs = bc->line;
+                while (*bs && isspace((unsigned char)*bs)) bs++;
+                if (!*bs || *bs == '*' || ciprefix(".param", bs)) continue;
+                nglib_scan_expr_free_idents(bs, 0, &local_bound, ext_sub_refs);
+            }
+            nglib_iset_free(&local_bound);
+            c = bt->nextcard;
+        } else {
+            c = c->nextcard;
+        }
+    }
+}
+
 /* Simplify one .subckt ... .ends block: fold zero switches + eliminate dead local .param */
 static void
 nglib_optimize_subckt_block(struct card *sub_head, struct card *sub_tail,
                             char **zeros, int nzeros,
+                            const NglibIdentSet *dyn_params,
+                            const NglibIdentSet *ext_sub_refs,
                             int *folded_exprs, int *dead_params)
 {
-    /* Skip nested subckts conservatively */
+    /* Skip nested subckts conservatively, and note if this subckt makes any X calls */
     int depth = 0;
+    int blk_has_x = 0;
     for (struct card *c = sub_head; c; c = c->nextcard) {
-        if (ciprefix(".subckt", c->line)) depth++;
+        if (c->line) {
+            const char *ls = c->line;
+            while (*ls && isspace((unsigned char)*ls)) ls++;
+            if (ciprefix(".subckt", ls)) depth++;
+            else if (*ls == 'x' || *ls == 'X') blk_has_x = 1;
+        }
         if (depth > 1) return;
         if (c == sub_tail) break;
     }
@@ -651,9 +1051,11 @@ nglib_optimize_subckt_block(struct card *sub_head, struct card *sub_tail,
     char **eff_zeros = TMALLOC(char *, (size_t)(nzeros + nlocals + 1));
     int n_eff_zeros = 0;
     for (int zi = 0; zi < nzeros; zi++) {
+        if (nglib_iset_has(dyn_params, zeros[zi]))
+            continue;
         int sh = 0;
         for (int si = 0; si < nshadow; si++) {
-            if (strcmp(zeros[zi], shadow[si]) == 0) { sh = 1; break; }
+            if (strcasecmp(zeros[zi], shadow[si]) == 0) { sh = 1; break; }
         }
         if (!sh)
             eff_zeros[n_eff_zeros++] = zeros[zi];
@@ -661,14 +1063,16 @@ nglib_optimize_subckt_block(struct card *sub_head, struct card *sub_tail,
     for (int i = 0; i < nlocals; i++) {
         if (!nglib_is_literal_zero(locals[i].rhs))
             continue;
+        if (nglib_iset_has(dyn_params, locals[i].name))
+            continue;
         int in_hdr = 0;
         for (int si = 0; si < n_hdr_shadow; si++) {
-            if (strcmp(locals[i].name, shadow[si]) == 0) { in_hdr = 1; break; }
+            if (strcasecmp(locals[i].name, shadow[si]) == 0) { in_hdr = 1; break; }
         }
         /* Also ensure not assigned multiple times with a non-zero value */
         int multi = 0;
         for (int j = 0; j < nlocals; j++) {
-            if (j != i && strcmp(locals[j].name, locals[i].name) == 0 && !nglib_is_literal_zero(locals[j].rhs)) {
+            if (j != i && strcasecmp(locals[j].name, locals[i].name) == 0 && !nglib_is_literal_zero(locals[j].rhs)) {
                 multi = 1; break;
             }
         }
@@ -695,6 +1099,15 @@ nglib_optimize_subckt_block(struct card *sub_head, struct card *sub_tail,
 
     /* Dead local .param elimination */
     if (nlocals > 0) {
+        /* Never delete a local .param whose name appears in any .subckt header / X call,
+         * or could be dynamically read by a nested callee of this subckt! */
+        for (int i = 0; i < nlocals; i++) {
+            if (nglib_iset_has(dyn_params, locals[i].name) ||
+                (blk_has_x && nglib_iset_has(ext_sub_refs, locals[i].name)))
+            {
+                locals[i].live = 1;
+            }
+        }
 
         /* Seed liveness from non-.param body lines */
         for (struct card *c = sub_head->nextcard; c && c != sub_tail; c = c->nextcard) {
@@ -789,9 +1202,12 @@ nglib_append_card(struct card **head, struct card **tail, const char *line, int 
     return c;
 }
 
+extern unsigned long long ng_rng_draw_gen;
+
 static int
-nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
+nglib_precompile_ex(const char *in_file, const char *out_file, int silent, int auto_mode)
 {
+    (void)auto_mode;
     if (!in_file || !out_file) {
         fprintf(cp_err, "Error: precompile requires <out.nglib> <in_pdk.spice>\n");
         return 1;
@@ -843,12 +1259,30 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
         } else if (sub_depth > 0) {
             nglib_append_card(&sub_head, &sub_tail, s, lnum++);
         } else {
+            /* FE-C3: NEVER pre-evaluate top-level .lib/.model/.param lines containing
+             * Monte-Carlo random draws (agauss, gauss, unif, aunif, rand)! */
+            if (nglib_line_has_mc_random_fn(s)) {
+                nglib_free_cards(deck);
+                nglib_free_cards(top_head);
+                nglib_free_cards(sub_head);
+                if (!silent)
+                    fprintf(cp_err, "Error: precompile aborted — library '%s' contains random distribution draws\n", in_file);
+                return 1;
+            }
             nglib_append_card(&top_head, &top_tail, s, lnum++);
         }
     }
     nglib_free_cards(deck);
 
-    /* 1. Identify literal zero global .param names from top_head */
+    /* Collect dynamically scoped / passed parameter names across all .subckt & X cards */
+    NglibIdentSet dyn_params, outer_x_locals, ext_sub_refs;
+    nglib_iset_init(&dyn_params, 128);
+    nglib_iset_init(&outer_x_locals, 128);
+    nglib_iset_init(&ext_sub_refs, 128);
+    nglib_collect_dyn_param_sets(top_head, &dyn_params, &outer_x_locals, &ext_sub_refs);
+    nglib_collect_dyn_param_sets(sub_head, &dyn_params, &outer_x_locals, &ext_sub_refs);
+
+    /* 1. Identify literal zero global .param names from top_head (excluding dynamically scoped params) */
     NglibParamAssign *gparams = NULL;
     int ngparams = 0, cap_gparams = 0;
     for (struct card *c = top_head; c; c = c->nextcard) {
@@ -862,12 +1296,15 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
         /* Last assignment wins */
         int is_last = 1;
         for (int j = i + 1; j < ngparams; j++) {
-            if (strcmp(gparams[i].name, gparams[j].name) == 0) {
+            if (strcasecmp(gparams[i].name, gparams[j].name) == 0) {
                 is_last = 0;
                 break;
             }
         }
-        if (is_last && nglib_is_literal_zero(gparams[i].rhs)) {
+        if (is_last && nglib_is_literal_zero(gparams[i].rhs) &&
+            !nglib_iset_has(&dyn_params, gparams[i].name) &&
+            !nglib_iset_has(&outer_x_locals, gparams[i].name))
+        {
             if (nzeros == cap_zeros) {
                 cap_zeros = cap_zeros ? cap_zeros * 2 : 16;
                 zeros = TREALLOC(char *, zeros, cap_zeros);
@@ -915,8 +1352,19 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
             ncards_synth++;
         dynmaxline = ncards_synth + 64;
     }
+    unsigned long long rng_before_eval = ng_rng_draw_gen;
     struct card *eval_top = inp_subcktexpand(synth_head->nextcard);
     synth_head->nextcard = eval_top;
+    if (ng_rng_draw_gen != rng_before_eval) {
+        nglib_free_cards(top_head);
+        nglib_free_cards(synth_head);
+        nglib_free_cards(sub_head);
+        for (int i = 0; i < nzeros; i++) tfree(zeros[i]);
+        FREE(zeros);
+        nglib_iset_free(&dyn_params);
+        nglib_iset_free(&ext_sub_refs);
+        return 1;
+    }
 
     /* 3. Optimize every .subckt ... .ends block (zero-switch fold + dead local .param elimination) */
     int folded_exprs = 0, dead_params = 0, n_subckts = 0, n_models = 0;
@@ -933,6 +1381,7 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
                     else if (ciprefix(".ends", blk_tail->line)) d--;
                 }
                 nglib_optimize_subckt_block(blk_head, blk_tail, zeros, nzeros,
+                                            &dyn_params, &ext_sub_refs,
                                             &folded_exprs, &dead_params);
                 n_subckts++;
                 c = blk_tail->nextcard;
@@ -941,6 +1390,9 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
             }
         }
     }
+    nglib_iset_free(&dyn_params);
+    nglib_iset_free(&outer_x_locals);
+    nglib_iset_free(&ext_sub_refs);
 
     /* 4. Assemble final compact card list:
      *    - live top-level .param cards (cross-card liveness resolved globally)
@@ -1027,7 +1479,7 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
         num_cards++;
     }
 
-    /* 5. Write binary NGLIB001 blob atomically */
+    /* 5. Write binary NGLIB v2 blob atomically */
     char *tmp_path = tprintf("%s.tmp.%d", out_file, (int)getpid());
     FILE *fo = fopen(tmp_path, "wb");
     if (!fo) {
@@ -1043,9 +1495,11 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
     }
 
     NglibHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, NGLIB_MAGIC, NGLIB_MAGIC_LEN);
     hdr.version = NGLIB_VERSION;
     hdr.compat_mask = nglib_current_compat_mask();
+    hdr.build_sig = nglib_build_algo_sig();
     hdr.num_cards = num_cards;
     hdr.total_str_bytes = total_str_bytes;
 
@@ -1103,7 +1557,7 @@ nglib_precompile_ex(const char *in_file, const char *out_file, int silent)
 int
 nglib_precompile(const char *in_file, const char *out_file)
 {
-    return nglib_precompile_ex(in_file, out_file, 0);
+    return nglib_precompile_ex(in_file, out_file, 0, 0);
 }
 
 #if NGSPICE_OPT_GENERAL
@@ -1999,7 +2453,7 @@ ng_deck_index_destroy(struct NgDeckIndex *idx)
     tfree(idx);
 }
 
-#define NGLIB_MEM_CACHE_MAX 16
+#define NGLIB_MEM_CACHE_MAX 64
 
 typedef struct {
     char         *path;
@@ -2009,11 +2463,33 @@ typedef struct {
     time_t        mtime_sec;
     long          mtime_nsec;
     uint32_t      compat_mask;
-    NgDeckIndex   idx;
+    NgDeckIndex  *idx; /* Heap-allocated so memmove NEVER invalidates returned pointers */
 } NglibMemSlot;
 
 static NglibMemSlot nglib_mem_cache[NGLIB_MEM_CACHE_MAX];
 static int nglib_mem_count = 0;
+static NgDeckIndex **nglib_retired_indices = NULL;
+static int nglib_retired_count = 0;
+static int nglib_retired_cap = 0;
+
+static void
+nglib_retire_index(NgDeckIndex *idx)
+{
+    if (!idx) return;
+    if (nglib_retired_count == nglib_retired_cap) {
+        nglib_retired_cap = nglib_retired_cap ? nglib_retired_cap * 2 : 16;
+        nglib_retired_indices = TREALLOC(NgDeckIndex *, nglib_retired_indices, nglib_retired_cap);
+    }
+    nglib_retired_indices[nglib_retired_count++] = idx;
+}
+
+static void
+nglib_flush_retired_indices(void)
+{
+    for (int i = 0; i < nglib_retired_count; i++)
+        ng_deck_index_destroy(nglib_retired_indices[i]);
+    nglib_retired_count = 0;
+}
 
 static void
 nglib_get_stat_mtime(const struct stat *st, time_t *sec, long *nsec)
@@ -2044,13 +2520,14 @@ nglib_get_cached_index(const char *blob_path)
         if (s->path && strcmp(s->path, blob_path) == 0) {
             if (s->st_dev == st.st_dev && s->st_ino == st.st_ino &&
                 s->st_size == st.st_size && s->mtime_sec == ms &&
-                s->mtime_nsec == mn && s->compat_mask == cur_mask)
+                s->mtime_nsec == mn && s->compat_mask == cur_mask && s->idx)
             {
-                return &s->idx;
+                return s->idx;
             }
-            /* Stale entry: free and reload into this slot */
+            /* Stale entry: retire heap index (safe until pending splices finish) and reload */
             tfree(s->path);
-            ng_deck_index_free(&s->idx);
+            nglib_retire_index(s->idx);
+            s->idx = NULL;
             memmove(&nglib_mem_cache[i], &nglib_mem_cache[i + 1],
                     (size_t)(nglib_mem_count - i - 1) * sizeof(NglibMemSlot));
             nglib_mem_count--;
@@ -2067,9 +2544,9 @@ nglib_get_cached_index(const char *blob_path)
     NglibHeader hdr;
     if (fread(&hdr, sizeof(hdr), 1, fi) != 1 ||
         memcmp(hdr.magic, NGLIB_MAGIC, NGLIB_MAGIC_LEN) != 0 ||
-        hdr.version != NGLIB_VERSION)
+        hdr.version != NGLIB_VERSION ||
+        hdr.build_sig != nglib_build_algo_sig())
     {
-        fprintf(cp_err, "Error: '%s' is not a valid NGLIB001 precompiled library\n", blob_path);
         fclose(fi);
         return NULL;
     }
@@ -2116,11 +2593,22 @@ nglib_get_cached_index(const char *blob_path)
 
     if (nglib_mem_count >= NGLIB_MEM_CACHE_MAX) {
         tfree(nglib_mem_cache[0].path);
-        ng_deck_index_free(&nglib_mem_cache[0].idx);
+        nglib_retire_index(nglib_mem_cache[0].idx);
+        nglib_mem_cache[0].idx = NULL;
         memmove(&nglib_mem_cache[0], &nglib_mem_cache[1],
                 (size_t)(NGLIB_MEM_CACHE_MAX - 1) * sizeof(NglibMemSlot));
         nglib_mem_count--;
     }
+
+    NgDeckIndex *hidx = TMALLOC(NgDeckIndex, 1);
+    memset(hidx, 0, sizeof(*hidx));
+    hidx->num_cards = hdr.num_cards;
+    hidx->payload = payload;
+    hidx->total_str_bytes = hdr.total_str_bytes;
+    hidx->lens = lens;
+    hidx->offsets = offsets;
+    hidx->linenum_orig = NULL;
+    ng_deck_index_build(hidx);
 
     NglibMemSlot *slot = &nglib_mem_cache[nglib_mem_count++];
     memset(slot, 0, sizeof(*slot));
@@ -2131,15 +2619,9 @@ nglib_get_cached_index(const char *blob_path)
     slot->mtime_sec = ms;
     slot->mtime_nsec = mn;
     slot->compat_mask = cur_mask;
-    slot->idx.num_cards = hdr.num_cards;
-    slot->idx.payload = payload;
-    slot->idx.total_str_bytes = hdr.total_str_bytes;
-    slot->idx.lens = lens;
-    slot->idx.offsets = offsets;
-    slot->idx.linenum_orig = NULL;
-    ng_deck_index_build(&slot->idx);
+    slot->idx = hidx;
 
-    return &slot->idx;
+    return hidx;
 }
 #endif /* NGSPICE_OPT_GENERAL */
 
@@ -2331,17 +2813,26 @@ inp_optimize_zero_switch_subckts(struct card *working)
         return;
     }
 
+    NglibIdentSet dyn_params, outer_x_locals, ext_sub_refs;
+    nglib_iset_init(&dyn_params, 128);
+    nglib_iset_init(&outer_x_locals, 128);
+    nglib_iset_init(&ext_sub_refs, 128);
+    nglib_collect_dyn_param_sets(working, &dyn_params, &outer_x_locals, &ext_sub_refs);
+
     char **zeros = NULL;
     int nzeros = 0, cap_zeros = 0;
     for (int i = 0; i < ngparams; i++) {
         int is_last = 1;
         for (int j = i + 1; j < ngparams; j++) {
-            if (strcmp(gparams[i].name, gparams[j].name) == 0) {
+            if (strcasecmp(gparams[i].name, gparams[j].name) == 0) {
                 is_last = 0;
                 break;
             }
         }
-        if (is_last && nglib_is_literal_zero(gparams[i].rhs)) {
+        if (is_last && nglib_is_literal_zero(gparams[i].rhs) &&
+            !nglib_iset_has(&dyn_params, gparams[i].name) &&
+            !nglib_iset_has(&outer_x_locals, gparams[i].name))
+        {
             if (nzeros == cap_zeros) {
                 cap_zeros = cap_zeros ? cap_zeros * 2 : 16;
                 zeros = TREALLOC(char *, zeros, cap_zeros);
@@ -2401,7 +2892,7 @@ inp_optimize_zero_switch_subckts(struct card *working)
                 }
                 if (!mentions_zero) {
                     for (int zi = 0; zi < nzeros; zi++) {
-                        if (strstr(bs, zeros[zi]) != NULL) {
+                        if (nglib_contains_ident(bs, zeros[zi])) {
                             mentions_zero = TRUE;
                             break;
                         }
@@ -2410,7 +2901,9 @@ inp_optimize_zero_switch_subckts(struct card *working)
             }
             if (mentions_zero && d == 0) {
                 int folded = 0, dead = 0;
-                nglib_optimize_subckt_block(blk_head, blk_tail, zeros, nzeros, &folded, &dead);
+                nglib_optimize_subckt_block(blk_head, blk_tail, zeros, nzeros,
+                                            &dyn_params, &ext_sub_refs,
+                                            &folded, &dead);
             }
             c = blk_tail->nextcard;
         } else {
@@ -2418,6 +2911,9 @@ inp_optimize_zero_switch_subckts(struct card *working)
         }
     }
 
+    nglib_iset_free(&dyn_params);
+    nglib_iset_free(&outer_x_locals);
+    nglib_iset_free(&ext_sub_refs);
     for (int zi = 0; zi < nzeros; zi++)
         tfree(zeros[zi]);
     FREE(zeros);

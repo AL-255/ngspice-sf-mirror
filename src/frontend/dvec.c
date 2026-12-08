@@ -5,7 +5,9 @@
 #endif
 
 #include "ngspice/ngspice.h"
+#include "ngspice/cpdefs.h"
 #include "ngspice/dvec.h"
+#include "control.h"
 
 #if NGSPICE_OPT_GENERAL && !defined(SHARED_MODULE)
 #define NG_DVEC_POOL_CAP 512
@@ -145,6 +147,10 @@ struct dvec *dvec_alloc(/* NOT const -- assigned to char */ char *name,
 
     /* Set all fields to 0 */
     ZERO(rv, struct dvec);
+#if NGSPICE_OPT_GENERAL
+    if (ng_fe_tracked_dvec_cnt > 0)
+        ng_fe_obj_unregister_dvec(rv);
+#endif
 
     /* Set information on the vector from parameters. Note that storage for
      * the name string belongs to the dvec when this function returns. */
@@ -232,6 +238,10 @@ void dvec_realloc(struct dvec *v, int length, void *storage)
 
     v->v_length = length;
     v->v_alloc_length = length;
+#if NGSPICE_OPT_GENERAL
+    if (ng_fe_tracked_dvec_cnt > 0)
+        ng_fe_obj_unregister_dvec(v);
+#endif
 } /* end of function dvec_realloc */
 
 /* called from plotAddReal(Complex)Value, to increase
@@ -295,6 +305,9 @@ void dvec_free(struct dvec *v)
     if (v == (struct dvec *) NULL) {
         return;
     }
+#if NGSPICE_OPT_GENERAL
+    ng_fe_obj_unregister_dvec(v);
+#endif
 
     /* Free the various allocations */
     if (v->v_name) {

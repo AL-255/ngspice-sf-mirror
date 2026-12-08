@@ -548,14 +548,35 @@ is_binnable_type(int modtype)
 
 #if NGSPICE_OPT_GENERAL
 typedef struct {
-    uint64_t line_hash;
+    uint64_t line_hash1;
+    uint64_t line_hash2;
     size_t   line_len;
     double   vals[4];
     int      valid;
 } NgBinBoundsCacheSlot;
 
-#define NG_BIN_BOUNDS_CACHE_MASK 255
+#define NG_BIN_BOUNDS_CACHE_MASK 1023
 static NgBinBoundsCacheSlot s_bin_bounds_cache[NG_BIN_BOUNDS_CACHE_MASK + 1];
+
+static uint64_t
+ng_hash64_full_alt(const char *s, size_t n)
+{
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)n * 0xbf58476d1ce4e5b9ULL);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, s + i, sizeof(w));
+        h ^= w * 0xbf58476d1ce4e5b9ULL;
+        h = (h << 27) | (h >> 37);
+        h *= 0x94d049bb133111ebULL;
+    }
+    for (; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 0x94d049bb133111ebULL;
+    }
+    h ^= h >> 32;
+    return h;
+}
 #endif
 
 static void
@@ -600,18 +621,19 @@ ensure_modbin_cache(void)
 #if NGSPICE_OPT_GENERAL
             const char *mline = modtmp->INPmodLine->line;
             size_t mlen = strlen(mline);
-            size_t prefix_len = (mlen < 256) ? mlen : 256;
-            uint64_t mh = ng_fnv1a64_bytes(mline, prefix_len) ^ ((uint64_t)mlen * 1099511628211ULL);
-            NgBinBoundsCacheSlot *bs = &s_bin_bounds_cache[mh & NG_BIN_BOUNDS_CACHE_MASK];
-            if (bs->valid && bs->line_hash == mh && bs->line_len == mlen) {
+            uint64_t mh1 = ng_fnv1a64_bytes(mline, mlen);
+            uint64_t mh2 = ng_hash64_full_alt(mline, mlen);
+            NgBinBoundsCacheSlot *bs = &s_bin_bounds_cache[(mh1 ^ mh2) & NG_BIN_BOUNDS_CACHE_MASK];
+            if (bs->valid && bs->line_hash1 == mh1 && bs->line_hash2 == mh2 && bs->line_len == mlen) {
                 memcpy(parse_values, bs->vals, sizeof(parse_values));
             } else {
                 if (!parse_line(modtmp->INPmodLine->line, model_tokens, 4, parse_values, parse_found))
                     continue;
-                bs->line_hash = mh;
-                bs->line_len  = mlen;
+                bs->line_hash1 = mh1;
+                bs->line_hash2 = mh2;
+                bs->line_len   = mlen;
                 memcpy(bs->vals, parse_values, sizeof(parse_values));
-                bs->valid     = 1;
+                bs->valid      = 1;
             }
 #else
             if (!parse_line(modtmp->INPmodLine->line, model_tokens, 4, parse_values, parse_found))

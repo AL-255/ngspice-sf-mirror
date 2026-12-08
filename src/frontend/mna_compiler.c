@@ -531,6 +531,7 @@ typedef struct {
     uint64_t *ht_hashes;
     size_t   ht_cap;
     double   base_cshunt;
+    int      no_auto_gnd;
 } MnaNodeTable;
 
 static void
@@ -546,6 +547,7 @@ nodetab_init(MnaNodeTable *nt, size_t est_nodes, double cshunt_val)
     for (size_t i = 0; i < hcap; i++) nt->ht_slots[i] = -1;
     nt->ht_hashes = (uint64_t *)calloc(hcap, sizeof(uint64_t));
     nt->base_cshunt = (cshunt_val > 0.0) ? cshunt_val : 1e-16;
+    nt->no_auto_gnd = cp_getvar("no_auto_gnd", CP_BOOL, NULL, 0) ? 1 : 0;
 
     uint64_t h = fnv1a_bytes("0", 1);
     size_t idx = (size_t)h & (nt->ht_cap - 1);
@@ -597,7 +599,7 @@ static int
 nodetab_intern(MnaNodeTable *nt, StrSlice s)
 {
     if (s.len == 0 || (s.len == 1 && s.p[0] == '0') ||
-        (s.len == 3 && slice_eq_cstr_ci(s, "gnd")))
+        (!nt->no_auto_gnd && s.len == 3 && slice_eq_cstr_ci(s, "gnd")))
         return 0;
 
     if ((size_t)(nt->count + 1) * 2 >= nt->ht_cap)
@@ -727,6 +729,42 @@ extract_subckt_scope(const char *name, size_t len)
     return sc;
 }
 
+static void
+mna_scan_exp_fast_tokens(const char *line, int is_unset, int *exp_fast_io)
+{
+    if (!line || !exp_fast_io)
+        return;
+    for (const char *p = line; *p; p++) {
+        if (tolower((unsigned char)*p) == 'e' && strncasecmp(p, "exp_fast", 8) == 0) {
+            int left_ok = (p == line) ||
+                          (!isalnum((unsigned char)p[-1]) && p[-1] != '_' && p[-1] != '.' && p[-1] != '-');
+            if (!left_ok) {
+                p += 7;
+                continue;
+            }
+            const char *q = p + 8;
+            if (isalnum((unsigned char)*q) || *q == '_') {
+                p += 7;
+                continue;
+            }
+            while (*q == ' ' || *q == '\t')
+                q++;
+            if (is_unset) {
+                if (is_tok_delim(*q) || *q == ';')
+                    *exp_fast_io = 0;
+            } else if (*q == '=') {
+                q++;
+                while (*q == ' ' || *q == '\t')
+                    q++;
+                *exp_fast_io = (atoi(q) != 0);
+            } else if (is_tok_delim(*q) || *q == ';') {
+                *exp_fast_io = 1;
+            }
+            p += 7;
+        }
+    }
+}
+
 static int
 detect_exp_fast_and_opts(const struct card *options,
                          const struct card *com_options,
@@ -741,10 +779,11 @@ detect_exp_fast_and_opts(const struct card *options,
         exp_fast = 1;
 
     int cp_num = 0;
-    if (cp_getvar("exp_fast", CP_NUM, &cp_num, 0) && cp_num != 0)
-        exp_fast = 1;
-    else if (cp_getvar("exp_fast", CP_BOOL, NULL, 0))
-        exp_fast = 1;
+    bool cp_bool = FALSE;
+    if (cp_getvar("exp_fast", CP_NUM, &cp_num, 0))
+        exp_fast = (cp_num != 0);
+    else if (cp_getvar("exp_fast", CP_BOOL, &cp_bool, 0))
+        exp_fast = cp_bool ? 1 : 0;
 
     double csh = 0.0;
     if (cp_getvar("cshunt", CP_REAL, &csh, 0) && csh > 0.0)
@@ -760,18 +799,7 @@ detect_exp_fast_and_opts(const struct card *options,
             if (!c->line) continue;
             if (strstr(c->line, "savecurrents") != NULL)
                 *out_savecurrents = 1;
-            const char *ef = strstr(c->line, "exp_fast");
-            if (ef) {
-                ef += 8;
-                while (*ef == ' ' || *ef == '\t') ef++;
-                if (*ef == '=') {
-                    ef++;
-                    while (*ef == ' ' || *ef == '\t') ef++;
-                    exp_fast = (atoi(ef) != 0);
-                } else if (is_tok_delim(*ef)) {
-                    exp_fast = 1;
-                }
-            }
+            mna_scan_exp_fast_tokens(c->line, 0, &exp_fast);
             const char *cs = strstr(c->line, "cshunt");
             if (cs && (cs == c->line || isspace((unsigned char)cs[-1]))) {
                 cs += 6;
@@ -809,19 +837,12 @@ detect_exp_fast_and_opts(const struct card *options,
         const char *s = wl->wl_word;
         if (!s) continue;
         while (*s == ' ' || *s == '\t') s++;
-        if (ciprefix("option", s)) {
-            const char *ef = strstr(s, "exp_fast");
-            if (ef) {
-                ef += 8;
-                while (*ef == ' ' || *ef == '\t') ef++;
-                if (*ef == '=') {
-                    ef++;
-                    while (*ef == ' ' || *ef == '\t') ef++;
-                    exp_fast = (atoi(ef) != 0);
-                } else if (is_tok_delim(*ef)) {
-                    exp_fast = 1;
-                }
-            }
+        if (ciprefix("option", s) && (s[6] == '\0' || isspace((unsigned char)s[6]) || s[6] == 's' || s[6] == 'S')) {
+            mna_scan_exp_fast_tokens(s, 0, &exp_fast);
+        } else if (ciprefix("set", s) && isspace((unsigned char)s[3])) {
+            mna_scan_exp_fast_tokens(s, 0, &exp_fast);
+        } else if (ciprefix("unset", s) && isspace((unsigned char)s[5])) {
+            mna_scan_exp_fast_tokens(s, 1, &exp_fast);
         }
     }
     return exp_fast;
@@ -852,12 +873,17 @@ scan_text_for_refs(const char *text, StrSet *prot_nodes, StrSet *prot_devs, int 
                 strset_add_slice(prot_devs, sl);
                 strset_add_slice(prot_nodes, sl);
             }
+            if (*p == '[') {
+                while (*p && *p != ']') p++;
+                if (*p == ']') p++;
+            }
             continue;
         }
 
         if (isalpha((unsigned char)*p) || *p == '_' || (*p >= '0' && *p <= '9')) {
             const char *ts = p;
-            while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '.' || *p == '#' || *p == '$' || *p == ':'))
+            while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '.' || *p == '#' || *p == '$' || *p == ':' ||
+                          *p == '[' || *p == ']' || *p == '<' || *p == '>'))
                 p++;
             size_t tlen = (size_t)(p - ts);
             const char *q = p;
@@ -897,7 +923,11 @@ scan_text_for_refs(const char *text, StrSet *prot_nodes, StrSet *prot_devs, int 
                 if (!slice_eq_cstr_ci(sl, ".save") && !slice_eq_cstr_ci(sl, "save") &&
                     !slice_eq_cstr_ci(sl, "write") && !slice_eq_cstr_ci(sl, "tran") &&
                     !slice_eq_cstr_ci(sl, "ac") && !slice_eq_cstr_ci(sl, "dc") &&
-                    !slice_eq_cstr_ci(sl, "op") && !slice_eq_cstr_ci(sl, "all")) {
+                    !slice_eq_cstr_ci(sl, "op") && !slice_eq_cstr_ci(sl, "all") &&
+                    !slice_eq_cstr_ci(sl, "pz") && !slice_eq_cstr_ci(sl, "noise") &&
+                    !slice_eq_cstr_ci(sl, "sens") && !slice_eq_cstr_ci(sl, "disto") &&
+                    !slice_eq_cstr_ci(sl, "tf") && !slice_eq_cstr_ci(sl, "four") &&
+                    !slice_eq_cstr_ci(sl, "alter") && !slice_eq_cstr_ci(sl, "altermod")) {
                     strset_add_slice(prot_nodes, sl);
                     strset_add_slice(prot_devs, sl);
                 }
@@ -945,6 +975,7 @@ typedef struct {
     uint8_t      has_dtemp;
     uint8_t      is_5v_mod;
     uint8_t      is_sym_ds;
+    uint8_t      is_prot_dev;
     uint8_t      n_mparams;
     double       val;              /* R: ohms | C_PLAIN: c_sum | C_MIM: m_sum | M4: m_sum | V: dc_val */
     double       val2;             /* C_PLAIN: c_max | C_MIM: scale */
@@ -982,13 +1013,15 @@ card_terminal_count_fast(const char *line, char c0, const StrSet *all_models)
         }
         case 'q': {
             const char *cur = line;
-            StrSlice toks[6];
+            StrSlice toks[8];
             int nt = 0;
-            while (nt < 6 && next_spice_tok(&cur, &toks[nt])) nt++;
-            if (nt >= 5 && strset_has_slice(all_models, toks[4]))
-                return 3;
-            if (nt >= 6 && strset_has_slice(all_models, toks[5]))
-                return 4;
+            while (nt < 8 && next_spice_tok(&cur, &toks[nt])) nt++;
+            for (int k = 4; k < nt && k <= 6; k++) {
+                if (memchr(toks[k].p, '=', toks[k].len) != NULL)
+                    break;
+                if (strset_has_slice(all_models, toks[k]))
+                    return k - 1;
+            }
             return 3;
         }
         case 'm': {
@@ -1371,8 +1404,18 @@ classify_card_after_terms(MnaCardRec *rec,
             return;
         }
 
-        if (has_temper_substr(after_terms))
+        if (has_temper_substr(after_terms)) {
+            /* Even on temper C cards, record any deduplicated cap .model token so it gets rewritten! */
+            StrSlice mtok = t3;
+            do {
+                if (memchr(mtok.p, '=', mtok.len) == NULL && strset_has_slice(cap_models, mtok)) {
+                    rec->orig_cap_mod = mtok;
+                    rec->canon_cap_mod = strmap_get_slice(cap_mod_canon, mtok);
+                    break;
+                }
+            } while (next_spice_tok(&cur, &mtok));
             return;
+        }
         StrSlice val_tok = t3;
         if (t3.len == 2 && (t3.p[0] == 'c' || t3.p[0] == 'C') && t3.p[1] == '=') {
             if (!next_spice_tok(&cur, &val_tok)) return;
@@ -1381,10 +1424,29 @@ classify_card_after_terms(MnaCardRec *rec,
             val_tok.len = t3.len - 2;
         }
         double cval = 0.0;
-        if (!parse_spice_number(val_tok, &cval) || cval < 0.0)
+        if (!parse_spice_number(val_tok, &cval) || cval < 0.0) {
+            StrSlice mtok;
+            while (next_spice_tok(&cur, &mtok)) {
+                if (memchr(mtok.p, '=', mtok.len) == NULL && strset_has_slice(cap_models, mtok)) {
+                    rec->orig_cap_mod = mtok;
+                    rec->canon_cap_mod = strmap_get_slice(cap_mod_canon, mtok);
+                    break;
+                }
+            }
             return;
-        if (next_spice_tok(&cur, &t4))
+        }
+        if (next_spice_tok(&cur, &t4)) {
+            /* Value + model form: e.g. 'C1 a b 1p cmod2 [params...]' */
+            StrSlice mtok = t4;
+            do {
+                if (memchr(mtok.p, '=', mtok.len) == NULL && strset_has_slice(cap_models, mtok)) {
+                    rec->orig_cap_mod = mtok;
+                    rec->canon_cap_mod = strmap_get_slice(cap_mod_canon, mtok);
+                    break;
+                }
+            } while (next_spice_tok(&cur, &mtok));
             return;
+        }
 
         rec->kind = MC_C_PLAIN;
         rec->val = cval;
@@ -1619,7 +1681,22 @@ mna_compile_expanded_deck(struct card *deck_head,
                 has_exotic_devs = 1;
         } else if (c0 == 'n' || c0 == 'k' || c0 == 'p' || c0 == 'y')
             has_exotic_devs = 1;
-        else if (c0 == '.') {
+        else if ((c0 == 'e' || c0 == 'g' || c0 == 'f' || c0 == 'h') &&
+                 (strstr(l, "poly") != NULL || strstr(l, "POLY") != NULL)) {
+            /* Bail out cleanly on un-translated SPICE 2G6 POLY controlled sources (non-XSPICE builds) */
+            const char *cur = l;
+            StrSlice tk;
+            int ti = 0;
+            while (next_spice_tok(&cur, &tk)) {
+                if (ti >= 3 && tk.len >= 4 && strncasecmp(tk.p, "poly", 4) == 0 &&
+                    (tk.len == 4 || tk.p[4] == '('))
+                {
+                    has_exotic_devs = 1;
+                    break;
+                }
+                ti++;
+            }
+        } else if (c0 == '.') {
             if (ciprefix(".ac", l) || ciprefix(".pz", l) || ciprefix(".noise", l) ||
                 ciprefix(".sens", l) || ciprefix(".disto", l) || ciprefix(".tf", l) ||
                 ciprefix(".sp", l))
@@ -1631,7 +1708,8 @@ mna_compile_expanded_deck(struct card *deck_head,
         if (!s) continue;
         while (*s == ' ' || *s == '\t') s++;
         if (ciprefix("ac ", s) || ciprefix("pz ", s) || ciprefix("noise ", s) ||
-            ciprefix("sens ", s) || ciprefix("disto ", s) || ciprefix("tf ", s))
+            ciprefix("sens ", s) || ciprefix("disto ", s) || ciprefix("tf ", s) ||
+            ciprefix("sp ", s))
             has_ac_or_smallsig = 1;
     }
 
@@ -1654,6 +1732,7 @@ mna_compile_expanded_deck(struct card *deck_head,
     /* 1. Collect .model names, deduplicate identical capacitor `.model` cards, and scan control/B/E/F/H refs */
     int has_explicit_save = 0;
     int has_save_all = savecurrents;
+    int has_altermod = 0;
 
     for (const wordlist *wl = wl_first; wl; wl = wl->wl_next) {
         const char *s = wl->wl_word;
@@ -1662,6 +1741,10 @@ mna_compile_expanded_deck(struct card *deck_head,
             if (strstr(s, " all") != NULL) has_save_all = 1;
             else has_explicit_save = 1;
             scan_text_for_refs(s + 5, &prot_nodes, &prot_devs, 1);
+        } else if (ciprefix(".tf", s) || ciprefix(".four", s) || ciprefix(".meas", s) ||
+                   ciprefix(".dc", s) || ciprefix(".noise", s) || ciprefix(".pz", s) ||
+                   ciprefix(".sens", s) || ciprefix(".disto", s)) {
+            scan_text_for_refs(s, &prot_nodes, &prot_devs, 1);
         } else {
             scan_text_for_refs(s, &prot_nodes, &prot_devs, 0);
         }
@@ -1689,10 +1772,20 @@ mna_compile_expanded_deck(struct card *deck_head,
             if (strstr(s, " all") != NULL) has_save_all = 1;
             else has_explicit_save = 1;
             scan_text_for_refs(s + 4, &prot_nodes, &prot_devs, 1);
+        } else if (ciprefix("altermod", s)) {
+            has_altermod = 1;
+            scan_text_for_refs(s + 8, &prot_nodes, &prot_devs, 1);
+            scan_text_for_refs(s + 8, &altered_devs, &altered_devs, 1);
         } else if (ciprefix("alter", s)) {
             scan_text_for_refs(s + 5, &prot_nodes, &prot_devs, 1);
             scan_text_for_refs(s + 5, &altered_devs, &altered_devs, 1);
-        } else if (ciprefix("print", s) || ciprefix("plot", s) ||
+        } else if (ciprefix("dc ", s) || ciprefix("noise ", s) || ciprefix("pz ", s) ||
+                   ciprefix("sens ", s) || ciprefix("disto ", s) || ciprefix("tf ", s) ||
+                   ciprefix("four ", s)) {
+            scan_text_for_refs(s, &prot_nodes, &prot_devs, 1);
+        } else if (ciprefix("print", s) || ciprefix("plot", s) || ciprefix("iplot", s) ||
+                   ciprefix("hardcopy", s) || ciprefix("asciiplot", s) ||
+                   ciprefix("fft", s) || ciprefix("spec", s) || ciprefix("linearize", s) ||
                    ciprefix("let", s) || ciprefix("meas", s) || ciprefix("wrdata", s)) {
             if (ciprefix("print", s) && strstr(s, " all") != NULL)
                 has_save_all = 1;
@@ -1711,6 +1804,12 @@ mna_compile_expanded_deck(struct card *deck_head,
                 StrSlice t_dot, t_mname, t_mtype;
                 if (!next_spice_tok(&cur, &t_dot) || !next_spice_tok(&cur, &t_mname) || !next_spice_tok(&cur, &t_mtype))
                     continue;
+                const char *body_start = cur;
+                const char *lp = (const char *)memchr(t_mtype.p, '(', t_mtype.len);
+                if (lp) {
+                    body_start = lp;
+                    t_mtype.len = (size_t)(lp - t_mtype.p);
+                }
                 strset_add_slice(&all_models, t_mname);
                 const char *dot = (const char *)memchr(t_mname.p, '.', t_mname.len);
                 if (dot && dot > t_mname.p && !(t_mname.len > 2 && t_mname.p[1] == '.')) {
@@ -1719,25 +1818,31 @@ mna_compile_expanded_deck(struct card *deck_head,
                 }
                 if (slice_eq_cstr_ci(t_mtype, "c") && !has_temper_substr(l)) {
                     strset_add_slice(&cap_models, t_mname);
-                    const char *body_s = cur;
-                    while (*body_s == ' ' || *body_s == '\t') body_s++;
-                    StrSlice body_sl = { body_s, strlen(body_s) };
-                    while (body_sl.len > 0 && isspace((unsigned char)body_sl.p[body_sl.len - 1]))
-                        body_sl.len--;
-                    if (body_sl.len > 0) {
-                        const char *existing = strmap_get_slice(&cap_mod_by_body, body_sl);
-                        if (existing) {
-                            StrSlice ex_sl = { existing, strlen(existing) };
-                            strmap_put_slices(&cap_mod_canon, t_mname, ex_sl);
-                            l[0] = '*';
-                            st.cap_models_deduped++;
-                        } else {
-                            strmap_put_slices(&cap_mod_by_body, body_sl, t_mname);
+                    if (!has_altermod) {
+                        const char *body_s = body_start;
+                        while (*body_s == ' ' || *body_s == '\t') body_s++;
+                        StrSlice body_sl = { body_s, strlen(body_s) };
+                        while (body_sl.len > 0 && isspace((unsigned char)body_sl.p[body_sl.len - 1]))
+                            body_sl.len--;
+                        if (body_sl.len > 0) {
+                            const char *existing = strmap_get_slice(&cap_mod_by_body, body_sl);
+                            if (existing) {
+                                StrSlice ex_sl = { existing, strlen(existing) };
+                                strmap_put_slices(&cap_mod_canon, t_mname, ex_sl);
+                                l[0] = '*';
+                                st.cap_models_deduped++;
+                            } else {
+                                strmap_put_slices(&cap_mod_by_body, body_sl, t_mname);
+                            }
                         }
                     }
                 }
             } else if (ciprefix(".ic", l) || ciprefix(".nodeset", l) ||
-                       ciprefix(".meas", l) || ciprefix(".save", l)) {
+                       ciprefix(".meas", l) || ciprefix(".save", l) ||
+                       ciprefix(".dc", l) || ciprefix(".noise", l) ||
+                       ciprefix(".pz", l) || ciprefix(".sens", l) ||
+                       ciprefix(".disto", l) || ciprefix(".tf", l) ||
+                       ciprefix(".four", l)) {
                 scan_text_for_refs(l, &prot_nodes, &prot_devs, 1);
             }
             continue;
@@ -1836,13 +1941,20 @@ mna_compile_expanded_deck(struct card *deck_head,
             if (id != 0) {
                 if (strset_has_slice(&prot_nodes, tn)) {
                     nt.nodes[id].is_protected = 1;
-                } else if (!has_explicit_outputs && memchr(tn.p, '.', tn.len) == NULL) {
+                } else if (!has_explicit_outputs && (!is_exp_fast || memchr(tn.p, '.', tn.len) == NULL)) {
                     nt.nodes[id].is_protected = 1;
                 }
             }
         }
         if (!ok)
             continue;
+
+        if (strset_has_slice(&prot_devs, tdev) || strset_has_slice(&altered_devs, tdev) ||
+            has_save_all ||
+            (!has_explicit_outputs && (c0 == 'v' || (!is_exp_fast && memchr(tdev.p, '.', tdev.len) == NULL))))
+        {
+            rec->is_prot_dev = 1;
+        }
 
         rec->rest_after_terms = cur;
         classify_card_after_terms(rec, cur, &all_models, &cap_models, &cap_mod_canon);
@@ -1869,10 +1981,7 @@ mna_compile_expanded_deck(struct card *deck_head,
                 is_pure_dc = 1;
             }
 
-            int dev_is_prot = strset_has_slice(&prot_devs, rec->dev_tok);
-            if (!has_explicit_outputs && memchr(rec->dev_tok.p, '.', rec->dev_tok.len) == NULL) {
-                dev_is_prot = 1;
-            }
+            int dev_is_prot = rec->is_prot_dev;
 
             if (is_pure_dc && dc_val == 0.0 && !dev_is_prot) {
                 if (u == v) {
@@ -1957,7 +2066,8 @@ mna_compile_expanded_deck(struct card *deck_head,
                 if (nt.nodes[u].parent != u || nt.nodes[u].is_protected)
                     continue;
                 int ri = r_inc1[u];
-                if (other_deg[u] == 0 && r_deg[u] == 1 && ri >= 0 && !recs[ri].deleted) {
+                if (other_deg[u] == 0 && r_deg[u] == 1 && ri >= 0 &&
+                    !recs[ri].deleted && !recs[ri].is_prot_dev) {
                     int a = recs[ri].nids[0], b = recs[ri].nids[1];
                     int other = (a == u) ? b : a;
                     if (cshunt_val <= 0.0 || other == 0) {
@@ -1981,7 +2091,8 @@ mna_compile_expanded_deck(struct card *deck_head,
                 int r1 = r_inc1[u], r2 = r_inc2[u];
                 if (other_deg[u] == 0 && r_deg[u] == 2 &&
                     r1 >= 0 && r2 >= 0 && r1 != r2 &&
-                    !recs[r1].deleted && !recs[r2].deleted) {
+                    !recs[r1].deleted && !recs[r2].deleted &&
+                    !recs[r1].is_prot_dev && !recs[r2].is_prot_dev) {
                     int end1 = (recs[r1].nids[0] == u) ? recs[r1].nids[1] : recs[r1].nids[0];
                     int end2 = (recs[r2].nids[0] == u) ? recs[r2].nids[1] : recs[r2].nids[0];
                     if (end1 == u || end2 == u) continue;
@@ -2558,7 +2669,7 @@ mna_compile_expanded_deck(struct card *deck_head,
 
     for (int i = 0; i < n_recs; i++) {
         MnaCardRec *rec = &recs[i];
-        if (rec->deleted) continue;
+        if (rec->deleted || rec->is_prot_dev) continue;
 
         if (rec->kind == MC_C_PLAIN) {
             int u = rec->nids[0], v = rec->nids[1];
@@ -2792,17 +2903,25 @@ mna_compile_expanded_deck(struct card *deck_head,
         } else if (rec->kind == MC_C_OTHER && rec->canon_cap_mod != NULL && rec->orig_cap_mod.len > 0) {
             const char *s1 = nt.nodes[rec->nids[0]].name;
             const char *s2 = nt.nodes[rec->nids[1]].name;
+            size_t pre_len = (rec->orig_cap_mod.p >= rec->rest_after_terms)
+                             ? (size_t)(rec->orig_cap_mod.p - rec->rest_after_terms) : 0;
             const char *tail_after_mod = rec->orig_cap_mod.p + rec->orig_cap_mod.len;
             size_t l1 = strlen(s1), l2 = strlen(s2);
             size_t clen = strlen(rec->canon_cap_mod);
             size_t tlen = strlen(tail_after_mod);
-            size_t need = rec->dev_tok.len + l1 + l2 + clen + tlen + 16;
+            size_t need = rec->dev_tok.len + l1 + l2 + pre_len + clen + tlen + 16;
             char *nl = TMALLOC(char, need);
             size_t pos = 0;
             memcpy(nl + pos, rec->dev_tok.p, rec->dev_tok.len); pos += rec->dev_tok.len;
             nl[pos++] = ' '; memcpy(nl + pos, s1, l1); pos += l1;
             nl[pos++] = ' '; memcpy(nl + pos, s2, l2); pos += l2;
-            nl[pos++] = ' '; memcpy(nl + pos, rec->canon_cap_mod, clen); pos += clen;
+            if (pre_len > 0) {
+                memcpy(nl + pos, rec->rest_after_terms, pre_len);
+                pos += pre_len;
+            } else {
+                nl[pos++] = ' ';
+            }
+            memcpy(nl + pos, rec->canon_cap_mod, clen); pos += clen;
             memcpy(nl + pos, tail_after_mod, tlen); pos += tlen;
             nl[pos] = '\0';
             tfree(rec->card->line);

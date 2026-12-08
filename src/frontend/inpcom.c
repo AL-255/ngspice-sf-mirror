@@ -94,12 +94,17 @@ typedef struct {
 } NgLibSecCache;
 
 static uint32_t nglib_current_compat_mask(void);
+static uint64_t nglib_build_algo_sig(void);
+static const char *nglib_get_auto_cache_dir(void);
+static int nglib_line_has_mc_random_fn(const char *s);
+static void nglib_flush_retired_indices(void);
 static void nglib_get_stat_mtime(const struct stat *st, time_t *sec, long *nsec);
 static struct NgDeckIndex *ng_deck_index_create_from_cards(struct card *first,
                                                            struct card *stop_excl);
 static void ng_deck_index_destroy(struct NgDeckIndex *idx);
 static const struct NgDeckIndex *nglib_get_cached_index(const char *blob_path);
-static int nglib_precompile_ex(const char *in_file, const char *out_file, int silent);
+static int nglib_precompile_ex(const char *in_file, const char *out_file, int silent, int auto_mode);
+static char *inp_pathresolve_at(const char *name, const char *dir_name);
 static void ng_deck_index_splice_multi(struct card *deck_root,
                                        int n_anchors,
                                        struct card **anchors,
@@ -746,6 +751,131 @@ static struct card *ng_inc_cache_materialize(const NgIncCacheEntry *e)
     return head;
 }
 
+static bool
+inp_query_cp_exp_fast(bool def_val)
+{
+    int ef_num = 0;
+    bool ef_bool = FALSE;
+    if (cp_getvar("exp_fast", CP_NUM, &ef_num, 0))
+        return ef_num != 0;
+    if (cp_getvar("exp_fast", CP_BOOL, &ef_bool, 0))
+        return ef_bool;
+    return def_val;
+}
+
+/* Word-boundary-safe exp_fast option scanner on .option/.options or .control option/set lines */
+static void
+inp_check_exp_fast_line(const char *ls, int in_ctrl, bool *ef_io)
+{
+    if (!ls || !*ls || *ls == '*' || !ef_io)
+        return;
+    bool check_line = FALSE;
+    bool is_unset = FALSE;
+    if (!in_ctrl) {
+        if (ciprefix(".opt", ls))
+            check_line = TRUE;
+    } else {
+        if (ciprefix("option", ls) && (ls[6] == '\0' || isspace_c(ls[6]) || ls[6] == 's' || ls[6] == 'S'))
+            check_line = TRUE;
+        else if (ciprefix("set", ls) && isspace_c(ls[3]))
+            check_line = TRUE;
+        else if (ciprefix("unset", ls) && isspace_c(ls[5])) {
+            check_line = TRUE;
+            is_unset = TRUE;
+        }
+    }
+    if (!check_line)
+        return;
+
+    for (const char *p = ls; *p; p++) {
+        if (tolower_c(*p) == 'e' && strncasecmp(p, "exp_fast", 8) == 0) {
+            bool left_ok = (p == ls) || (!isalnum_c(p[-1]) && p[-1] != '_' && p[-1] != '.' && p[-1] != '-');
+            if (!left_ok) {
+                p += 7;
+                continue;
+            }
+            const char *q = p + 8;
+            if (isalnum_c(*q) || *q == '_') {
+                p += 7;
+                continue;
+            }
+            while (*q == ' ' || *q == '\t')
+                q++;
+            if (is_unset) {
+                if (*q == '\0' || isspace_c(*q) || *q == ';')
+                    *ef_io = FALSE;
+            } else if (*q == '=') {
+                q++;
+                while (*q == ' ' || *q == '\t')
+                    q++;
+                *ef_io = (atoi(q) != 0);
+            } else if (*q == '\0' || isspace_c(*q) || *q == ';') {
+                *ef_io = TRUE;
+            }
+            p += 7;
+        }
+    }
+}
+
+static void
+ng_inc_collect_transitive_file(NgIncCacheEntry *e, const char *resolved_file, int depth, bool *abort_mc)
+{
+    if (!resolved_file || !*resolved_file || depth > 16 || *abort_mc)
+        return;
+    for (int i = 0; i < e->num_deps; i++) {
+        if (strcmp(e->deps[i].path, resolved_file) == 0)
+            return;
+    }
+    if (ng_inc_add_dep(e, resolved_file) < 0)
+        return;
+
+    FILE *fp = fopen(resolved_file, "r");
+    if (!fp)
+        return;
+    char *fdir = ngdirname(resolved_file);
+    char lbuf[2048];
+    while (fgets(lbuf, (int)sizeof(lbuf), fp) != NULL) {
+        const char *s = skip_ws(lbuf);
+        if (*s != '.')
+            continue;
+        bool is_inc = (ciprefix(".include", s) ||
+                       (ciprefix(".inc", s) && isspace_c(s[4])));
+        bool is_lib = (!is_inc && ciprefix(".lib", s) && !ciprefix(".libsave", s) &&
+                       isspace_c(s[4]));
+        if (!is_inc && !is_lib)
+            continue;
+        const char *p = skip_non_ws(s);
+        p = skip_ws(p);
+        char ftok[512];
+        size_t fl = 0;
+        if (*p == '"' || *p == '\'') {
+            char q = *p++;
+            while (*p && *p != q && fl + 1 < sizeof(ftok))
+                ftok[fl++] = *p++;
+            if (*p == q) p++;
+        } else {
+            while (*p && !isspace_c(*p) && fl + 1 < sizeof(ftok))
+                ftok[fl++] = *p++;
+        }
+        ftok[fl] = '\0';
+        if (fl == 0)
+            continue;
+        if (is_lib) {
+            /* Distinguish '.lib <file> <section>' (2 args) from '.lib <section_header>' (1 arg) */
+            p = skip_ws(p);
+            if (!*p || *p == '*' || *p == '$' || *p == ';')
+                continue;
+        }
+        char *child = inp_pathresolve_at(ftok, fdir);
+        if (child) {
+            ng_inc_collect_transitive_file(e, child, depth + 1, abort_mc);
+            tfree(child);
+        }
+    }
+    tfree(fdir);
+    fclose(fp);
+}
+
 static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
                                uint32_t pre_mask, uint32_t post_mask,
                                bool inc_had_if, const struct card *cards)
@@ -804,7 +934,7 @@ static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
             if (!*s || *s == '*')
                 continue;
             if (*s == '+') {
-                if (!prev_param || strstr(s, "gauss") || strstr(s, "unif") || strstr(s, "temper")) {
+                if (!prev_param || nglib_line_has_mc_random_fn(s) || strstr(s, "temper")) {
                     pure_ok = FALSE;
                     break;
                 }
@@ -816,7 +946,7 @@ static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
             } else if (ciprefix(".option", s) || ciprefix(".global", s)) {
                 prev_param = FALSE;
             } else if (ciprefix(".param", s)) {
-                if (strstr(s, "gauss") || strstr(s, "unif") || strstr(s, "temper")) {
+                if (nglib_line_has_mc_random_fn(s) || strstr(s, "temper")) {
                     pure_ok = FALSE;
                     break;
                 }
@@ -827,37 +957,11 @@ static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
             }
         }
         if (pure_ok && saw_lib) {
-            e->is_pure_pdk_lib = TRUE;
-            /* Compute deterministic 64-bit hash over card lines, sub-include deps, & resolved .lib file metadata */
-            uint64_t kh = 14695981039346656037ULL;
-            kh ^= (uint64_t)pre_mask;
-            kh *= 1099511628211ULL;
-            for (int di = 1; di < e->num_deps; di++) {
-                for (const char *rp = e->deps[di].path; *rp; rp++) {
-                    kh ^= (uint64_t)(unsigned char)*rp;
-                    kh *= 1099511628211ULL;
-                }
-                uint64_t meta[3] = {
-                    (uint64_t)e->deps[di].st_size,
-                    (uint64_t)e->deps[di].mtime_sec,
-                    (uint64_t)e->deps[di].mtime_nsec
-                };
-                const unsigned char *mb = (const unsigned char *)meta;
-                for (size_t bi = 0; bi < sizeof(meta); bi++) {
-                    kh ^= (uint64_t)mb[bi];
-                    kh *= 1099511628211ULL;
-                }
-            }
-            for (int k = 0; k < n; k++) {
+            /* Collect ALL transitively referenced .lib and .include files into e->deps
+             * so both ng_inc_is_valid() and the auto-.nglib cache key track every dependency! */
+            bool abort_mc = FALSE;
+            for (int k = 0; k < n && !abort_mc; k++) {
                 const char *s = skip_ws(e->lines[k]);
-                if (!*s || *s == '*')
-                    continue;
-                for (const char *t = s; *t; t++) {
-                    kh ^= (uint64_t)(unsigned char)*t;
-                    kh *= 1099511628211ULL;
-                }
-                kh ^= 0x0aULL;
-                kh *= 1099511628211ULL;
                 if (ciprefix(".lib", s) && !ciprefix(".libsave", s)) {
                     const char *p = skip_non_ws(s);
                     p = skip_ws(p);
@@ -867,38 +971,69 @@ static void ng_inc_cache_store(const char *resolved_path, const char *y_dir,
                         char q = *p++;
                         while (*p && *p != q && lp + 1 < sizeof(lpath))
                             lpath[lp++] = *p++;
+                        if (*p == q) p++;
                     } else {
                         while (*p && !isspace_c(*p) && lp + 1 < sizeof(lpath))
                             lpath[lp++] = *p++;
                     }
                     lpath[lp] = '\0';
-                    if (lp > 0) {
+                    p = skip_ws(p);
+                    if (lp > 0 && *p && *p != '*') {
                         char *lr = inp_pathresolve_at(lpath, e->dir_name);
                         if (lr) {
-                            for (const char *rp = lr; *rp; rp++) {
-                                kh ^= (uint64_t)(unsigned char)*rp;
-                                kh *= 1099511628211ULL;
-                            }
-                            struct stat lst;
-                            if (stat(lr, &lst) == 0) {
-                                time_t lms; long lmn;
-                                nglib_get_stat_mtime(&lst, &lms, &lmn);
-                                uint64_t lm[3] = { (uint64_t)lst.st_size, (uint64_t)lms, (uint64_t)lmn };
-                                const unsigned char *mb = (const unsigned char *)lm;
-                                for (size_t bi = 0; bi < sizeof(lm); bi++) {
-                                    kh ^= (uint64_t)mb[bi];
-                                    kh *= 1099511628211ULL;
-                                }
-                            }
+                            ng_inc_collect_transitive_file(e, lr, 0, &abort_mc);
                             tfree(lr);
                         }
                     }
                 }
             }
-            char bpath[256];
-            snprintf(bpath, sizeof(bpath), "/var/tmp/ngspice_auto_nglib_v1/pdk_%016llx.nglib",
-                     (unsigned long long)kh);
-            e->precomp_blob_path = copy(bpath);
+            const char *auto_dir = (!abort_mc) ? nglib_get_auto_cache_dir() : NULL;
+            if (auto_dir) {
+                e->is_pure_pdk_lib = TRUE;
+                /* Deterministic 64-bit hash over NGLIB_VERSION, build/algo sig, compat mask,
+                 * wrapper lines, and stat() (size + mtime) of ALL transitive .lib/.include deps! */
+                uint64_t kh = 14695981039346656037ULL;
+                uint64_t bsig = nglib_build_algo_sig();
+                kh ^= bsig;
+                kh *= 1099511628211ULL;
+                kh ^= (uint64_t)pre_mask;
+                kh *= 1099511628211ULL;
+                /* Note: di == 0 is the wrapper file itself, whose complete text is hashed
+                 * line-by-line below; di >= 1 hashes path + size + mtime of ALL transitive
+                 * .lib/.include dependencies so temp-dir wrapper copies hit the cache while
+                 * any edit to wrapper text OR any transitive .lib/.include invalidates it! */
+                for (int di = 1; di < e->num_deps; di++) {
+                    for (const char *rp = e->deps[di].path; *rp; rp++) {
+                        kh ^= (uint64_t)(unsigned char)*rp;
+                        kh *= 1099511628211ULL;
+                    }
+                    uint64_t meta[3] = {
+                        (uint64_t)e->deps[di].st_size,
+                        (uint64_t)e->deps[di].mtime_sec,
+                        (uint64_t)e->deps[di].mtime_nsec
+                    };
+                    const unsigned char *mb = (const unsigned char *)meta;
+                    for (size_t bi = 0; bi < sizeof(meta); bi++) {
+                        kh ^= (uint64_t)mb[bi];
+                        kh *= 1099511628211ULL;
+                    }
+                }
+                for (int k = 0; k < n; k++) {
+                    const char *s = skip_ws(e->lines[k]);
+                    if (!*s || *s == '*')
+                        continue;
+                    for (const char *t = s; *t; t++) {
+                        kh ^= (uint64_t)(unsigned char)*t;
+                        kh *= 1099511628211ULL;
+                    }
+                    kh ^= 0x0aULL;
+                    kh *= 1099511628211ULL;
+                }
+                char bpath[256];
+                snprintf(bpath, sizeof(bpath), "%s/pdk_%016llx.nglib",
+                         auto_dir, (unsigned long long)kh);
+                e->precomp_blob_path = copy(bpath);
+            }
         }
     }
     ng_inc_cache_count++;
@@ -2054,7 +2189,9 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
                         c_prev_endc = p;
                         if (ciprefix("meas", ls) || ciprefix(".if", ls) ||
                             ciprefix(".elseif", ls) || ciprefix(".else", ls) ||
-                            ciprefix(".endif", ls))
+                            ciprefix(".endif", ls) ||
+                            strstr(ls, "alterparam") != NULL ||
+                            strstr(ls, "mc_source") != NULL)
                         {
                             ctrl_safe = FALSE;
                             break;
@@ -3267,24 +3404,27 @@ inc_have_newcard:;
         memcpy(local_pdk, ng_pending_pdk_incs, (size_t)npdk * sizeof(NgPendingPdkInc));
         ng_num_pending_pdk_incs = 0;
 
-        /* Verify top-level deck has no .param overrides outside .subckt/.control */
-        bool top_has_param = FALSE;
+        /* Verify top-level deck has no .param overrides outside .subckt, no alterparam/mc_source
+         * inside .control, and no cross-wrapper .param interaction when npdk > 1 */
+        bool top_has_param = (npdk > 1);
         const char *ef_pdk = getenv("NGSPICE_EXP_FAST");
-        bool want_msd_7t = (ef_pdk && ef_pdk[0] != '\0' && ef_pdk[0] != '0');
+        bool want_msd_7t = inp_query_cp_exp_fast(ef_pdk && atoi(ef_pdk) != 0);
         int sub_d = 0, ctrl_d = 0;
         for (const struct card *tc = cc->nextcard; tc; tc = tc->nextcard) {
             const char *ls = skip_ws(tc->line);
             if (!*ls || *ls == '*') continue;
-            if (!want_msd_7t && strstr(ls, "exp_fast") != NULL)
-                want_msd_7t = TRUE;
             if (ciprefix(".control", ls)) { ctrl_d++; continue; }
             if (ciprefix(".endc", ls)) { if (ctrl_d > 0) ctrl_d--; continue; }
-            if (ctrl_d > 0) continue;
+            inp_check_exp_fast_line(ls, ctrl_d > 0, &want_msd_7t);
+            if (ctrl_d > 0) {
+                if (strstr(ls, "alterparam") != NULL || strstr(ls, "mc_source") != NULL)
+                    top_has_param = TRUE;
+                continue;
+            }
             if (ciprefix(".subckt", ls)) { sub_d++; continue; }
             if (ciprefix(".ends", ls)) { if (sub_d > 0) sub_d--; continue; }
             if (sub_d == 0 && (ciprefix(".param", ls) || ciprefix(".if", ls))) {
                 top_has_param = TRUE;
-                break;
             }
         }
 
@@ -3302,8 +3442,7 @@ inc_have_newcard:;
                 if (stat(ce->precomp_blob_path, &st_b) == 0) {
                     ngidx = nglib_get_cached_index(ce->precomp_blob_path);
                 }
-                if (!ngidx) {
-                    (void)mkdir("/var/tmp/ngspice_auto_nglib_v1", 0777);
+                if (!ngidx && nglib_get_auto_cache_dir() != NULL) {
                     char *saved_title = new_title;
                     new_title = NULL;
                     bool saved_has_if = has_if;
@@ -3314,7 +3453,7 @@ inc_have_newcard:;
                         memcpy(saved_arr, ng_pending_nglibs, (size_t)saved_pend * sizeof(NgPendingSplice));
                     ng_num_pending_nglibs = 0;
 
-                    int prc = nglib_precompile_ex(ce->resolved_path, ce->precomp_blob_path, 1);
+                    int prc = nglib_precompile_ex(ce->resolved_path, ce->precomp_blob_path, 1, 1);
 
                     tfree(new_title);
                     new_title = saved_title;
@@ -3381,6 +3520,7 @@ inc_have_newcard:;
         }
         ng_num_pending_nglibs = 0;
         ng_deck_index_splice_multi(cc, n, anchors, indices, tags, &line_number, 1);
+        nglib_flush_retired_indices();
     }
 #endif
 
@@ -4469,8 +4609,9 @@ static char *get_model_name(char *line, int num_terminals)
     for (i = 0; i < num_terminals; i++)
         beg_ptr = skip_token(beg_ptr); // Eat terminal.
 
-    if (*line == 'r') /* special dealing for r models */
-        if ((*beg_ptr == '+') || (*beg_ptr == '-') ||
+    if (*line == 'r' || *line == 'c' || *line == 'l') /* special dealing for r/c/l value+model forms */
+        if ((*beg_ptr == '+') || (*beg_ptr == '-') || (*beg_ptr == '.') ||
+                (*beg_ptr == '{') || (*beg_ptr == '\'') ||
                 isdigit_c(*beg_ptr)) { /* looking for a value before model */
             beg_ptr = skip_token(beg_ptr); /* Skip the value, */
         }
@@ -4758,20 +4899,22 @@ void comment_out_unused_subckt_models(struct card *start_card)
     bool processing_subckt = FALSE, remove_subckt = FALSE, has_models = FALSE;
     bool has_xm_inlined = FALSE;
     const char *ef_env = getenv("NGSPICE_EXP_FAST");
-    bool want_msd_lib = (ef_env && ef_env[0] != '\0' && ef_env[0] != '0');
-    int skip_control = 0, nested_subckt = 0;
+    bool want_msd_lib = inp_query_cp_exp_fast(ef_env && atoi(ef_env) != 0);
+    int skip_control = 0, nested_subckt = 0, scan_ctrl = 0;
 
     used_subckts = nlist_allocate(100);
     used_models = nlist_allocate(100);
 
     for (card = start_card; card; card = card->nextcard) {
         const char *ls_c = skip_ws(card->line);
+        if (ciprefix(".control", ls_c)) { scan_ctrl++; continue; }
+        if (ciprefix(".endc", ls_c)) { if (scan_ctrl > 0) scan_ctrl--; continue; }
         if (ciprefix(".model", ls_c))
             has_models = TRUE;
         if (ciprefix(".cmodel", ls_c))
             has_models = TRUE;
-        if (!want_msd_lib && *ls_c != '*' && strstr(ls_c, "exp_fast") != NULL)
-            want_msd_lib = TRUE;
+        if (*ls_c != '*')
+            inp_check_exp_fast_line(ls_c, scan_ctrl > 0, &want_msd_lib);
         if (!has_xm_inlined &&
             ((strncasecmp(ls_c, "xm_", 3) == 0 && ls_c[3] >= '0' && ls_c[3] <= '9') ||
              (strncasecmp(ls_c, "m.m_", 4) == 0 && ls_c[4] >= '0' && ls_c[4] <= '9')))

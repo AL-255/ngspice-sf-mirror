@@ -446,6 +446,8 @@ msd_sanitize_subckt_brackets(struct card *deck_head)
 typedef struct {
     unsigned char valid;
     unsigned char nports;
+    signed char   vdd_port;
+    signed char   vss_port;
     signed char   in_port[6];
     signed char   out_port[2];
     signed char   arst_port[2]; /* async clr/pre port index in X call, or -1 */
@@ -716,7 +718,8 @@ typedef struct {
 static void
 msd_fold_inlined_cells(struct card *begin, struct card *end,
                        const MsdInlTpl *tpls, const MsdCellSig *sigs,
-                       const unsigned char *used, const MsdMap *scope_ports)
+                       const unsigned char *used, const MsdMap *scope_ports,
+                       const MsdMap *scope_dc_vdd)
 {
     int cap_grp = 64, ngrp = 0;
     MsdInlGrp *grps = TMALLOC(MsdInlGrp, cap_grp);
@@ -809,6 +812,9 @@ msd_fold_inlined_cells(struct card *begin, struct card *end,
                 continue;
             long dw = (long)T->wsum_p_nm - (long)wsum_p;
             if (dw < 0) dw = -dw;
+            /* Reject skewed analog cells whose PMOS width differs >50% from library cell */
+            if (dw * 2L > (long)T->wsum_p_nm + 300L)
+                continue;
             long cost = dw * 2L + (msd_ci_prefix(msd_lib_cells[li].name, "clk", 3) ? 1L : 0L);
             if (match_li < 0 || cost < best_cost) {
                 match_li = li;
@@ -887,6 +893,12 @@ msd_fold_inlined_cells(struct card *begin, struct card *end,
         MsdInlGrp *G = &grps[g];
         if (G->keep_raw)
             continue;
+        int vp = sigs[G->li].vdd_port;
+        if (vp < 0 || vp >= G->nports || !scope_dc_vdd ||
+            msd_map_get(scope_dc_vdd, G->ps[vp], G->pl[vp]) < 0)
+        {
+            continue;
+        }
         const MsdLibCell *lc = &msd_lib_cells[G->li];
         size_t cap = 64 + strlen(G->gbuf) + strlen(MSD_LIB_PREFIX) + strlen(lc->name);
         for (int p = 0; p < G->nports; p++)
@@ -911,14 +923,23 @@ msd_fold_inlined_cells(struct card *begin, struct card *end,
 static void
 msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
                                const MsdCellSig *sigs, int has_antenna,
-                               const MsdMap *scope_ports)
+                               int antenna_vdd_port,
+                               const MsdMap *scope_ports,
+                               const MsdMap *scope_dc_vdd)
 {
     int cap_si = 64, nsi = 0;
     MsdScopeInst *si = TMALLOC(MsdScopeInst, cap_si);
+    int sub_depth = 0;
 
     for (struct card *c = begin; c != end; c = c->nextcard) {
         char *l = c->line;
-        if (!l || (l[0] != 'x' && l[0] != 'X'))
+        if (!l || l[0] == '*')
+            continue;
+        if (!scope_ports && l[0] == '.') {
+            if (ciprefix(".subckt", l)) { sub_depth++; continue; }
+            if (ciprefix(".ends", l)) { if (sub_depth > 0) sub_depth--; continue; }
+        }
+        if (sub_depth > 0 || (l[0] != 'x' && l[0] != 'X'))
             continue;
         const char *tp[32];
         size_t tl[32];
@@ -932,12 +953,15 @@ msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
         if (!csuf || cslen == 0)
             continue;
         int li = -1;
+        int vp = -1;
         if (has_antenna && msd_ci_eq_n(csuf, cslen, "antenna")) {
             li = MSD_LIB_NCELLS;
+            vp = antenna_vdd_port;
         } else {
             li = msd_lib_find(csuf, cslen);
             if (li < 0 || !sigs[li].valid || nt - 2 != sigs[li].nports)
                 continue;
+            vp = sigs[li].vdd_port;
         }
         if (nsi == cap_si) {
             cap_si *= 2;
@@ -949,7 +973,14 @@ msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
         S->ntok = nt;
         for (int t = 0; t < nt; t++)
             S->tok[t] = msd_dup_n(tp[t], tl[t]);
-        S->keep_analog = 0;
+        /* FE-C7: ONLY partition a digital cell if its vdd pin net is driven by an explicit DC voltage source! */
+        if (vp < 0 || 1 + vp >= nt - 1 || !scope_dc_vdd ||
+            msd_map_get(scope_dc_vdd, tp[1 + vp], tl[1 + vp]) < 0)
+        {
+            S->keep_analog = 1;
+        } else {
+            S->keep_analog = 0;
+        }
     }
 
     if (nsi == 0) {
@@ -1350,6 +1381,266 @@ msd_classify_and_rewrite_scope(struct card *begin, struct card *end,
     tfree(si);
 }
 
+static double
+msd_parse_num(const char *s, size_t n, int *ok)
+{
+    char buf[64];
+    if (n == 0 || n >= sizeof(buf)) {
+        *ok = 0;
+        return 0.0;
+    }
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    char *end = NULL;
+    double v = strtod(buf, &end);
+    if (end == buf) {
+        *ok = 0;
+        return 0.0;
+    }
+    double mult = 1.0;
+    if (*end) {
+        char c0 = (char)tolower((unsigned char)end[0]);
+        if (c0 == 'f') mult = 1e-15;
+        else if (c0 == 'p') mult = 1e-12;
+        else if (c0 == 'n') mult = 1e-9;
+        else if (c0 == 'u') mult = 1e-6;
+        else if (c0 == 'm') mult = (tolower((unsigned char)end[1]) == 'e' && tolower((unsigned char)end[2]) == 'g') ? 1e6 : 1e-3;
+        else if (c0 == 'k') mult = 1e3;
+        else if (c0 == 'g') mult = 1e9;
+        else if (c0 == 't') mult = 1e12;
+        else if (c0 == 'v') mult = 1.0;
+        else { *ok = 0; return 0.0; }
+    }
+    *ok = 1;
+    return v * mult;
+}
+
+/* Parse an explicit time-invariant DC V-source card:
+ *   Vx <n+> <n-> [DC] <val> [AC [<mag> [<phase>]]]
+ * Rejects PWL, PULSE, SIN, EXP, SFFM, AM, TRNOISE, TRRANDOM, or parameter expressions. */
+static int
+msd_parse_dc_vsrc_card(const char *l,
+                       const char **out_n1, size_t *out_l1,
+                       const char **out_n2, size_t *out_l2,
+                       double *out_vdc)
+{
+    if (!l || (l[0] != 'v' && l[0] != 'V'))
+        return 0;
+    const char *tp[32];
+    size_t tl[32];
+    int nt = msd_split_ws(l, tp, tl, 32);
+    if (nt < 3 || nt > 32)
+        return 0;
+    if (nt == 3) {
+        *out_n1 = tp[1]; *out_l1 = tl[1];
+        *out_n2 = tp[2]; *out_l2 = tl[2];
+        *out_vdc = 0.0;
+        return 1;
+    }
+    int vi = 3;
+    if (msd_ci_eq_n(tp[3], tl[3], "dc")) {
+        if (nt < 5)
+            return 0;
+        vi = 4;
+    }
+    int ok = 0;
+    double v = msd_parse_num(tp[vi], tl[vi], &ok);
+    if (!ok)
+        return 0;
+    int r = vi + 1;
+    if (r < nt) {
+        if (!msd_ci_eq_n(tp[r], tl[r], "ac"))
+            return 0;
+        r++;
+        for (; r < nt && r <= vi + 3; r++) {
+            int aok = 0;
+            (void)msd_parse_num(tp[r], tl[r], &aok);
+            if (!aok)
+                return 0;
+        }
+        if (r != nt)
+            return 0;
+    }
+    *out_n1 = tp[1]; *out_l1 = tl[1];
+    *out_n2 = tp[2]; *out_l2 = tl[2];
+    *out_vdc = v;
+    return 1;
+}
+
+typedef struct {
+    const char *n1, *n2;
+    size_t      l1, l2;
+    double      vdc;
+} MsdDcVEdge;
+
+typedef struct {
+    char          *name;
+    struct card   *begin;
+    struct card   *end;
+    int            nports;
+    char         **ports;
+    unsigned char *port_vdd_ok;
+    unsigned char *port_vdd_bad;
+    unsigned char *port_gnd_ok;
+    unsigned char *port_gnd_bad;
+    MsdMap         dc_vdd;
+    MsdMap         dc_gnd;
+    int            instantiated;
+} MsdSubScopeInfo;
+
+/* Propagate explicit DC V-sources inside [begin, end) starting from node '0' + seed_gnd + seed_vdd */
+static void
+msd_solve_scope_dc_nets(struct card *begin, struct card *end, int skip_subckts,
+                        const MsdMap *seed_vdd, const MsdMap *seed_gnd,
+                        MsdMap *out_vdd, MsdMap *out_gnd)
+{
+    int cap_e = 16, ne = 0;
+    MsdDcVEdge *edges = TMALLOC(MsdDcVEdge, cap_e);
+    int sub_d = 0;
+    for (struct card *c = begin; c != end; c = c->nextcard) {
+        const char *l = c->line;
+        if (!l || l[0] == '*' || l[0] == '\0')
+            continue;
+        if (skip_subckts && l[0] == '.') {
+            if (ciprefix(".subckt", l)) { sub_d++; continue; }
+            if (ciprefix(".ends", l)) { if (sub_d > 0) sub_d--; continue; }
+        }
+        if (sub_d > 0)
+            continue;
+        const char *n1 = NULL, *n2 = NULL;
+        size_t l1 = 0, l2 = 0;
+        double vdc = 0.0;
+        if (msd_parse_dc_vsrc_card(l, &n1, &l1, &n2, &l2, &vdc)) {
+            if (ne == cap_e) {
+                cap_e *= 2;
+                edges = TREALLOC(MsdDcVEdge, edges, cap_e);
+            }
+            edges[ne].n1 = n1; edges[ne].l1 = l1;
+            edges[ne].n2 = n2; edges[ne].l2 = l2;
+            edges[ne].vdc = vdc;
+            ne++;
+        }
+    }
+
+    MsdMap vknown;
+    msd_map_init(&vknown, (size_t)ne * 2 + 32);
+    double *vals = TMALLOC(double, ne * 2 + 64);
+    int nvals = 0;
+    vals[nvals] = 0.0;
+    msd_map_set(&vknown, "0", 1, nvals++);
+    msd_map_set(out_gnd, "0", 1, 1);
+
+    if (seed_gnd && seed_gnd->keys) {
+        for (size_t i = 0; i < seed_gnd->cap; i++) {
+            if (seed_gnd->keys[i]) {
+                size_t kl = strlen(seed_gnd->keys[i]);
+                if (msd_map_get(&vknown, seed_gnd->keys[i], kl) < 0) {
+                    vals[nvals] = 0.0;
+                    msd_map_set(&vknown, seed_gnd->keys[i], kl, nvals++);
+                }
+                msd_map_set(out_gnd, seed_gnd->keys[i], kl, 1);
+            }
+        }
+    }
+    if (seed_vdd && seed_vdd->keys) {
+        for (size_t i = 0; i < seed_vdd->cap; i++) {
+            if (seed_vdd->keys[i]) {
+                size_t kl = strlen(seed_vdd->keys[i]);
+                if (msd_map_get(&vknown, seed_vdd->keys[i], kl) < 0) {
+                    vals[nvals] = 1.8;
+                    msd_map_set(&vknown, seed_vdd->keys[i], kl, nvals++);
+                }
+                msd_map_set(out_vdd, seed_vdd->keys[i], kl, 1);
+            }
+        }
+    }
+
+    for (int pass = 0; pass < 6; pass++) {
+        int chg = 0;
+        for (int e = 0; e < ne; e++) {
+            int i1 = msd_map_get(&vknown, edges[e].n1, edges[e].l1);
+            int i2 = msd_map_get(&vknown, edges[e].n2, edges[e].l2);
+            if (i2 >= 0 && i1 < 0) {
+                double v1 = vals[i2] + edges[e].vdc;
+                vals[nvals] = v1;
+                msd_map_set(&vknown, edges[e].n1, edges[e].l1, nvals++);
+                if (v1 > 0.5) msd_map_set(out_vdd, edges[e].n1, edges[e].l1, 1);
+                else if (fabs(v1) <= 1e-6) msd_map_set(out_gnd, edges[e].n1, edges[e].l1, 1);
+                chg = 1;
+            } else if (i1 >= 0 && i2 < 0) {
+                double v2 = vals[i1] - edges[e].vdc;
+                vals[nvals] = v2;
+                msd_map_set(&vknown, edges[e].n2, edges[e].l2, nvals++);
+                if (v2 > 0.5) msd_map_set(out_vdd, edges[e].n2, edges[e].l2, 1);
+                else if (fabs(v2) <= 1e-6) msd_map_set(out_gnd, edges[e].n2, edges[e].l2, 1);
+                chg = 1;
+            }
+        }
+        if (!chg)
+            break;
+    }
+
+    tfree(vals);
+    msd_map_free(&vknown);
+    tfree(edges);
+}
+
+static void
+msd_propagate_x_calls_in_range(struct card *begin, struct card *end, int skip_subckts,
+                               const MsdMap *caller_vdd, const MsdMap *caller_gnd,
+                               const MsdMap *sub_map, MsdSubScopeInfo *subs)
+{
+    int sub_d = 0;
+    const char *tp[512];
+    size_t tl[512];
+    for (struct card *c = begin; c != end; c = c->nextcard) {
+        const char *l = c->line;
+        if (!l || l[0] == '*' || l[0] == '\0')
+            continue;
+        if (skip_subckts && l[0] == '.') {
+            if (ciprefix(".subckt", l)) { sub_d++; continue; }
+            if (ciprefix(".ends", l)) { if (sub_d > 0) sub_d--; continue; }
+        }
+        if (sub_d > 0 || (l[0] != 'x' && l[0] != 'X'))
+            continue;
+        int nt = msd_split_ws(l, tp, tl, 512);
+        if (nt < 3)
+            continue;
+        if (nt > 512)
+            nt = 512;
+        /* Locate callee subckt name: last token before 'params:' or 'key=val' */
+        int sub_tok = nt - 1;
+        for (int k = 1; k < nt; k++) {
+            if (memchr(tp[k], '=', tl[k]) || msd_ci_eq_n(tp[k], tl[k], "params:")) {
+                sub_tok = k - 1;
+                break;
+            }
+        }
+        if (sub_tok < 1)
+            continue;
+        int si = msd_map_get(sub_map, tp[sub_tok], tl[sub_tok]);
+        if (si < 0)
+            continue;
+        MsdSubScopeInfo *S = &subs[si];
+        int n_act = sub_tok - 1;
+        if (n_act != S->nports)
+            continue;
+        S->instantiated = 1;
+        for (int p = 0; p < S->nports; p++) {
+            const char *an = tp[1 + p];
+            size_t al = tl[1 + p];
+            if (msd_map_get(caller_vdd, an, al) >= 0)
+                S->port_vdd_ok[p] = 1;
+            else
+                S->port_vdd_bad[p] = 1;
+            if ((al == 1 && an[0] == '0') || msd_map_get(caller_gnd, an, al) >= 0)
+                S->port_gnd_ok[p] = 1;
+            else
+                S->port_gnd_bad[p] = 1;
+        }
+    }
+}
+
 static int
 msd_line_has_uic_tok(const char *s)
 {
@@ -1399,6 +1690,7 @@ msd_partition_pre(struct card *deck_head,
     memset(tpls, 0, (size_t)MSD_LIB_NCELLS * sizeof(MsdInlTpl));
     memset(s_msd_rail_pf, 0, sizeof(s_msd_rail_pf));
     int has_antenna = 0;
+    int antenna_vdd_port = -1;
     int n_rewritten = 0;
 
     for (struct card *c = deck_head->nextcard; c; c = c->nextcard) {
@@ -1462,6 +1754,7 @@ msd_partition_pre(struct card *deck_head,
                 at = msd_add(at, tprintf("r__msdv %s %s 1e15", pn[vdd_port], pn[vss_port]), c);
                 at = msd_add(at, copy(".ends __msd_sc__antenna"), e);
                 has_antenna = 1;
+                antenna_vdd_port = vdd_port;
                 c = at;
             }
             continue;
@@ -1503,6 +1796,8 @@ msd_partition_pre(struct card *deck_head,
 
         sigs[li].valid = 1;
         sigs[li].nports = (unsigned char)nports;
+        sigs[li].vdd_port = (signed char)vdd_port;
+        sigs[li].vss_port = (signed char)vss_port;
         for (int i = 0; i < 6; i++)
             sigs[li].in_port[i] = (i < lc->nin) ? (signed char)in_port[i] : -1;
         for (int j = 0; j < 2; j++)
@@ -1654,14 +1949,41 @@ msd_partition_pre(struct card *deck_head,
         return 0;
     }
 
-    /* Classify X instances inside every non-7t5v0 .subckt scope (and top-level) */
+    /* Build top-down explicit-DC VDD reachability across all user .subckt scopes
+     * so cells on LDO, power-gated, or PWL rails stay genuine BSIM4 analog! */
+    MsdMap top_dc_vdd, top_dc_gnd, global_vdd, global_gnd, sub_idx_map;
+    msd_map_init(&top_dc_vdd, 64);
+    msd_map_init(&top_dc_gnd, 64);
+    msd_map_init(&global_vdd, 16);
+    msd_map_init(&global_gnd, 16);
+    msd_solve_scope_dc_nets(deck_head->nextcard, NULL, 1, NULL, NULL, &top_dc_vdd, &top_dc_gnd);
+
+    for (struct card *c = deck_head->nextcard; c; c = c->nextcard) {
+        if (!c->line || !ciprefix(".global", c->line))
+            continue;
+        const char *gtp[64];
+        size_t gtl[64];
+        int gnt = msd_split_ws(c->line, gtp, gtl, 64);
+        int glim = gnt < 64 ? gnt : 64;
+        for (int k = 1; k < glim; k++) {
+            if (msd_map_get(&top_dc_vdd, gtp[k], gtl[k]) >= 0)
+                msd_map_set(&global_vdd, gtp[k], gtl[k], 1);
+            if (msd_map_get(&top_dc_gnd, gtp[k], gtl[k]) >= 0)
+                msd_map_set(&global_gnd, gtp[k], gtl[k], 1);
+        }
+    }
+
+    int cap_subs = 32, nsubs = 0;
+    MsdSubScopeInfo *subs = TMALLOC(MsdSubScopeInfo, cap_subs);
+    msd_map_init(&sub_idx_map, 64);
     for (struct card *c = deck_head->nextcard; c; c = c->nextcard) {
         char *l = c->line;
         if (!l || l[0] != '.' || !ciprefix(".subckt", l))
             continue;
-        const char *tp[128];
-        size_t tl[128];
-        int nt = msd_split_ws(l, tp, tl, 128);
+        const char *tp[512];
+        size_t tl[512];
+        int nt = msd_split_ws(l, tp, tl, 512);
+        if (nt > 512) nt = 512;
         size_t dummy_len = 0;
         if (nt >= 2 &&
             (msd_find_lib_suffix(tp[1], tl[1], &dummy_len) != NULL ||
@@ -1682,35 +2004,121 @@ msd_partition_pre(struct card *deck_head,
             }
             e = e->nextcard;
         }
-        if (!e)
+        if (!e || nt < 2)
             break;
-        MsdMap sp;
-        msd_map_init(&sp, (size_t)(nt > 2 ? nt : 8));
-        int lim = nt < 128 ? nt : 128;
-        for (int k = 2; k < lim; k++) {
+        if (nsubs == cap_subs) {
+            cap_subs *= 2;
+            subs = TREALLOC(MsdSubScopeInfo, subs, cap_subs);
+        }
+        int si = nsubs++;
+        MsdSubScopeInfo *S = &subs[si];
+        memset(S, 0, sizeof(*S));
+        S->name = msd_dup_n(tp[1], tl[1]);
+        S->begin = c->nextcard;
+        S->end = e;
+        int np = 0;
+        for (int k = 2; k < nt; k++) {
             if (memchr(tp[k], '=', tl[k]) || msd_ci_eq_n(tp[k], tl[k], "params:"))
                 break;
-            msd_map_put(&sp, tp[k], tl[k], k - 2);
+            np++;
         }
-        msd_fold_inlined_cells(c->nextcard, e, tpls, sigs, used, &sp);
-        msd_classify_and_rewrite_scope(c->nextcard, e, sigs, has_antenna, &sp);
-        msd_map_free(&sp);
+        S->nports = np;
+        S->ports = TMALLOC(char *, np > 0 ? np : 1);
+        S->port_vdd_ok = TMALLOC(unsigned char, np > 0 ? np : 1);
+        S->port_vdd_bad = TMALLOC(unsigned char, np > 0 ? np : 1);
+        S->port_gnd_ok = TMALLOC(unsigned char, np > 0 ? np : 1);
+        S->port_gnd_bad = TMALLOC(unsigned char, np > 0 ? np : 1);
+        memset(S->port_vdd_ok, 0, (size_t)(np > 0 ? np : 1));
+        memset(S->port_vdd_bad, 0, (size_t)(np > 0 ? np : 1));
+        memset(S->port_gnd_ok, 0, (size_t)(np > 0 ? np : 1));
+        memset(S->port_gnd_bad, 0, (size_t)(np > 0 ? np : 1));
+        for (int p = 0; p < np; p++)
+            S->ports[p] = msd_dup_n(tp[2 + p], tl[2 + p]);
+        msd_map_init(&S->dc_vdd, 32);
+        msd_map_init(&S->dc_gnd, 32);
+        msd_map_set(&sub_idx_map, tp[1], tl[1], si);
         c = e;
     }
-    tfree(tpls);
-    /* Top-level X instances outside any .subckt */
-    {
-        int depth = 0;
-        for (struct card *c = deck_head->nextcard; c; c = c->nextcard) {
-            char *l = c->line;
-            if (!l || l[0] == '*')
-                continue;
-            if (l[0] == '.' && ciprefix(".subckt", l)) { depth++; continue; }
-            if (l[0] == '.' && ciprefix(".ends", l)) { if (depth > 0) depth--; continue; }
-            if (depth == 0 && (l[0] == 'x' || l[0] == 'X'))
-                msd_classify_and_rewrite_scope(c, c->nextcard, sigs, has_antenna, NULL);
+
+    if (nsubs > 0) {
+        msd_propagate_x_calls_in_range(deck_head->nextcard, NULL, 1,
+                                       &top_dc_vdd, &top_dc_gnd, &sub_idx_map, subs);
+        for (int pass = 0; pass < 8; pass++) {
+            for (int si = 0; si < nsubs; si++) {
+                MsdSubScopeInfo *S = &subs[si];
+                if (!S->instantiated)
+                    continue;
+                msd_map_free(&S->dc_vdd);
+                msd_map_free(&S->dc_gnd);
+                msd_map_init(&S->dc_vdd, 32);
+                msd_map_init(&S->dc_gnd, 32);
+                MsdMap svdd, sgnd;
+                msd_map_init(&svdd, (size_t)S->nports + 16);
+                msd_map_init(&sgnd, (size_t)S->nports + 16);
+                for (size_t gi = 0; gi < global_vdd.cap; gi++)
+                    if (global_vdd.keys[gi])
+                        msd_map_set(&svdd, global_vdd.keys[gi], strlen(global_vdd.keys[gi]), 1);
+                for (size_t gi = 0; gi < global_gnd.cap; gi++)
+                    if (global_gnd.keys[gi])
+                        msd_map_set(&sgnd, global_gnd.keys[gi], strlen(global_gnd.keys[gi]), 1);
+                for (int p = 0; p < S->nports; p++) {
+                    if (S->port_vdd_ok[p] && !S->port_vdd_bad[p])
+                        msd_map_set(&svdd, S->ports[p], strlen(S->ports[p]), 1);
+                    if (S->port_gnd_ok[p] && !S->port_gnd_bad[p])
+                        msd_map_set(&sgnd, S->ports[p], strlen(S->ports[p]), 1);
+                }
+                msd_solve_scope_dc_nets(S->begin, S->end, 1, &svdd, &sgnd, &S->dc_vdd, &S->dc_gnd);
+                msd_map_free(&svdd);
+                msd_map_free(&sgnd);
+            }
+            for (int si = 0; si < nsubs; si++) {
+                MsdSubScopeInfo *S = &subs[si];
+                if (!S->instantiated)
+                    continue;
+                msd_propagate_x_calls_in_range(S->begin, S->end, 1,
+                                               &S->dc_vdd, &S->dc_gnd, &sub_idx_map, subs);
+            }
         }
     }
+
+    /* Classify X instances inside every non-7t5v0 .subckt scope (and top-level) */
+    for (int si = 0; si < nsubs; si++) {
+        MsdSubScopeInfo *S = &subs[si];
+        if (!S->instantiated)
+            continue;
+        MsdMap sp;
+        msd_map_init(&sp, (size_t)(S->nports > 0 ? S->nports : 8));
+        for (int p = 0; p < S->nports; p++)
+            msd_map_put(&sp, S->ports[p], strlen(S->ports[p]), p);
+        msd_fold_inlined_cells(S->begin, S->end, tpls, sigs, used, &sp, &S->dc_vdd);
+        msd_classify_and_rewrite_scope(S->begin, S->end, sigs, has_antenna,
+                                       antenna_vdd_port, &sp, &S->dc_vdd);
+        msd_map_free(&sp);
+    }
+    tfree(tpls);
+    /* Top-level X instances outside any .subckt (evaluated together so Rules A/B apply!) */
+    msd_classify_and_rewrite_scope(deck_head->nextcard, NULL, sigs, has_antenna,
+                                   antenna_vdd_port, NULL, &top_dc_vdd);
+
+    for (int si = 0; si < nsubs; si++) {
+        MsdSubScopeInfo *S = &subs[si];
+        tfree(S->name);
+        for (int p = 0; p < S->nports; p++)
+            tfree(S->ports[p]);
+        tfree(S->ports);
+        tfree(S->port_vdd_ok);
+        tfree(S->port_vdd_bad);
+        tfree(S->port_gnd_ok);
+        tfree(S->port_gnd_bad);
+        msd_map_free(&S->dc_vdd);
+        msd_map_free(&S->dc_gnd);
+    }
+    tfree(subs);
+    msd_map_free(&sub_idx_map);
+    msd_map_free(&top_dc_vdd);
+    msd_map_free(&top_dc_gnd);
+    msd_map_free(&global_vdd);
+    msd_map_free(&global_gnd);
 
     /* placeholder models (final per-instance models are emitted post-expansion) */
     struct card *at = deck_head;
@@ -1821,40 +2229,6 @@ msd_uf_find(int *p, int x)
     return r;
 }
 
-static double
-msd_parse_num(const char *s, size_t n, int *ok)
-{
-    char buf[64];
-    if (n == 0 || n >= sizeof(buf)) {
-        *ok = 0;
-        return 0.0;
-    }
-    memcpy(buf, s, n);
-    buf[n] = '\0';
-    char *end = NULL;
-    double v = strtod(buf, &end);
-    if (end == buf) {
-        *ok = 0;
-        return 0.0;
-    }
-    double mult = 1.0;
-    if (*end) {
-        char c0 = (char)tolower((unsigned char)end[0]);
-        if (c0 == 'f') mult = 1e-15;
-        else if (c0 == 'p') mult = 1e-12;
-        else if (c0 == 'n') mult = 1e-9;
-        else if (c0 == 'u') mult = 1e-6;
-        else if (c0 == 'm') mult = (tolower((unsigned char)end[1]) == 'e' && tolower((unsigned char)end[2]) == 'g') ? 1e6 : 1e-3;
-        else if (c0 == 'k') mult = 1e3;
-        else if (c0 == 'g') mult = 1e9;
-        else if (c0 == 't') mult = 1e12;
-        else if (c0 == 'v') mult = 1.0;
-        else { *ok = 0; return 0.0; }
-    }
-    *ok = 1;
-    return v * mult;
-}
-
 static const char *
 msd_resolve(const MsdMap *alias, char **tgt, const char *n)
 {
@@ -1933,12 +2307,16 @@ msd_partition_post(struct card *deck_head,
     MsdPassive *rcr = TMALLOC(MsdPassive, cap_rcr);
     MsdPassive *rcc = TMALLOC(MsdPassive, cap_rcc);
 
-    /* supply map from V sources: net -> index into vdc[] */
+    /* supply map from explicit DC V sources: net -> index into vdc[] */
     MsdMap vmap;
     msd_map_init(&vmap, 256);
-    double *vdc = TMALLOC(double, 4096);
-    int nvdc = 0;
-    double vmax = 0.0;
+    int cap_vdc = 256, nvdc = 0;
+    double *vdc = TMALLOC(double, cap_vdc);
+    vdc[nvdc] = 0.0;
+    msd_map_set(&vmap, "0", 1, nvdc++);
+
+    int cap_vedge = 32, n_vedge = 0;
+    MsdDcVEdge *vedge = TMALLOC(MsdDcVEdge, cap_vedge);
 
     for (struct card *c = deck_head->nextcard; c; c = c->nextcard) {
         char *l = c->line;
@@ -2044,23 +2422,22 @@ msd_partition_post(struct card *deck_head,
                     continue;
                 }
             } else if (c0 == 'v') {
+                const char *vn1 = NULL, *vn2 = NULL;
+                size_t vl1 = 0, vl2 = 0;
+                double vv = 0.0;
+                if (msd_parse_dc_vsrc_card(l, &vn1, &vl1, &vn2, &vl2, &vv)) {
+                    if (n_vedge == cap_vedge) {
+                        cap_vedge *= 2;
+                        vedge = TREALLOC(MsdDcVEdge, vedge, cap_vedge);
+                    }
+                    vedge[n_vedge].n1 = vn1; vedge[n_vedge].l1 = vl1;
+                    vedge[n_vedge].n2 = vn2; vedge[n_vedge].l2 = vl2;
+                    vedge[n_vedge].vdc = vv;
+                    n_vedge++;
+                    continue;
+                }
                 int nt = msd_split_ws(l, tp, tl, MSD_MAXTOK);
                 if (nt >= 4 && nt <= MSD_MAXTOK && tl[2] == 1 && tp[2][0] == '0') {
-                    int ok = 0;
-                    int vi = 3;
-                    if (msd_ci_eq_n(tp[3], tl[3], "dc") && nt >= 5)
-                        vi = 4;
-                    double v = msd_parse_num(tp[vi], tl[vi], &ok);
-                    if (ok && ((vi == 3 && nt == 4) || (vi == 4 && nt == 5))) {
-                        if (nvdc < 4096) {
-                            vdc[nvdc] = v;
-                            msd_map_put(&vmap, tp[1], tl[1], nvdc);
-                            nvdc++;
-                            if (v > vmax)
-                                vmax = v;
-                        }
-                        continue;
-                    }
                     /* Grounded time-varying independent Vsource (PULSE/PWL/SIN clk/reset) */
                     msd_map_put(&vsrc_sig, tp[1], tl[1], 1);
                     continue;
@@ -2079,18 +2456,48 @@ msd_partition_post(struct card *deck_head,
         if (w->wl_word)
             msd_ext_add_text(&extref, w->wl_word);
 
-    /* ---- supply resolution (keep first marker as 1e15 bleed resistor across rails) ---- */
+    /* Propagate explicit DC V-source potentials from node '0' (handles Vdd vdd vss 1.8 & 0V ammeters) */
+    for (int pass = 0; pass < 8; pass++) {
+        int chg = 0;
+        for (int e = 0; e < n_vedge; e++) {
+            int i1 = msd_map_get(&vmap, vedge[e].n1, vedge[e].l1);
+            int i2 = msd_map_get(&vmap, vedge[e].n2, vedge[e].l2);
+            if (i2 >= 0 && i1 < 0) {
+                if (nvdc == cap_vdc) {
+                    cap_vdc *= 2;
+                    vdc = TREALLOC(double, vdc, cap_vdc);
+                }
+                vdc[nvdc] = vdc[i2] + vedge[e].vdc;
+                msd_map_set(&vmap, vedge[e].n1, vedge[e].l1, nvdc++);
+                chg = 1;
+            } else if (i1 >= 0 && i2 < 0) {
+                if (nvdc == cap_vdc) {
+                    cap_vdc *= 2;
+                    vdc = TREALLOC(double, vdc, cap_vdc);
+                }
+                vdc[nvdc] = vdc[i1] - vedge[e].vdc;
+                msd_map_set(&vmap, vedge[e].n2, vedge[e].l2, nvdc++);
+                chg = 1;
+            }
+        }
+        if (!chg)
+            break;
+    }
+    tfree(vedge);
+
+    /* ---- supply resolution (STRICT explicit DC source per cell vdd pin; NEVER fall back to vmax!) ---- */
     double rail_cap_pf = 0.0;
     const char *rail_vn0 = NULL;
     const char *rail_sn0 = NULL;
+    int kept_marker = 0;
     for (int i = 0; i < ninst; i++) {
         MsdInst *I = &inst[i];
-        double v = (vmax > 0.0) ? vmax : 1.8;
+        double v = 1.8;
         if (I->marker >= 0 && mc[I->marker].ntok >= 3) {
             const char *vn = mc[I->marker].tok[1];
             const char *sn = mc[I->marker].tok[2];
             int vi = msd_map_get(&vmap, vn, strlen(vn));
-            if (vi >= 0) {
+            if (vi >= 0 && vdc[vi] > 0.5) {
                 v = vdc[vi];
                 if (!rail_vn0) {
                     rail_vn0 = vn;
@@ -2102,8 +2509,10 @@ msd_partition_post(struct card *deck_head,
             int si = msd_map_get(&vmap, sn, strlen(sn));
             if (si >= 0)
                 I->vss = vdc[si];
-            if (i > 0)
+            if (kept_marker)
                 mc[I->marker].del = 1;
+            else
+                kept_marker = 1;
         }
         I->vdd = v;
     }
