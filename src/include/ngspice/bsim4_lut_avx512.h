@@ -27,6 +27,7 @@
 #if NGSPICE_OPT_ZEN4
 
 #include "../../spicelib/devices/vsrc/vsrcdefs.h"
+#include "../../spicelib/devices/isrc/isrcdefs.h"
 
 #ifndef B4_LUT_TYPES_DEFINED
 #define B4_LUT_TYPES_DEFINED
@@ -53,7 +54,7 @@ typedef struct {
 static inline void
 b4_lut_init_grid(BSIM4AvxLutSet *lut, double vdd, int wide_margin)
 {
-    int div_xy  = (vdd > 2.5) ? 64 : 32;
+    int div_xy  = (vdd >= 2.2) ? 64 : 32;
     double dx   = vdd / (double)div_xy;
     int neg_pad = wide_margin ? 12 : 4;
     int pos_pad = wide_margin ? 8  : 4;
@@ -166,6 +167,19 @@ b4_lut_discover_rails(CKTcircuit *ckt, uint8_t **rail_kind_out, int *single_supp
                 rk[u] = 1;
             else if (fabs(nv[u] - vdd_max) <= 1.0e-3)
                 rk[u] = 2;
+            else
+                rk[u] = 3; /* non-rail DC bias Vsource node (e.g., Vcm / Vbias / Vctrl) */
+        }
+        int isrc_type = CKTtypelook("Isource");
+        if (isrc_type >= 0 && ckt->CKThead[isrc_type]) {
+            for (ISRCmodel *im = (ISRCmodel *)ckt->CKThead[isrc_type]; im; im = ISRCnextModel(im)) {
+                for (ISRCinstance *ii = ISRCinstances(im); ii; ii = ISRCnextInstance(ii)) {
+                    int ip = ii->ISRCposNode;
+                    int in = ii->ISRCnegNode;
+                    if (ip > 0 && ip <= N && rk[ip] == 0) rk[ip] = 3;
+                    if (in > 0 && in <= N && rk[in] == 0) rk[in] = 3;
+                }
+            }
         }
         *rail_kind_out = rk;
         int is_single = (vss_min >= -1.0e-6);
@@ -304,22 +318,45 @@ b4_lut_build_geom2d(
         }
     }
 
-    /* Fritsch-Carlson monotone slope clamping on exponential DC currents (fn = 0: Id, fn = 1: Ib) */
+    /* Fritsch-Carlson monotone slope clamping on exponential DC currents (fn = 0: Id, fn = 1: Ib),
+     * including boundary knots ix = 0, ng - 1 and iy = 0 (vds = 0), nd - 1 so gds never overshoots < 0! */
     for (int fn = 0; fn < 2; fn++) {
-        for (int ix = 1; ix < ng - 1; ix++) {
+        for (int ix = 0; ix < ng; ix++) {
             for (int iy = 0; iy < nd; iy++) {
-                double *rc       = raw + (size_t)(ix * nd + iy) * 15u + (size_t)(fn * 3);
-                const double *rm = raw + (size_t)((ix - 1) * nd + iy) * 15u + (size_t)(fn * 3);
-                const double *rp = raw + (size_t)((ix + 1) * nd + iy) * 15u + (size_t)(fn * 3);
-                rc[1] = b4_lut_clamp_slope(rc[1], rc[0] - rm[0], rp[0] - rc[0]);
+                double *rc = raw + (size_t)(ix * nd + iy) * 15u + (size_t)(fn * 3);
+                double dm, dp;
+                if (ix == 0) {
+                    const double *rp = raw + (size_t)(1 * nd + iy) * 15u + (size_t)(fn * 3);
+                    dm = dp = rp[0] - rc[0];
+                } else if (ix == ng - 1) {
+                    const double *rm = raw + (size_t)((ng - 2) * nd + iy) * 15u + (size_t)(fn * 3);
+                    dm = dp = rc[0] - rm[0];
+                } else {
+                    const double *rm = raw + (size_t)((ix - 1) * nd + iy) * 15u + (size_t)(fn * 3);
+                    const double *rp = raw + (size_t)((ix + 1) * nd + iy) * 15u + (size_t)(fn * 3);
+                    dm = rc[0] - rm[0];
+                    dp = rp[0] - rc[0];
+                }
+                rc[1] = b4_lut_clamp_slope(rc[1], dm, dp);
             }
         }
         for (int ix = 0; ix < ng; ix++) {
-            for (int iy = 1; iy < nd - 1; iy++) {
-                double *rc       = raw + (size_t)(ix * nd + iy) * 15u + (size_t)(fn * 3);
-                const double *rm = raw + (size_t)(ix * nd + (iy - 1)) * 15u + (size_t)(fn * 3);
-                const double *rp = raw + (size_t)(ix * nd + (iy + 1)) * 15u + (size_t)(fn * 3);
-                rc[2] = b4_lut_clamp_slope(rc[2], rc[0] - rm[0], rp[0] - rc[0]);
+            for (int iy = 0; iy < nd; iy++) {
+                double *rc = raw + (size_t)(ix * nd + iy) * 15u + (size_t)(fn * 3);
+                double dm, dp;
+                if (iy == 0) {
+                    const double *rp = raw + (size_t)(ix * nd + 1) * 15u + (size_t)(fn * 3);
+                    dm = dp = rp[0] - rc[0];
+                } else if (iy == nd - 1) {
+                    const double *rm = raw + (size_t)(ix * nd + (nd - 2)) * 15u + (size_t)(fn * 3);
+                    dm = dp = rc[0] - rm[0];
+                } else {
+                    const double *rm = raw + (size_t)(ix * nd + (iy - 1)) * 15u + (size_t)(fn * 3);
+                    const double *rp = raw + (size_t)(ix * nd + (iy + 1)) * 15u + (size_t)(fn * 3);
+                    dm = rc[0] - rm[0];
+                    dp = rp[0] - rc[0];
+                }
+                rc[2] = b4_lut_clamp_slope(rc[2], dm, dp);
             }
         }
     }
@@ -337,10 +374,18 @@ b4_lut_build_geom2d(
 
             for (int fn = 0; fn < 5; fn++) {
                 double *d = dst_geom + (size_t)fn * fn_stride + (size_t)k * 4u;
+                double fxy = (r_xp[fn * 3 + 2] - r_xm[fn * 3 + 2]) * sx;
+                if (fn < 2) {
+                    double dfy_m = (ix > 0) ? (r_c[fn * 3 + 2] - r_xm[fn * 3 + 2])
+                                            : (r_xp[fn * 3 + 2] - r_c[fn * 3 + 2]);
+                    double dfy_p = (ix + 1 < ng) ? (r_xp[fn * 3 + 2] - r_c[fn * 3 + 2])
+                                                 : dfy_m;
+                    fxy = b4_lut_clamp_slope(fxy, dfy_m, dfy_p);
+                }
                 d[0] = r_c[fn * 3 + 0];
                 d[1] = r_c[fn * 3 + 1];
                 d[2] = r_c[fn * 3 + 2];
-                d[3] = (r_xp[fn * 3 + 2] - r_xm[fn * 3 + 2]) * sx;
+                d[3] = fxy;
             }
         }
     }
@@ -381,7 +426,10 @@ b4_lut2d_lane_mask(
     __mmask8 elig = b->m_lut_elig & active_mask;
     if (!elig) return 0;
     __mmask8 m_rev = v8_lt(vds, z0);
-    __mmask8 m_z0  = ((b->m_sb_eq & ~m_rev) | (b->m_db_eq & m_rev)) & elig;
+    __mmask8 m_tiny_neg = b->m_sym_lut & m_rev & v8_ge(vds, v8_set1(-5.0e-4));
+    __mmask8 m_tiny_pos = b->m_sym_lut & (~m_rev) & v8_le(vds, v8_set1(5.0e-4));
+    __mmask8 m_z0  = ((b->m_sb_eq & (~m_rev | m_tiny_neg)) |
+                      (b->m_db_eq & (m_rev  | m_tiny_pos))) & elig;
     if (!m_z0) return 0;
     v8d x = v8_sel(m_rev, vgs - vds, vgs);
     v8d y = v8_abs(vds);

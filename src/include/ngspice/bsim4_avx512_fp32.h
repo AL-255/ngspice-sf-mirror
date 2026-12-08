@@ -112,8 +112,8 @@ static inline void v16_sqrt_rsqrt_pos(v16f vx, v16f * restrict sq_out, v16f * re
  * Uses exact 16-bit Cody-Waite ln2_hi + ln2_lo + degree-6 Estrin FMA + vscalefps.
  */
 static inline v16f v16_exp(v16f vx) {
-    __m512 x = _mm512_min_ps(_mm512_max_ps((__m512)vx, _mm512_set1_ps(-87.0f)),
-                             _mm512_set1_ps(88.0f));
+    __m512 x = _mm512_min_ps(_mm512_set1_ps(88.0f),
+                             _mm512_max_ps(_mm512_set1_ps(-87.0f), (__m512)vx));
     const __m512 inv_ln2 = _mm512_set1_ps(1.4426950408889634f);
     const __m512 ln2_hi  = _mm512_set1_ps(0.693145751953125f);
     const __m512 ln2_lo  = _mm512_set1_ps(1.4286067653301870e-06f);

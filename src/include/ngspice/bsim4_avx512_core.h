@@ -94,7 +94,9 @@ static inline v8d v8_exp(v8d vx) {
         1.4142135623730951, 1.4768261459394993, 1.5422108254079407, 1.6104903319492543,
         1.681792830507429,  1.7562521603732995, 1.8340080864093424, 1.9152065613971474
     };
-    __m512d x = (__m512d)vx;
+    /* Clamp to [-708, 708] with constant in src1 so x86 vmaxpd/vminpd preserves NaN in src2 */
+    __m512d x = _mm512_min_pd(_mm512_set1_pd(708.0),
+                              _mm512_max_pd(_mm512_set1_pd(-708.0), (__m512d)vx));
     const __m512d inv_ln2_16 = _mm512_set1_pd(23.0831206542234145178);
     const __m512d ln2_16_hi  = _mm512_set1_pd(0.043321698780346196);
     const __m512d ln2_16_lo  = _mm512_set1_pd(4.650385693757748e-12);
@@ -622,6 +624,7 @@ typedef struct __attribute__((aligned(64))) {
     __mmask8 m_sb_eq;
     __mmask8 m_db_eq;
     __mmask8 m_lut_elig;
+    __mmask8 m_sym_lut;
     int16_t lutGeomId[8];
     void   *lutSet;
 
@@ -700,6 +703,9 @@ typedef struct __attribute__((aligned(64))) {
     uint8_t latent_frozen;
     uint8_t latent_streak;
     uint8_t phys_mask;
+    uint8_t f32_mask;
+    uint8_t reanchor_cnt;
+    float   reanchor_drift;
 
     /* Cached timestep charge-integration history (Region 2: 36 contiguous 64B vectors) */
     v8d hist_b, hist_g, hist_d;
