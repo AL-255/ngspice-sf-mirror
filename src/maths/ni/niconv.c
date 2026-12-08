@@ -103,11 +103,13 @@ NIconvTest(CKTcircuit *ckt)
         int n_loop = sub_only ? ckt->CKTmrSubNFast : size;
 
 #ifdef USE_OMP
-        int max_t = omp_get_max_threads();
         int eff_threads = 1;
-        if (!sub_only && size >= 16384 && max_t > 1) {
-            int cap = (size < 100000) ? 8 : ((size < 500000) ? 16 : 32);
-            eff_threads = (max_t < cap) ? max_t : cap;
+        if (!sub_only && size >= 16384) {
+            int max_t = omp_get_max_threads();
+            if (max_t > 1) {
+                int cap = (size < 100000) ? 8 : ((size < 500000) ? 16 : 32);
+                eff_threads = (max_t < cap) ? max_t : cap;
+            }
         }
         if (eff_threads > 1) {
             int first_fail = INT_MAX;
