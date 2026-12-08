@@ -1372,6 +1372,7 @@ ng_deck_index_build(NgDeckIndex *idx)
                                 (strstr(s, "level = 54") != NULL || strstr(s, "level=54") != NULL ||
                                  strstr(s, "level = 14") != NULL || strstr(s, "level=14") != NULL))
                             {
+                                inp_casefix(idx->payload + idx->offsets[i]);
                                 flat_mos_bin = 1;
                             }
                         }

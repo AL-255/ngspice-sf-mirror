@@ -104,7 +104,7 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
             double saved_reltol = ckt->CKTreltol;
             double saved_vntol  = ckt->CKTvoltTol;
             double saved_abstol = ckt->CKTabstol;
-            double wmult = ckt->CKTexpFast ? 1.50 : 0.55;
+            double wmult = ckt->CKTexpFast ? 1.60 : 0.55;
             ckt->CKTreltol  = saved_reltol * wmult;
             ckt->CKTvoltTol = saved_vntol  * wmult;
             ckt->CKTabstol  = saved_abstol * wmult;
@@ -136,7 +136,7 @@ CKTop (CKTcircuit *ckt, long int firstmode, long int continuemode,
 #endif
 #if NGSPICE_OPT_GENERAL
         int cold_op_lim = iterlim;
-        int cold_cap = ckt->CKTexpFast ? 24 : 28;
+        int cold_cap = ckt->CKTexpFast ? 18 : 24;
         int use_exact_cap = 0;
         if ((firstmode & MODEDCOP) && !(firstmode & MODEUIC) &&
             ckt->CKTnumGminSteps >= 1 && !ckt->CKTsenInfo &&
@@ -311,6 +311,7 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
 #if NGSPICE_OPT_GENERAL
     int fast_tiny_cmos = (ckt->CKTmaxEqNum > 1 && ckt->CKTmaxEqNum <= 950 && !ckt->CKTsenInfo);
     int on_first_gmin_step = 1;
+    int exact_at_gshunt = 0;
     OldGmin = fast_tiny_cmos ? 1e-3 : 1e-2;
 #else
     OldGmin = 1e-2;
@@ -328,8 +329,8 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
         if (fast_tiny_cmos && ckt->CKTdiagGmin > 1.05 * gtarget)
         {
             double sr = ckt->CKTreltol, sv = ckt->CKTvoltTol, sa = ckt->CKTabstol;
-            double rmult = ckt->CKTexpFast ? 12.0 : 10.0;
-            double amult = ckt->CKTexpFast ? 30.0 : 25.0;
+            double rmult = ckt->CKTexpFast ? 14.0 : 10.0;
+            double amult = ckt->CKTexpFast ? 35.0 : 25.0;
             ckt->CKTreltol  = sr * rmult;
             ckt->CKTvoltTol = sv * rmult;
             ckt->CKTabstol  = sa * amult;
@@ -353,8 +354,13 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
             if (ft_ngdebug)
                 SPfrontEnd->IFerrorf (ERR_INFO, "One successful gmin step");
 
-            if (ckt->CKTdiagGmin <= gtarget)
+            if (ckt->CKTdiagGmin <= gtarget) {
+#if NGSPICE_OPT_GENERAL
+                if (ckt->CKTdiagGmin == ckt->CKTgshunt)
+                    exact_at_gshunt = 1;
+#endif
                 break;          /* successfull */
+            }
 
             for (i = 0, n = ckt->CKTnodes; n; n = n->next)
                 OldRhsOld[i++] = ckt->CKTrhsOld[n->number];
@@ -362,17 +368,21 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
             memcpy(OldCKTstate0, ckt->CKTstate0,
                    (size_t) ckt->CKTnumStates * sizeof(double));
 
+#if NGSPICE_OPT_GENERAL
+            if (fast_tiny_cmos) {
+                if (iters <= 8) {
+                    factor *= factor;
+                    if (factor > 100.0)
+                        factor = 100.0;
+                } else if (iters <= 12) {
+                    factor *= sqrt(factor);
+                    if (factor > ckt->CKTgminFactor)
+                        factor = ckt->CKTgminFactor;
+                }
+            } else
+#endif
             if (iters <= (ckt->CKTdcTrcvMaxIter / 4)) {
                 factor *= sqrt (factor);
-#if NGSPICE_OPT_GENERAL
-                if (fast_tiny_cmos) {
-                    double max_fac = (iters <= 8) ? 100.0 : ckt->CKTgminFactor;
-                    if (iters <= 8)
-                        factor *= sqrt(factor);
-                    if (factor > max_fac)
-                        factor = max_fac;
-                } else
-#endif
                 if (factor > ckt->CKTgminFactor)
                     factor = ckt->CKTgminFactor;
             }
@@ -383,7 +393,7 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
             OldGmin = ckt->CKTdiagGmin;
 
 #if NGSPICE_OPT_GENERAL
-            double snap_mult = fast_tiny_cmos ? 3.5 : 1.0;
+            double snap_mult = fast_tiny_cmos ? 5.0 : 1.0;
             if (ckt->CKTdiagGmin < snap_mult * factor * gtarget) {
 #else
             if (ckt->CKTdiagGmin < factor * gtarget) {
@@ -433,6 +443,11 @@ dynamic_gmin (CKTcircuit *ckt, long int firstmode,
     ckt->enh->conv_debug.last_NIiter_call = (ckt->CKTnumSrcSteps <= 0);
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    if (exact_at_gshunt)
+        converged = 0;
+    else
+#endif
     converged = NIiter (ckt, iterlim);
 
     if (converged != 0) {

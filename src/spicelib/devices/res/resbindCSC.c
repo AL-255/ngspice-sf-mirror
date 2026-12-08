@@ -57,7 +57,6 @@ RESbindCSCComplex (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
-    RESbumpVersion();
     return (OK) ;
 }
 
@@ -82,6 +81,5 @@ RESbindCSCComplexToReal (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
-    RESbumpVersion();
     return (OK) ;
 }

@@ -57,7 +57,6 @@ CAPbindCSCComplex (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
-    CAPbumpVersion();
     return (OK) ;
 }
 
@@ -82,6 +81,5 @@ CAPbindCSCComplexToReal (GENmodel *inModel, CKTcircuit *ckt)
         }
     }
 
-    CAPbumpVersion();
     return (OK) ;
 }

@@ -1610,8 +1610,15 @@ inp_spsource(FILE *fp, bool comfile, char *filename, bool intfile)
                 /* lines .op, .meas, .tf added to wl_first */
                 inp_casefix(s); /* s: first token from line */
                 /* Do not eliminate " around netnames, to allow '/' or '-' in netnames */
+#if NGSPICE_OPT_GENERAL
+                if (dd->compmod != -78 && !eq(s, ".plot") && !eq(s, ".print"))
+                    inp_casefix(dd->line);
+                else if (dd->compmod == -78)
+                    dd->compmod = 0;
+#else
                 if (!eq(s, ".plot") && !eq(s, ".print"))
                     inp_casefix(dd->line);
+#endif
                 if (eq(s, ".width") ||
                         ciprefix(".four", s) ||
                         eq(s, ".plot") ||

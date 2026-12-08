@@ -226,9 +226,19 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
             if (ckt->CKTmatrix->CKTkluMODE && ckt->CKTmatrix->SMPkluMatrix) {
                 KLUmatrix *km = ckt->CKTmatrix->SMPkluMatrix;
                 if (km->KLUmatrixIsComplex != KLUmatrixReal) {
-                    for (int di = 0; di < DEVmaxnum; di++) {
-                        if (DEVices[di] && DEVices[di]->DEVbindCSCComplexToReal && ckt->CKThead[di])
-                            DEVices[di]->DEVbindCSCComplexToReal(ckt->CKThead[di], ckt);
+                    if (ckt->CKTactiveDevsValid) {
+                        int na = ckt->CKTnumActiveDevs;
+                        const short * restrict ad = ckt->CKTactiveDevs;
+                        for (int ai = 0; ai < na; ai++) {
+                            int di = ad[ai];
+                            if (DEVices[di]->DEVbindCSCComplexToReal)
+                                DEVices[di]->DEVbindCSCComplexToReal(ckt->CKThead[di], ckt);
+                        }
+                    } else {
+                        for (int di = 0; di < DEVmaxnum; di++) {
+                            if (DEVices[di] && DEVices[di]->DEVbindCSCComplexToReal && ckt->CKThead[di])
+                                DEVices[di]->DEVbindCSCComplexToReal(ckt->CKThead[di], ckt);
+                        }
                     }
                     km->KLUmatrixIsComplex = KLUmatrixReal;
                 }
@@ -304,7 +314,11 @@ CKTdoJob(CKTcircuit* ckt, int reset, TSKtask* task)
                     error = CKTic(ckt);
                 if (!error) {
 #ifdef XSPICE
-                    if (reset) {
+                    if (reset
+#if NGSPICE_OPT_GENERAL
+                        && ckt->evt && ckt->evt->counts.num_insts != 0
+#endif
+                       ) {
                         /* gtri - begin - 6/10/91 - wbk - Setup event-driven data */
                         error = EVTsetup(ckt);
                         if (error) {

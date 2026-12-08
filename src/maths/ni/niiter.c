@@ -1023,6 +1023,36 @@ NIiter(CKTcircuit *ckt, int maxIter)
                         }
                     }
                 }
+                if (!used_chord && !chord_disabled && ckt->CKTkluMODE &&
+                    (ckt->CKTmode & MODEDCOP) &&
+                    !(ckt->CKTmode & (MODEINITJCT | MODEINITFIX)) &&
+                    iterno >= 2 && ckt->CKTnoncon == 0 &&
+                    factored_this_step && ckt->CKTkluLuValid &&
+                    ckt->CKTdiagGmin == ckt->CKTkluLuGmin &&
+                    ckt->CKTkluChordCount < 4 && prev_dx_norm <= 0.08 &&
+                    step_chord_rejects == 0 &&
+                    ckt->CKTmaxEqNum <= 1024)
+                {
+                    double dx_norm = 1.0e30;
+                    startTime = ni_seconds(ckt);
+                    if (SMPkluChordSolve(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld,
+                                         ckt->CKTdiagGmin, &dx_norm))
+                    {
+                        if (dx_norm < 0.02 && (dx_norm <= 0.30 * prev_dx_norm || dx_norm <= 2.0e-5)) {
+                            SMPkluChordCommit(ckt->CKTmatrix, ckt->CKTrhs, ckt->CKTrhsOld);
+                            ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
+                            ckt->CKTkluChordCount++;
+                            prev_dx_norm = dx_norm;
+                            used_chord = 1;
+                        } else {
+                            ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
+                            step_chord_rejects++;
+                        }
+                    } else {
+                        ckt->CKTstat->STATsolveTime += ni_seconds(ckt) - startTime;
+                        step_chord_rejects++;
+                    }
+                }
                 if (!used_chord) {
 #endif
                 startTime = ni_seconds(ckt);
@@ -1128,20 +1158,24 @@ NIiter(CKTcircuit *ckt, int maxIter)
                 }
 #endif
 #if defined(KLU) && NGSPICE_OPT_GENERAL
-                if (ckt->CKTkluMODE && (ckt->CKTmode & MODETRAN)) {
+                if (ckt->CKTkluMODE && ((ckt->CKTmode & MODETRAN) ||
+                                        ((ckt->CKTmode & MODEDCOP) && ckt->CKTmaxEqNum <= 1024)))
+                {
                     ckt->CKTkluLuValid = 1;
-                    ckt->CKTkluLuAg0 = ckt->CKTag[0];
+                    ckt->CKTkluLuAg0 = (ckt->CKTmode & MODETRAN) ? ckt->CKTag[0] : 0.0;
                     ckt->CKTkluLuGmin = ckt->CKTdiagGmin;
                     ckt->CKTkluChordCount = 0;
                     factored_this_step = 1;
                     step_chord_rejects = 0;
                     noncon_chord_streak = 0;
-                    ni_save_ckt_lu_x(ckt);
-                    if (s_ch_stats_en) s_ch_full_fac++;
-                    if (ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
-                        ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 100000)
-                    {
-                        ni_save_super_lu_x(ckt);
+                    if (ckt->CKTmode & MODETRAN) {
+                        ni_save_ckt_lu_x(ckt);
+                        if (s_ch_stats_en) s_ch_full_fac++;
+                        if (ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
+                            ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 100000)
+                        {
+                            ni_save_super_lu_x(ckt);
+                        }
                     }
                 } else {
                     ckt->CKTkluLuValid = 0;
@@ -1184,7 +1218,10 @@ NIiter(CKTcircuit *ckt, int maxIter)
                     ni_seconds(ckt) - startTime;
                 int super_vlsi_lu_post = (ckt->CKTmatrix && ckt->CKTmatrix->SMPkluMatrix &&
                                           ckt->CKTmatrix->SMPkluMatrix->KLUmatrixN >= 100000u);
-                if ((super_vlsi_lu_post || !chord_disabled) && ckt->CKTkluMODE && (ckt->CKTmode & MODETRAN)) {
+                if ((super_vlsi_lu_post || !chord_disabled) && ckt->CKTkluMODE &&
+                    ((ckt->CKTmode & MODETRAN) ||
+                     ((ckt->CKTmode & MODEDCOP) && ckt->CKTmaxEqNum <= 1024)))
+                {
                     int nmax = ckt->CKTmaxEqNum;
                     const double * restrict rn = ckt->CKTrhs;
                     const double * restrict ro = ckt->CKTrhsOld;

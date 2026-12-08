@@ -30,6 +30,44 @@ extern void NIresetwarnmsg(void);
 extern int ft_find_analysis(char *name);
 extern int ng_source_skip_deck_copies;
 
+#if NGSPICE_OPT_GENERAL
+#include <time.h>
+static int s_pvt_prof_en = -1;
+static double s_pvt_src_cold_s = 0.0, s_pvt_src_stash_s = 0.0;
+static double s_pvt_op_cold_s = 0.0, s_pvt_op_warm_s = 0.0;
+static double s_pvt_ac_s = 0.0, s_pvt_tran_s = 0.0;
+static long s_pvt_src_cold_n = 0, s_pvt_src_stash_n = 0;
+static long s_pvt_op_cold_n = 0, s_pvt_op_warm_n = 0;
+static long s_pvt_ac_n = 0, s_pvt_tran_n = 0;
+static long s_pvt_op_cold_iters = 0, s_pvt_op_warm_iters = 0;
+static double pvt_prof_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+static void pvt_prof_dump(void) {
+    fprintf(stderr,
+            "[PVT_PROF] src_cold=%.3fs(%ld) src_stash=%.3fs(%ld) op_cold=%.3fs(%ld,it=%ld) "
+            "op_warm=%.3fs(%ld,it=%ld) ac=%.3fs(%ld) tran=%.3fs(%ld) sum=%.3fs\n",
+            s_pvt_src_cold_s, s_pvt_src_cold_n,
+            s_pvt_src_stash_s, s_pvt_src_stash_n,
+            s_pvt_op_cold_s, s_pvt_op_cold_n, s_pvt_op_cold_iters,
+            s_pvt_op_warm_s, s_pvt_op_warm_n, s_pvt_op_warm_iters,
+            s_pvt_ac_s, s_pvt_ac_n,
+            s_pvt_tran_s, s_pvt_tran_n,
+            s_pvt_src_cold_s + s_pvt_src_stash_s + s_pvt_op_cold_s +
+            s_pvt_op_warm_s + s_pvt_ac_s + s_pvt_tran_s);
+}
+static inline int pvt_prof_active(void) {
+    if (s_pvt_prof_en < 0) {
+        s_pvt_prof_en = (getenv("NGSPICE_PVT_PROF") != NULL) ? 1 : 0;
+        if (s_pvt_prof_en)
+            atexit(pvt_prof_dump);
+    }
+    return s_pvt_prof_en;
+}
+#endif
+
 static bool
 control_ast_needs_deck_copy(const struct control *root)
 {
@@ -853,7 +891,22 @@ docommand_try_fast(struct control *bl)
         if (cur_root != NULL && !s_needs_copy && !ft_ngdebug)
             ng_source_skip_deck_copies = 1;
         ng_cmd_fast_clean = 0;
+#if NGSPICE_OPT_GENERAL
+        double t_src0 = pvt_prof_active() ? pvt_prof_now() : 0.0;
+#endif
         command->co_func(bl->co_text->wl_next);
+#if NGSPICE_OPT_GENERAL
+        if (s_pvt_prof_en > 0) {
+            double dt = pvt_prof_now() - t_src0;
+            if (ft_curckt && ft_curckt->ci_ckt && ft_curckt->ci_ckt->CKTfromStash) {
+                s_pvt_src_stash_s += dt;
+                s_pvt_src_stash_n++;
+            } else {
+                s_pvt_src_cold_s += dt;
+                s_pvt_src_cold_n++;
+            }
+        }
+#endif
         ng_source_skip_deck_copies = prev_skip;
         if (bl->co_vlink2_clean || ng_cmd_fast_clean)
             ng_skip_vlink2_gc = 1;
@@ -1614,7 +1667,26 @@ peep_run_direct:
             ft_setflag = TRUE;
             ft_intrpt = FALSE;
             ft_curckt->ci_inprogress = TRUE;
+#if NGSPICE_OPT_GENERAL
+            int was_warm = ckt->CKThasWarmDcOp;
+            long it0 = (anal_kind == 1 && ckt->CKTstat) ? ckt->CKTstat->STATnumIter : 0;
+            double t_job0 = pvt_prof_active() ? pvt_prof_now() : 0.0;
+#endif
             int job_err = CKTdoJob(ckt, 1, &stack_task);
+#if NGSPICE_OPT_GENERAL
+            if (s_pvt_prof_en > 0) {
+                double dt = pvt_prof_now() - t_job0;
+                if (anal_kind == 1) {
+                    long dit = ckt->CKTstat ? (ckt->CKTstat->STATnumIter - it0) : 0;
+                    if (was_warm) { s_pvt_op_warm_s += dt; s_pvt_op_warm_n++; s_pvt_op_warm_iters += dit; }
+                    else          { s_pvt_op_cold_s += dt; s_pvt_op_cold_n++; s_pvt_op_cold_iters += dit; }
+                } else if (anal_kind == 2) {
+                    s_pvt_ac_s += dt; s_pvt_ac_n++;
+                } else if (anal_kind == 3) {
+                    s_pvt_tran_s += dt; s_pvt_tran_n++;
+                }
+            }
+#endif
             ft_curckt->ci_inprogress = FALSE;
             ft_curckt->ci_runonce = TRUE;
             ft_setflag = FALSE;

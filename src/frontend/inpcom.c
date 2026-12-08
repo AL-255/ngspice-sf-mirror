@@ -1958,7 +1958,7 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
                     struct card *mp = cc->nextcard;
                     while (mp) {
                         if (m_ctrl_d == 0 && m_sub_d == 0 && mp->compmod == -77) {
-                            mp->compmod = 0;
+                            mp->compmod = -78;
                             struct card *nxt = mp->nextcard;
                             m_prev->nextcard = nxt;
                             mp->nextcard = NULL;
@@ -2105,6 +2105,9 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
         bool cap_has_poly = FALSE;
         bool cap_has_rser = FALSE;
         bool cap_has_brace_rcl = FALSE;
+        bool cap_has_probe = FALSE;
+        bool cap_has_gnd = FALSE;
+        bool cap_has_param = FALSE;
         for (const struct card *cp = working; cp; cp = cp->nextcard) {
             const char *cl = cp->line;
             if (!cl) continue;
@@ -2115,11 +2118,13 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
                 if (ciprefix(".func", ls) || ciprefix(".macro", ls)) cap_has_func = TRUE;
                 else if (ciprefix(".if", ls)) cap_has_if = TRUE;
                 else if (ciprefix(".meas", ls)) cap_has_meas = TRUE;
+                else if (ciprefix(".probe", ls)) cap_has_probe = TRUE;
                 else if (ciprefix(".model", ls)) {
                     cap_has_model = TRUE;
                     if (strstr(ls, "vdmos")) cap_has_vdmos = TRUE;
                 }
                 else if (ciprefix(".para", ls)) {
+                    cap_has_param = TRUE;
                     if (strstr(ls, "gauss") || strstr(ls, "unif") || strstr(ls, "limit"))
                         cap_has_stat_param = TRUE;
                 }
@@ -2137,6 +2142,8 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
                         cap_has_brace_rcl = TRUE;
                 }
             }
+            if (!cap_has_gnd && (strstr(ls, "gnd") || strstr(ls, "GND")))
+                cap_has_gnd = TRUE;
             if (!cap_has_temper && strstr(ls, "temper"))
                 cap_has_temper = TRUE;
             if (!cap_has_meas && ciprefix("meas", ls))
@@ -2149,7 +2156,10 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
 
         struct nscope *root = inp_add_levels(working);
 
-        inp_probe(working);
+#if NGSPICE_OPT_GENERAL
+        if (cap_has_probe)
+#endif
+            inp_probe(working);
 
         inp_fix_for_numparam(subckt_w_params, working);
 
@@ -2222,7 +2232,11 @@ struct card *inp_readall(FILE *fp, const char *dir_name, const char* file_name,
 
         delete_names(subckt_w_params);
         subckt_w_params = NULL;
-        if (!cp_getvar("no_auto_gnd", CP_BOOL, NULL, 0))
+        if (
+#if NGSPICE_OPT_GENERAL
+            cap_has_gnd &&
+#endif
+            !cp_getvar("no_auto_gnd", CP_BOOL, NULL, 0))
             inp_fix_gnd_name(working);
 #if NGSPICE_OPT_GENERAL
         if (cap_has_egfh)
@@ -11229,6 +11243,8 @@ struct nscope *inp_add_levels(struct card *deck)
 /* remove the level and subckts entries */
 void inp_rem_levels(struct nscope *root)
 {
+    if (!root)
+        return;
     struct card_assoc *p = root->subckts;
     while (p) {
         inp_rem_levels(p->line->level);
