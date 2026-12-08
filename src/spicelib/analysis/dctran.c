@@ -3089,7 +3089,7 @@ DCtran(CKTcircuit *ckt,
     double osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA", osc_disp_alpha);
 #ifdef XSPICE
     if (is_exp_fast && ckt->CKTmaxEqNum < 500 && ckt->evt && ckt->evt->counts.num_insts > 0) {
-        osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA_EVT", 0.00700);
+        osc_disp_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_ALPHA_EVT", 0.00686);
         osc_lock_alpha  = ta_get_env_double("NGSPICE_EXP_OSC_LOCK_ALPHA_EVT", osc_disp_alpha);
     }
 #endif
