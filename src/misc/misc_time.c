@@ -413,6 +413,15 @@ ngspice_ensure_omp_team_bound(int max_threads, int team_nt, int allow_custom_pin
 void
 ngspice_note_circuit_work(const void *ckt, int work, int nz)
 {
+    if (work < 128 && nz == 0) {
+        if (ckt != s_omp_ckt) {
+            s_omp_ckt = ckt;
+            s_omp_peak_work = work;
+            s_omp_peak_nz = 0;
+            s_omp_team_nt = 1;
+        }
+        return;
+    }
     int max_t = omp_get_max_threads();
     if (ckt != s_omp_ckt || max_t != s_omp_max_t) {
         s_omp_ckt = ckt;
@@ -452,8 +461,10 @@ ngspice_note_circuit_work(const void *ckt, int work, int nz)
 int
 ngspice_get_circuit_omp_threads(const void *ckt, int local_work, int min_par_work)
 {
+    if (local_work < min_par_work)
+        return 1;
     int max_t = omp_get_max_threads();
-    if (max_t <= 1 || local_work < min_par_work)
+    if (max_t <= 1)
         return 1;
     if (ckt != s_omp_ckt || max_t != s_omp_max_t)
         ngspice_note_circuit_work(ckt, local_work, 0);

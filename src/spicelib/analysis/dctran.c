@@ -989,6 +989,8 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
     double t_cur = t1_step;
     double h_prev = h1; /* exact since dx(t) == 0 identically for all t <= t1_step! */
     double factored_ag0 = -1.0;
+    double prev_cdx_ag0 = -1.0;
+    double cdx_prev[512];
     int prev_settled = 0;
 
     for (int s = 0; s < n_steps; s++) {
@@ -1017,13 +1019,24 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
         }
 
         if (use_trap) {
-            if (step_is_be[s])
-                memset(rhs_c, 0, (size_t)n * sizeof(double));
-            else
-                memcpy(rhs_c, ic_prev, (size_t)n * sizeof(double));
-            for (int t = 0; t < nc; t++)
-                rhs_c[c_row[t]] += (ag0 * c_val[t]) * dx_prev1[c_col[t]];
-            memcpy(dx_cur, rhs_c, (size_t)n * sizeof(double));
+            if (!step_is_be[s] && prev_cdx_ag0 == ag0) {
+                /* Reuse cdx_prev = ag0 * C * dx_prev1 from previous step: ZERO SpMV before solve! */
+                for (int i = 0; i < n; i++) {
+                    double v = ic_prev[i] + cdx_prev[i];
+                    rhs_c[i] = v;
+                    dx_cur[i] = v;
+                }
+            } else {
+                if (step_is_be[s])
+                    memset(rhs_c, 0, (size_t)n * sizeof(double));
+                else
+                    memcpy(rhs_c, ic_prev, (size_t)n * sizeof(double));
+                if (s > 0) {
+                    for (int t = 0; t < nc; t++)
+                        rhs_c[c_row[t]] += (ag0 * c_val[t]) * dx_prev1[c_col[t]];
+                }
+                memcpy(dx_cur, rhs_c, (size_t)n * sizeof(double));
+            }
         } else {
             double r = h / h_prev;
             double neg_ag1, neg_ag2;
@@ -1054,10 +1067,12 @@ tran_try_small_signal_lti(CKTcircuit *ckt, TRANan *job, bool have_autostop)
             return 0;
 
         if (use_trap) {
-            for (int i = 0; i < n; i++)
-                ic_prev[i] = -rhs_c[i];
+            memset(cdx_prev, 0, (size_t)n * sizeof(double));
             for (int t = 0; t < nc; t++)
-                ic_prev[c_row[t]] += (ag0 * c_val[t]) * dx_cur[c_col[t]];
+                cdx_prev[c_row[t]] += (ag0 * c_val[t]) * dx_cur[c_col[t]];
+            for (int i = 0; i < n; i++)
+                ic_prev[i] = cdx_prev[i] - rhs_c[i];
+            prev_cdx_ag0 = ag0;
         }
 
         /* Gate 3: Dynamic Small-Signal Envelope Verification */

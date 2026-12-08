@@ -991,6 +991,7 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         const void *ckt;
         int         nfreqs;
         int         peak_idx;
+        int         knee_idx;
         int         peak_is_dc;
     } AcPvtPeakSlot;
     static AcPvtPeakSlot s_ac_pvt_cache[2048];
@@ -1001,15 +1002,20 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
         s_ac_pvt_cache[ac_slot].nfreqs == nfreqs)
     {
         int pidx = s_ac_pvt_cache[ac_slot].peak_idx;
+        int kidx = s_ac_pvt_cache[ac_slot].knee_idx;
         int is_dc = s_ac_pvt_cache[ac_slot].peak_is_dc;
         int idx8[8];
         if (is_dc) {
+            /* Place 7 probes densely across the passband knee where any PVT-induced peaking appears */
+            static const int koffs[7] = { -16, -6, 0, 6, 14, 24, 40 };
             idx8[0] = 0;
-            for (int k = 1; k < 8; k++) {
-                int fi = (k * (nfreqs - 1)) / 7;
-                if (fi <= idx8[k - 1]) fi = idx8[k - 1] + 1;
+            int prev_fi = 0;
+            for (int k = 0; k < 7; k++) {
+                int fi = kidx + koffs[k];
+                if (fi <= prev_fi) fi = prev_fi + 1;
                 if (fi >= nfreqs) fi = nfreqs - 1;
-                idx8[k] = fi;
+                idx8[k + 1] = fi;
+                prev_fi = fi;
             }
         } else {
             static const int offs[7] = { -14, -8, -4, 0, 4, 8, 14 };
@@ -1030,18 +1036,20 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
             if (is_dc) {
                 int still_dc = 1;
                 for (int k = 1; k < 8; k++) {
-                    if (m8[k] > 0.995 * m8[0]) {
+                    if (m8[k] > 0.999 * m8[0]) {
                         still_dc = 0;
                         break;
                     }
-                    if (k > 1 && m8[k] > 1.005 * m8[k - 1] && m8[k] > 0.25 * m8[0]) {
+                    if (k > 1 && m8[k] > 1.003 * m8[k - 1] && m8[k] > 0.25 * m8[0]) {
                         still_dc = 0;
                         break;
                     }
-                    double dot = r8[k - 1] * r8[k] + i8[k - 1] * i8[k];
-                    if (dot < 0.78 * m8[k - 1] * m8[k] && m8[k] > 0.10 * m8[0]) {
-                        still_dc = 0;
-                        break;
+                    if (k > 1) {
+                        double dot = r8[k - 1] * r8[k] + i8[k - 1] * i8[k];
+                        if (dot < 0.35 * m8[k - 1] * m8[k] && m8[k] > 0.25 * m8[0] && m8[k] >= 0.22 * m8[k - 1]) {
+                            still_dc = 0;
+                            break;
+                        }
                     }
                 }
                 if (still_dc) {
@@ -1054,7 +1062,21 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
                 for (int k = 2; k < 8; k++) {
                     if (m8[k] > bm) { bm = m8[k]; bj = k; }
                 }
-                if (bm >= m8[0] && bj >= 2 && bj <= 6) {
+                if (bm <= m8[0]) {
+                    /* Corner shifted from slight peak to DC-peaked: accept if no sharp phase flip */
+                    int dc_clean = 1;
+                    for (int k = 2; k < 8; k++) {
+                        double dot = r8[k - 1] * r8[k] + i8[k - 1] * i8[k];
+                        if (dot < 0.35 * m8[k - 1] * m8[k] && m8[k] > 0.25 * m8[0] && m8[k] >= 0.22 * m8[k - 1]) {
+                            dc_clean = 0;
+                            break;
+                        }
+                    }
+                    if (dc_clean) {
+                        ckt->CKTomega = 2.0 * M_PI * g_ac_ws.freqs[nfreqs - 1];
+                        return 1;
+                    }
+                } else if (bj >= 2 && bj <= 6) {
                     double ml = m8[bj - 1], mc = m8[bj], mr = m8[bj + 1];
                     double denom = 2.0 * mc - ml - mr;
                     double m_parab = mc;
@@ -1322,9 +1344,17 @@ ac_try_coarse_fine_probe(CKTcircuit *ckt, const klu_symbolic *Sym, const klu_num
     }
 
     if (is_exp_fast_ac_entry) {
+        int knee_fi = nfreqs / 2;
+        for (int j = 1; j < ncoarse; j++) {
+            if (c_mag[j] < 0.92 * c_mag[0]) {
+                knee_fi = c_idx[j];
+                break;
+            }
+        }
         s_ac_pvt_cache[ac_slot].ckt = (const void *)ckt;
         s_ac_pvt_cache[ac_slot].nfreqs = nfreqs;
         s_ac_pvt_cache[ac_slot].peak_idx = best_fi;
+        s_ac_pvt_cache[ac_slot].knee_idx = knee_fi;
         s_ac_pvt_cache[ac_slot].peak_is_dc = (best_fi == 0) ? 1 : 0;
     }
 
