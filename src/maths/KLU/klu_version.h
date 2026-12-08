@@ -64,6 +64,7 @@
 #define KLU_refactor klu_zl_refactor
 #define KLU_kernel_factor klu_zl_kernel_factor
 #define KLU_lsolve klu_zl_lsolve
+#define KLU_lsolve_finite klu_zl_lsolve_finite
 #define KLU_ltsolve klu_zl_ltsolve
 #define KLU_usolve klu_zl_usolve
 #define KLU_utsolve klu_zl_utsolve
@@ -87,6 +88,7 @@
 #define KLU_refactor klu_z_refactor
 #define KLU_kernel_factor klu_z_kernel_factor
 #define KLU_lsolve klu_z_lsolve
+#define KLU_lsolve_finite klu_z_lsolve_finite
 #define KLU_ltsolve klu_z_ltsolve
 #define KLU_usolve klu_z_usolve
 #define KLU_utsolve klu_z_utsolve
@@ -119,6 +121,7 @@
 #define KLU_refactor klu_l_refactor
 #define KLU_kernel_factor klu_l_kernel_factor
 #define KLU_lsolve klu_l_lsolve
+#define KLU_lsolve_finite klu_l_lsolve_finite
 #define KLU_ltsolve klu_l_ltsolve
 #define KLU_usolve klu_l_usolve
 #define KLU_usolve_inv klu_l_usolve_inv
@@ -143,6 +146,7 @@
 #define KLU_refactor klu_refactor
 #define KLU_kernel_factor klu_kernel_factor
 #define KLU_lsolve klu_lsolve
+#define KLU_lsolve_finite klu_lsolve_finite
 #define KLU_ltsolve klu_ltsolve
 #define KLU_usolve klu_usolve
 #define KLU_usolve_inv klu_usolve_inv

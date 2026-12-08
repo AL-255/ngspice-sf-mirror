@@ -174,6 +174,17 @@ void KLU_lsolve
     Entry X [ ]
 ) ;
 
+void KLU_lsolve_finite
+(
+    Int n,
+    Int Lp [ ],
+    Int Li [ ],
+    Unit LU [ ],
+    Int nrhs,
+    Entry X [ ],
+    int lu_finite
+) ;
+
 void KLU_ltsolve
 (
     /* inputs, not modified: */

@@ -25,9 +25,11 @@ extern double logb(double);
 
 #include "ngspice/mif.h"
 #include "ngspice/evt.h"
+#include "ngspice/amd.h"
 #include <stdint.h>
 #include <sys/stat.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #ifdef USE_OMP
@@ -291,6 +293,15 @@ void SMPconvertCOOtoCSC (SMPmatrix *Matrix)
         Matrix->SMPkluMatrix->KLUmatrixStep0Ag1 = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixStep0Gmin = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixSubCache = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixExpFast = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixResCapGen = 0ULL ;
+        Matrix->SMPkluMatrix->KLUmatrixLatentEpoch = 0ULL ;
+        Matrix->SMPkluMatrix->KLUmatrixLatentLastOps = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncLax = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncCap = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncChg = NULL ;
 
         /* Allocate the temporary COO Column Index */
         Ap_COO = NULL ;
@@ -612,7 +623,9 @@ SMPmakeElt (SMPmatrix *Matrix, int Row, int Col)
             unsigned int idx = km->KLUmatrixLinkedListNZ ;
             if (idx >= km->KLUmatrixFlatCap) {
                 unsigned int ncap = km->KLUmatrixFlatCap ? (km->KLUmatrixFlatCap * 2u) : 4096u ;
-                km->KLUmatrixFlatCOO = (KluFlatCOO *) realloc (km->KLUmatrixFlatCOO, (size_t) ncap * sizeof (KluFlatCOO)) ;
+                KluFlatCOO *nf = (KluFlatCOO *) realloc (km->KLUmatrixFlatCOO, (size_t) ncap * sizeof (KluFlatCOO)) ;
+                if (!nf) return NULL ;
+                km->KLUmatrixFlatCOO = nf ;
                 km->KLUmatrixFlatCap = ncap ;
             }
             double *tok = KLU_COO_TOKEN_BASE + (size_t) idx ;
@@ -781,6 +794,7 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
             LoadGmin_CSC (Matrix->SMPkluMatrix->KLUmatrixDiag, Matrix->SMPkluMatrix->KLUmatrixN, Gmin) ;
         }
 #if defined(KLU_JIT_X64_AVAILABLE)
+        klu_jit_bind_km (Matrix->SMPkluMatrix) ;
         if (Matrix->SMPkluMatrix->KLUmatrixResCapAg0 > 0.0) {
             klu_jit_maybe_reorder_linear_first (Matrix->SMPkluMatrix, Gmin) ;
         }
@@ -1584,7 +1598,8 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
         ir_env_checked = 1 ;
     }
 
-    if (ir_disabled || km->KLUmatrixIsComplex || n < 100000u || omp_in_parallel () ||
+    /* KLU-C3: Run 1-step IR whenever approximate incremental refactor was used (e.g. N >= 32,768)! */
+    if (ir_disabled || km->KLUmatrixIsComplex || omp_in_parallel () ||
         !klu_par_refactor_is_approx (km->KLUmatrixNumeric))
     {
         return klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
@@ -1672,7 +1687,7 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
                 if (adx > max_dx) max_dx = adx ;
             }
         }
-        if (!bad_ir && max_dx <= 0.5 * max_x0 + 1.0e-3)
+        if (!bad_ir && max_dx <= 0.5 * max_x0 + 1.0e-12)
         {
             #pragma omp parallel for num_threads(ir_t) schedule(static)
             for (unsigned int k = 0 ; k < n ; k++)
@@ -1854,8 +1869,13 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             }
 
             double t_c1 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
-            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
-                             r, km->KLUmatrixCommon) ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+            ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
+                                           r, km->KLUmatrixCommon) ;
+            if (!ret)
+#endif
+                ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                                 r, km->KLUmatrixCommon) ;
             if (ret == 0)
                 return 0 ;
 
@@ -1970,8 +1990,13 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
         }
     }
 
-    ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
-                     r, km->KLUmatrixCommon) ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
+                                   r, km->KLUmatrixCommon) ;
+    if (!ret)
+#endif
+        ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                         r, km->KLUmatrixCommon) ;
     if (ret == 0)
         return 0 ;
 
@@ -2042,8 +2067,13 @@ SMPkluDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
         }
     }
 
-    ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
-                     r, km->KLUmatrixCommon) ;
+#if defined(KLU_JIT_X64_AVAILABLE)
+    ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
+                                   r, km->KLUmatrixCommon) ;
+    if (!ret)
+#endif
+        ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                         r, km->KLUmatrixCommon) ;
     if (ret == 0)
         return 0 ;
 
@@ -3241,8 +3271,9 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
 
     /* 3. Optional Submatrix Shamanskii Chord Newton */
     {
-        int vlsi_sub = (km->KLUmatrixN >= 10000) ;
-        int exp_med_sub = (!vlsi_sub && km->KLUmatrixN >= 2500) ;
+        int is_ef = (int) km->KLUmatrixExpFast ;
+        int vlsi_sub = (is_ef && km->KLUmatrixN >= 10000) ;
+        int exp_med_sub = (is_ef && !vlsi_sub && km->KLUmatrixN >= 2500) ;
         int max_c = (vlsi_sub || exp_med_sub) ? 16 : 8 ;
         double lu_ag0 = lu_ag0_io ? *lu_ag0_io : 0.0 ;
         int ag0_ok = vlsi_sub
@@ -3291,7 +3322,8 @@ SMPkluSubSolve (SMPmatrix *Matrix, double RHS[], const double Xold[],
                             ? (max_dx < 0.018)
                             : (max_dx < 0.045 && (max_dx <= 0.35 * prev_dx_norm || max_dx <= 5.0e-5)) ;
                     } else {
-                        accept = (max_dx < 0.04 && (max_dx <= 0.35 * prev_dx_norm || max_dx <= 5.0e-5)) ;
+                        /* Require strict contraction in default mode (prevent stiff-LU false convergence) */
+                        accept = (max_dx < 0.04 && max_dx <= 0.35 * prev_dx_norm) ;
                     }
                 }
                 if (accept) {
@@ -3571,7 +3603,7 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
 
     if (Matrix->CKTkluMODE) {
         /* Allocate the KLU Matrix Data Structure */
-        Matrix->SMPkluMatrix = (KLUmatrix *) malloc (sizeof (KLUmatrix)) ;
+        Matrix->SMPkluMatrix = (KLUmatrix *) calloc (1, sizeof (KLUmatrix)) ;
         Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ = 0 ;
         Matrix->SMPkluMatrix->KLUmatrixLinkedListCOO = NULL ;
         Matrix->SMPkluMatrix->KLUmatrixFlatCOO = NULL ;
@@ -3633,6 +3665,15 @@ SMPnewMatrix (SMPmatrix *Matrix, int size)
         Matrix->SMPkluMatrix->KLUmatrixStep0Ag1 = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixStep0Gmin = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixSubCache = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixExpFast = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixResCapGen = 0ULL ;
+        Matrix->SMPkluMatrix->KLUmatrixLatentEpoch = 0ULL ;
+        Matrix->SMPkluMatrix->KLUmatrixLatentLastOps = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncLax = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncCap = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncChg = NULL ;
 
         /* Initialize the KLU Common Data Structure */
         klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
@@ -3658,7 +3699,7 @@ SMPnewMatrixKLUforCIDER (SMPmatrix *Matrix, int size, unsigned int KLUmatrixIsCo
 
     if (Matrix->CKTkluMODE) {
         /* Allocate the KLU Matrix Data Structure */
-        Matrix->SMPkluMatrix = (KLUmatrix *) malloc (sizeof (KLUmatrix)) ;
+        Matrix->SMPkluMatrix = (KLUmatrix *) calloc (1, sizeof (KLUmatrix)) ;
 
         /* Initialize the KLU Matrix Internal Pointers */
         Matrix->SMPkluMatrix->KLUmatrixCommon = (klu_common *) malloc (sizeof (klu_common)) ; ;
@@ -3717,6 +3758,15 @@ SMPnewMatrixKLUforCIDER (SMPmatrix *Matrix, int size, unsigned int KLUmatrixIsCo
         Matrix->SMPkluMatrix->KLUmatrixStep0Ag1 = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixStep0Gmin = 0.0 ;
         Matrix->SMPkluMatrix->KLUmatrixSubCache = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixExpFast = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixResCapGen = 0ULL ;
+        Matrix->SMPkluMatrix->KLUmatrixLatentEpoch = 0ULL ;
+        Matrix->SMPkluMatrix->KLUmatrixLatentLastOps = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncLax = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncCap = 0 ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev = NULL ;
+        Matrix->SMPkluMatrix->KLUmatrixRhsIncChg = NULL ;
 
         /* Initialize the KLU Common Data Structure */
         klu_defaults (Matrix->SMPkluMatrix->KLUmatrixCommon) ;
@@ -3790,6 +3840,9 @@ SMPdestroy (SMPmatrix *Matrix)
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsIncChg) ;
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
@@ -3844,6 +3897,9 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
         free (Matrix->SMPkluMatrix->KLUmatrixRhsLatentCap) ;
         free (Matrix->SMPkluMatrix->KLUmatrixAxStep0) ;
         free (Matrix->SMPkluMatrix->KLUmatrixRhsStep0) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsIncXprev) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsIncAxprev) ;
+        free (Matrix->SMPkluMatrix->KLUmatrixRhsIncChg) ;
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
@@ -3867,7 +3923,11 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
  * In-memory (4096-slot 4-way set-associative) + persistent /var/tmp binary cache
  * for klu_symbolic (BTF + AMD permutations)
  */
-#define KLU_SYMCACHE_MAGIC 0x4B4C53594D303031ULL
+#define KLU_SYMCACHE_ALGO_VER 2ULL
+#define KLU_SYMCACHE_MAGIC (0x4B4C53594D303032ULL ^ \
+    ((uint64_t)(KLU_MAIN_VERSION * 10000 + KLU_SUB_VERSION * 100 + KLU_SUBSUB_VERSION) << 32) ^ \
+    ((uint64_t)(AMD_MAIN_VERSION * 10000 + AMD_SUB_VERSION * 100 + AMD_SUBSUB_VERSION) << 16) ^ \
+    KLU_SYMCACHE_ALGO_VER)
 #define KLU_SYMCACHE_SETS  1024u
 #define KLU_SYMCACHE_WAYS  4u
 #define KLU_SYMCACHE_SLOTS (KLU_SYMCACHE_SETS * KLU_SYMCACHE_WAYS)
@@ -3982,11 +4042,104 @@ klu_sym_mem_store(uint64_t h1, uint64_t h2, const klu_symbolic *sym)
 }
 
 typedef struct {
-    uint64_t magic, h1, h2;
+    uint64_t magic, build_sig, h1, h2;
     int n, nz, ordering, do_btf;
     double symmetry, est_flops, lnz, unz;
     int nzoff, nblocks, maxblock, structural_rank;
 } KluSymDiskHdr;
+
+static uint64_t
+klu_sym_build_signature(void)
+{
+    uint64_t sig = KLU_SYMCACHE_MAGIC ^ ((uint64_t)sizeof(KluSymDiskHdr) * 0x9e3779b97f4a7c15ULL);
+#ifdef PACKAGE_STRING
+    for (const unsigned char *p = (const unsigned char *)PACKAGE_STRING; *p; p++)
+        sig = (sig ^ (uint64_t)(*p)) * 0x100000001b3ULL;
+#endif
+    return sig ^ (sig >> 33);
+}
+
+#ifndef _WIN32
+static int
+klu_sym_ensure_secure_dir(char *dir_buf, size_t dir_cap)
+{
+    uid_t uid = getuid();
+    int nw = snprintf(dir_buf, dir_cap, "/var/tmp/ngspice_klusym_v2_%lu", (unsigned long)uid);
+    if (nw <= 0 || (size_t)nw >= dir_cap)
+        return 0;
+    (void)mkdir(dir_buf, 0700);
+    struct stat st;
+    if (lstat(dir_buf, &st) != 0)
+        return 0;
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) || st.st_uid != uid)
+        return 0;
+    if ((st.st_mode & 0077) != 0) {
+        if (chmod(dir_buf, 0700) != 0)
+            return 0;
+        if (lstat(dir_buf, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            st.st_uid != uid || (st.st_mode & 0077) != 0)
+            return 0;
+    }
+    return 1;
+}
+
+static int
+klu_sym_validate_loaded(int n, const KluSymDiskHdr *hdr, const klu_symbolic *sym)
+{
+    if (!hdr || !sym || !sym->P || !sym->Q || !sym->R || !sym->Lnz || n <= 0)
+        return 0;
+    if (hdr->nblocks < 1 || hdr->nblocks > n)
+        return 0;
+    if (hdr->maxblock < 1 || hdr->maxblock > n)
+        return 0;
+    if (hdr->structural_rank < 0 || hdr->structural_rank > n || hdr->nzoff < 0)
+        return 0;
+    if (!isfinite(hdr->symmetry) || !isfinite(hdr->est_flops) ||
+        !isfinite(hdr->lnz) || !isfinite(hdr->unz) ||
+        hdr->lnz < 0.0 || hdr->unz < 0.0)
+        return 0;
+    if (sym->R[0] != 0 || sym->R[hdr->nblocks] != n)
+        return 0;
+
+    int calc_maxblock = 0;
+    for (int b = 0; b < hdr->nblocks; b++) {
+        int r0 = sym->R[b], r1 = sym->R[b + 1];
+        if (r0 < 0 || r1 < r0 || r1 == r0 || r1 > n)
+            return 0;
+        int bsz = r1 - r0;
+        if (bsz > calc_maxblock)
+            calc_maxblock = bsz;
+        double lnz_b = sym->Lnz[b];
+        if (!isfinite(lnz_b) || (lnz_b < 0.0 && lnz_b != -1.0))
+            return 0;
+    }
+    if (calc_maxblock != hdr->maxblock || calc_maxblock > n)
+        return 0;
+
+    uint8_t *seen = (uint8_t *)calloc((size_t)n, 1);
+    if (!seen)
+        return 0;
+    for (int k = 0; k < n; k++) {
+        int pk = sym->P[k];
+        if (pk < 0 || pk >= n || seen[pk] != 0) {
+            free(seen);
+            return 0;
+        }
+        seen[pk] = 1;
+    }
+    memset(seen, 0, (size_t)n);
+    for (int k = 0; k < n; k++) {
+        int qk = sym->Q[k];
+        if (qk < 0 || qk >= n || seen[qk] != 0) {
+            free(seen);
+            return 0;
+        }
+        seen[qk] = 1;
+    }
+    free(seen);
+    return 1;
+}
+#endif
 
 static klu_symbolic *
 klu_analyze_cached(int n, int *Ap, int *Ai, klu_common *Common)
@@ -4023,44 +4176,69 @@ klu_analyze_cached(int n, int *Ap, int *Ai, klu_common *Common)
     }
 
 #ifndef _WIN32
-    /* 2. Check persistent /var/tmp disk binary cache for medium/large matrices */
-    char path[256];
+    /* 2. Check persistent per-UID 0700 /var/tmp disk binary cache for medium/large matrices */
+    uint64_t build_sig = klu_sym_build_signature();
+    char dir_path[128];
+    char path[320];
+    dir_path[0] = '\0';
     path[0] = '\0';
+    int dir_ok = 0;
     if (n >= 256) {
-        snprintf(path, sizeof(path), "/var/tmp/ngspice_klusym_v1/%016llx_%016llx_%d.ksym",
-                 (unsigned long long)h1, (unsigned long long)h2, n);
-        FILE *fp = fopen(path, "rb");
-        if (fp) {
-            KluSymDiskHdr hdr;
-            if (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
-                hdr.magic == KLU_SYMCACHE_MAGIC && hdr.h1 == h1 && hdr.h2 == h2 &&
-                hdr.n == n && hdr.nz == nz && hdr.ordering == Common->ordering && hdr.do_btf == Common->btf) {
-                klu_symbolic *sym = klu_alloc_symbolic_obj(n, Common);
-                if (sym) {
-                    size_t ok = 1;
-                    ok &= (fread(sym->P, sizeof(int), (size_t)n, fp) == (size_t)n);
-                    ok &= (fread(sym->Q, sizeof(int), (size_t)n, fp) == (size_t)n);
-                    ok &= (fread(sym->R, sizeof(int), (size_t)(n + 1), fp) == (size_t)(n + 1));
-                    ok &= (fread(sym->Lnz, sizeof(double), (size_t)n, fp) == (size_t)n);
-                    fclose(fp);
-                    if (ok) {
-                        sym->n = n; sym->nz = nz;
-                        sym->ordering = hdr.ordering; sym->do_btf = hdr.do_btf;
-                        sym->symmetry = hdr.symmetry; sym->est_flops = hdr.est_flops;
-                        sym->lnz = hdr.lnz; sym->unz = hdr.unz;
-                        sym->nzoff = hdr.nzoff; sym->nblocks = hdr.nblocks;
-                        sym->maxblock = hdr.maxblock; sym->structural_rank = hdr.structural_rank;
-                        Common->status = KLU_OK;
-                        Common->structural_rank = hdr.structural_rank;
-                        klu_sym_mem_store(h1, h2, sym);
-                        return sym;
+        dir_ok = klu_sym_ensure_secure_dir(dir_path, sizeof(dir_path));
+        if (dir_ok) {
+            snprintf(path, sizeof(path), "%s/%016llx_%016llx_%d.ksym",
+                     dir_path, (unsigned long long)h1, (unsigned long long)h2, n);
+            int open_flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+            open_flags |= O_NOFOLLOW;
+#endif
+            int fd = open(path, open_flags);
+            if (fd >= 0) {
+                struct stat st_f;
+                FILE *fp = NULL;
+                if (fstat(fd, &st_f) == 0 && S_ISREG(st_f.st_mode) && st_f.st_uid == getuid())
+                    fp = fdopen(fd, "rb");
+                else
+                    close(fd);
+                if (fp) {
+                    KluSymDiskHdr hdr;
+                    if (fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
+                        hdr.magic == KLU_SYMCACHE_MAGIC && hdr.build_sig == build_sig &&
+                        hdr.h1 == h1 && hdr.h2 == h2 &&
+                        hdr.n == n && hdr.nz == nz &&
+                        hdr.ordering == Common->ordering && hdr.do_btf == Common->btf) {
+                        klu_symbolic *sym = klu_alloc_symbolic_obj(n, Common);
+                        if (sym) {
+                            memset(sym->R, 0, (size_t)(n + 1) * sizeof(int));
+                            memset(sym->Lnz, 0, (size_t)n * sizeof(double));
+                            size_t ok = 1;
+                            ok &= (fread(sym->P, sizeof(int), (size_t)n, fp) == (size_t)n);
+                            ok &= (fread(sym->Q, sizeof(int), (size_t)n, fp) == (size_t)n);
+                            ok &= (fread(sym->R, sizeof(int), (size_t)(n + 1), fp) == (size_t)(n + 1));
+                            ok &= (fread(sym->Lnz, sizeof(double), (size_t)n, fp) == (size_t)n);
+                            fclose(fp);
+                            if (ok && klu_sym_validate_loaded(n, &hdr, sym)) {
+                                sym->n = n; sym->nz = nz;
+                                sym->ordering = hdr.ordering; sym->do_btf = hdr.do_btf;
+                                sym->symmetry = hdr.symmetry; sym->est_flops = hdr.est_flops;
+                                sym->lnz = hdr.lnz; sym->unz = hdr.unz;
+                                sym->nzoff = hdr.nzoff; sym->nblocks = hdr.nblocks;
+                                sym->maxblock = hdr.maxblock; sym->structural_rank = hdr.structural_rank;
+                                Common->status = KLU_OK;
+                                Common->structural_rank = hdr.structural_rank;
+                                klu_sym_mem_store(h1, h2, sym);
+                                return sym;
+                            }
+                            klu_free_symbolic(&sym, Common);
+                            (void)unlink(path);
+                        } else {
+                            fclose(fp);
+                        }
+                    } else {
+                        fclose(fp);
+                        (void)unlink(path);
                     }
-                    klu_free_symbolic(&sym, Common);
-                } else {
-                    fclose(fp);
                 }
-            } else {
-                fclose(fp);
             }
         }
     }
@@ -4071,15 +4249,22 @@ klu_analyze_cached(int n, int *Ap, int *Ai, klu_common *Common)
     if (sym) {
         klu_sym_mem_store(h1, h2, sym);
 #ifndef _WIN32
-        if (n >= 256 && path[0] != '\0') {
-            mkdir("/var/tmp/ngspice_klusym_v1", 0777);
-            char tmp_path[300];
+        if (n >= 256 && dir_ok && path[0] != '\0') {
+            char tmp_path[360];
             snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", path, (int)getpid());
-            FILE *fp = fopen(tmp_path, "wb");
+            int create_flags = O_WRONLY | O_CREAT | O_TRUNC | O_EXCL;
+#ifdef O_NOFOLLOW
+            create_flags |= O_NOFOLLOW;
+#endif
+            int wfd = open(tmp_path, create_flags, 0600);
+            FILE *fp = (wfd >= 0) ? fdopen(wfd, "wb") : NULL;
+            if (wfd >= 0 && !fp)
+                close(wfd);
             if (fp) {
                 KluSymDiskHdr hdr;
                 memset(&hdr, 0, sizeof(hdr));
-                hdr.magic = KLU_SYMCACHE_MAGIC; hdr.h1 = h1; hdr.h2 = h2;
+                hdr.magic = KLU_SYMCACHE_MAGIC; hdr.build_sig = build_sig;
+                hdr.h1 = h1; hdr.h2 = h2;
                 hdr.n = n; hdr.nz = nz;
                 hdr.ordering = sym->ordering; hdr.do_btf = sym->do_btf;
                 hdr.symmetry = sym->symmetry; hdr.est_flops = sym->est_flops;

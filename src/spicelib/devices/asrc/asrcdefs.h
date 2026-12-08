@@ -9,6 +9,9 @@ Author: 1985 Thomas L. Quarles
 #include "ngspice/cktdefs.h"
 #include "ngspice/ifsim.h"
 #include "ngspice/complex.h"
+#if NGSPICE_OPT_GENERAL
+#include "ngspice/inpptree.h"
+#endif
 
 
 /*
@@ -67,6 +70,8 @@ typedef struct sASRCinstance {
     unsigned char ASRCaffHasTemp; /* 1 if affine coefficients depend on temper */
     unsigned char ASRCaffValid;   /* 1 if ASRCaffC0/ASRCaffDerivs are populated */
     unsigned char ASRCevalValid;  /* 1 if ASRCeval* last-point cache is valid */
+    unsigned char ASRCevalHasPriv;/* 1 if tree/derivs use stateful PTunary_with_private */
+    double ASRCevalTemp;
     double ASRCevalTime;
     double ASRCevalGmin;
     double ASRCevalRhs;
@@ -116,6 +121,42 @@ enum {
 
 extern double *asrc_vals, *asrc_derivs;
 extern int asrc_nvals;
+
+#if NGSPICE_OPT_GENERAL
+static inline int
+asrc_node_uses_private(const INPparseNode *p)
+{
+    if (!p)
+        return 0;
+    if (p->data != NULL)
+        return 1;
+    if (p->type == PT_FUNCTION &&
+        (p->funcnum == PTF_PWL || p->funcnum == PTF_PWL_DERIVATIVE || p->funcnum == PTF_DDT))
+        return 1;
+    if (p->type == PT_TERN && p->right) {
+        return asrc_node_uses_private(p->left) ||
+               asrc_node_uses_private(p->right->left) ||
+               asrc_node_uses_private(p->right->right);
+    }
+    return asrc_node_uses_private(p->left) || asrc_node_uses_private(p->right);
+}
+
+static inline int
+asrc_tree_uses_private(IFparseTree *if_tree)
+{
+    int i;
+    INPparseTree *pt = (INPparseTree *)if_tree;
+    if (!pt || !pt->tree || pt->p.IFeval != IFeval)
+        return 1;
+    if (asrc_node_uses_private(pt->tree))
+        return 1;
+    for (i = 0; i < pt->p.numVars; i++) {
+        if (pt->derivs && asrc_node_uses_private(pt->derivs[i]))
+            return 1;
+    }
+    return 0;
+}
+#endif
 
 /* model parameters */
 

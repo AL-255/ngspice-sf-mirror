@@ -48,6 +48,12 @@ void klu_jit_set_exp_fast
     int exp_fast
 ) ;
 
+/* Bind KLUmatrix <-> Numeric association for exact FP64 fallback & non-sticky exp_fast. */
+void klu_jit_bind_km
+(
+    KLUmatrix *km
+) ;
+
 /* Release any KLUmatrix linear-first tracking entry when KLUmatrix is freed. */
 void klu_jit_forget_km
 (
@@ -90,6 +96,17 @@ int klu_jit_try_solve
     klu_numeric *Numeric,
     int d,
     int nrhs,
+    double *Bz,
+    klu_common *Common
+) ;
+
+/* Delta-form Chord preconditioner solve (M_frozen * dx = r_f64) where residual
+ * and commit Xold + dx are in exact IEEE-754 FP64. */
+int klu_jit_try_chord_solve
+(
+    klu_symbolic *Symbolic,
+    klu_numeric *Numeric,
+    int n,
     double *Bz,
     klu_common *Common
 ) ;

@@ -895,6 +895,8 @@ KLU_numeric *KLU_factor         /* returns NULL if error, or a valid
     Numeric->ref_inv_rs_perm = NULL ;
     Numeric->ref_inv_udiag = NULL ;
     Numeric->ref_dirty = NULL ;
+    Numeric->ref_inv_rs_ver = 0ULL ;
+    Numeric->lu_finite = -1 ;
     Numeric->Pnum = KLU_malloc (n, sizeof (Int), Common) ;
     Numeric->Offp = KLU_malloc (n1, sizeof (Int), Common) ;
     Numeric->Offi = KLU_malloc (nzoff1, sizeof (Int), Common) ;

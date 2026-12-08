@@ -2811,6 +2811,7 @@ static Int klu_refactor_parallel_exec
             Numeric->ref_az_prev != NULL && Numeric->ref_dirty != NULL &&
             (!scale_pos || (Numeric->ref_inv_rs != NULL && Numeric->ref_inv_rs_perm != NULL)))
         {
+            if (scale_pos) Numeric->ref_inv_rs_ver++ ;
             Numeric->ref_prev_valid = 1 ;
         }
         if (ps->Lx_prev != NULL)
@@ -2820,9 +2821,10 @@ static Int klu_refactor_parallel_exec
             else if (shared_block_dirty > 0)
                 ps->lx_prev_valid = 0 ;
         }
-        if (!use_inc || !use_rel || (long long) shared_block_dirty * ((eff_threads == 1) ? 4LL : 32LL) > (long long) n)
+        /* KLU-C3: Keep approx_dirty=1 whenever approximate az_rel/lx_rel pruning was used! */
+        if (!use_inc)
             ps->approx_dirty = 0 ;
-        else
+        else if (use_rel)
             ps->approx_dirty = 1 ;
     }
 
@@ -2887,6 +2889,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
 
     Common->numerical_rank = EMPTY ;
     Common->singular_col = EMPTY ;
+    Numeric->lu_finite = -1 ;
 
     Az = (Entry *) Ax ;
 
@@ -3858,6 +3861,7 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
             for (k = 0 ; k < n ; k++)
                 Numeric->ref_inv_rs_perm [k] = invRs [Pnum [k]] ;
             memcpy (Numeric->ref_az_prev, Az, (size_t) Ap [n] * sizeof (double)) ;
+            Numeric->ref_inv_rs_ver++ ;
             Numeric->ref_prev_valid = 1 ;
         }
 #endif

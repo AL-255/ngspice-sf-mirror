@@ -198,7 +198,7 @@ size_t KLU_kernel_factor            /* 0 if failure, size of LU if OK */
  * and is stored in ROW form with row dimension nrhs.  nrhs must be in the
  * range 1 to 4. */
 
-void KLU_lsolve
+void KLU_lsolve_finite
 (
     /* inputs, not modified: */
     Int n,
@@ -207,13 +207,15 @@ void KLU_lsolve
     Unit LU [ ],
     Int nrhs,
     /* right-hand-side on input, solution to Lx=b on output */
-    Entry X [ ]
+    Entry X [ ],
+    int lu_finite
 )
 {
     Entry x [4], lik ;
     Int *Li ;
     Entry *Lx ;
     Int k, p, len, i ;
+    (void) lu_finite ;
 
     switch (nrhs)
     {
@@ -225,7 +227,7 @@ void KLU_lsolve
             for (k = 0 ; k < n ; k++)
             {
                 double xk = Xr [k] ;
-                if (xk == 0.0) continue ;
+                if (lu_finite && xk == 0.0) continue ;
                 GET_POINTER (LU, Lip, Llen, Li, Lx, k, len) ;
                 const Int * restrict Lir = Li ;
                 const double * restrict Lxr = Lx ;
@@ -260,7 +262,7 @@ void KLU_lsolve
             {
                 x [0] = X [k] ;
 #if NGSPICE_OPT_GENERAL
-                if (IS_ZERO (x [0])) continue ;
+                if (lu_finite && IS_ZERO (x [0])) continue ;
 #endif
                 GET_POINTER (LU, Lip, Llen, Li, Lx, k, len) ;
                 /* unit diagonal of L is not stored*/
@@ -331,6 +333,19 @@ void KLU_lsolve
             break ;
 
     }
+}
+
+void KLU_lsolve
+(
+    Int n,
+    Int Lip [ ],
+    Int Llen [ ],
+    Unit LU [ ],
+    Int nrhs,
+    Entry X [ ]
+)
+{
+    KLU_lsolve_finite (n, Lip, Llen, LU, nrhs, X, 0) ;
 }
 
 /* ========================================================================== */

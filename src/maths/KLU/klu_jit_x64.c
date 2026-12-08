@@ -470,6 +470,9 @@ typedef struct
     int exp_fast ;
     int is_fp32 ;
     int has_delta_solve ;
+    int used_approx_rel ;
+    int force_fp64 ;
+    int fp32_ir_fail_cnt ;
     int uncompilable ;
     int is_compiled ;
     int lu_unsynced ;
@@ -506,6 +509,8 @@ typedef struct
     double   *cs_perm ;
     const double *cached_inv_rs_ptr ;
     double    cached_inv_rs0 ;
+    unsigned long long cached_inv_rs_ver ;
+    uint64_t  cached_inv_rs_hash ;
     int       az_prev_valid ;
 
     /* Zero-branch 512-unit (AVX-512 zmm bitmask) non-interleaved DAG */
@@ -620,7 +625,7 @@ static int g_km_len = 0 ;
 static int g_km_cap = 0 ;
 
 static volatile int g_jit_lock = 0 ;
-static __thread int g_tls_exp_fast = 0 ;
+static __thread int g_tls_jit_bypass = 0 ;
 
 #define KLU_JIT_SUB_RING 256
 static klu_numeric *g_sub_ring [KLU_JIT_SUB_RING] ;
@@ -743,9 +748,9 @@ static KluJitState *klu_jit_lookup (klu_numeric *Numeric)
     return found ;
 }
 
-static inline int klu_jit_decide_fp32 (int n, int is_submatrix, int exp_fast)
+static inline int klu_jit_decide_fp32 (int n, int is_submatrix, int exp_fast, int has_km, int force_fp64)
 {
-    if (is_submatrix || n < 64 || g_jit_fp32_mode <= 0) return 0 ;
+    if (force_fp64 || !has_km || is_submatrix || n < 64 || g_jit_fp32_mode <= 0) return 0 ;
     if (g_jit_fp32_mode >= 2) return 1 ;
     (void) exp_fast ;
     /* Enable Equilibrated FP32 Contiguous-CSC AVX-512 LU + FP64 Delta-Residual IR
@@ -755,21 +760,45 @@ static inline int klu_jit_decide_fp32 (int n, int is_submatrix, int exp_fast)
     return (n >= 10000) ? 1 : 0 ;
 }
 
-void klu_jit_set_exp_fast (KLUmatrix *km, int exp_fast)
+void klu_jit_bind_km (KLUmatrix *km)
 {
     klu_jit_init_env () ;
-    int ef = (exp_fast > 0 || g_jit_env_exp_fast) ? 1 : 0 ;
-    g_tls_exp_fast = ef ;
-    if (!km) return ;
+    if (!km || km->KLUmatrixIsComplex != KLUmatrixReal) return ;
+    int ef = (km->KLUmatrixExpFast || g_jit_env_exp_fast) ? 1 : 0 ;
 
     klu_jit_spin_lock () ;
+    KluKmTracker *tr = NULL ;
     for (int i = 0 ; i < g_km_len ; i++)
     {
         if (g_km_table [i]->km == km)
         {
-            g_km_table [i]->exp_fast = ef ;
+            tr = g_km_table [i] ;
             break ;
         }
+    }
+    if (!tr)
+    {
+        tr = (KluKmTracker *) calloc (1, sizeof (KluKmTracker)) ;
+        if (tr)
+        {
+            tr->km       = km ;
+            tr->exp_fast = ef ;
+            if (g_km_len == g_km_cap)
+            {
+                int ncap = (g_km_cap == 0) ? 16 : g_km_cap * 2 ;
+                KluKmTracker **nt = (KluKmTracker **) realloc (
+                    g_km_table, (size_t) ncap * sizeof (KluKmTracker *)) ;
+                if (nt) { g_km_table = nt ; g_km_cap = ncap ; }
+            }
+            if (g_km_len < g_km_cap)
+                g_km_table [g_km_len++] = tr ;
+            else
+                free (tr) ;
+        }
+    }
+    else
+    {
+        tr->exp_fast = ef ;
     }
     if (km->KLUmatrixNumeric)
     {
@@ -783,6 +812,14 @@ void klu_jit_set_exp_fast (KLUmatrix *km, int exp_fast)
         }
     }
     klu_jit_spin_unlock () ;
+}
+
+void klu_jit_set_exp_fast (KLUmatrix *km, int exp_fast)
+{
+    klu_jit_init_env () ;
+    if (!km) return ;
+    km->KLUmatrixExpFast = (exp_fast > 0) ? 1u : 0u ;
+    klu_jit_bind_km (km) ;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -817,10 +854,46 @@ void klu_jit_forget_km (KLUmatrix *km)
     klu_km_tracker_destroy (victim) ;
 }
 
+static KLUmatrix *klu_jit_find_km (klu_numeric *Numeric, int *out_exp_fast)
+{
+    int ef = g_jit_env_exp_fast ? 1 : 0 ;
+    KLUmatrix *found_km = NULL ;
+    if (Numeric && g_km_len > 0)
+    {
+        klu_jit_spin_lock () ;
+        for (int i = 0 ; i < g_km_len ; i++)
+        {
+            KluKmTracker *tr = g_km_table [i] ;
+            if ((tr->km && tr->km->KLUmatrixNumeric == Numeric &&
+                 tr->km->KLUmatrixIsComplex == KLUmatrixReal) ||
+                tr->tagged_numeric == Numeric)
+            {
+                if (tr->km && tr->km->KLUmatrixIsComplex == KLUmatrixReal)
+                {
+                    found_km = tr->km ;
+                    ef = (tr->km->KLUmatrixExpFast || g_jit_env_exp_fast) ? 1 : 0 ;
+                }
+                else
+                {
+                    ef = (tr->exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
+                }
+                break ;
+            }
+        }
+        klu_jit_spin_unlock () ;
+    }
+    if (out_exp_fast) *out_exp_fast = ef ;
+    return found_km ;
+}
+
 static const unsigned char *klu_jit_find_nl_az (klu_numeric *Numeric, int nz_a, int *out_exp_fast)
 {
-    if (out_exp_fast) *out_exp_fast = (g_tls_exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
-    if (!Numeric || g_km_len == 0) return NULL ;
+    int ef = g_jit_env_exp_fast ? 1 : 0 ;
+    if (!Numeric || g_km_len == 0)
+    {
+        if (out_exp_fast) *out_exp_fast = ef ;
+        return NULL ;
+    }
     const unsigned char *res = NULL ;
     klu_jit_spin_lock () ;
     for (int i = 0 ; i < g_km_len ; i++)
@@ -828,13 +901,15 @@ static const unsigned char *klu_jit_find_nl_az (klu_numeric *Numeric, int nz_a, 
         KluKmTracker *tr = g_km_table [i] ;
         if (tr->tagged_numeric == Numeric || (tr->km && tr->km->KLUmatrixNumeric == Numeric))
         {
-            if (out_exp_fast && tr->exp_fast) *out_exp_fast = 1 ;
+            int km_ef = (tr->km != NULL) ? (int) tr->km->KLUmatrixExpFast : tr->exp_fast ;
+            ef = (km_ef || g_jit_env_exp_fast) ? 1 : 0 ;
             if (tr->nz == nz_a && tr->nl_az != NULL)
                 res = tr->nl_az ;
             break ;
         }
     }
     klu_jit_spin_unlock () ;
+    if (out_exp_fast) *out_exp_fast = ef ;
     return res ;
 }
 
@@ -856,6 +931,7 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km, double gmin)
     if (n < g_linfirst_min_n && gmin != 0.0)
         return ;
 
+    int cur_ef = (km->KLUmatrixExpFast || g_jit_env_exp_fast) ? 1 : 0 ;
     KluKmTracker *tr = NULL ;
     klu_jit_spin_lock () ;
     for (int i = 0 ; i < g_km_len ; i++)
@@ -872,40 +948,43 @@ void klu_jit_maybe_reorder_linear_first (KLUmatrix *km, double gmin)
         if (tr)
         {
             tr->km       = km ;
-            tr->n        = n ;
-            tr->nz       = nz ;
-            tr->exp_fast = (g_tls_exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
-            tr->nl_col   = (unsigned char *) calloc ((size_t) n, 1) ;
-            tr->nl_row   = (unsigned char *) calloc ((size_t) n, 1) ;
-            tr->nl_az    = (unsigned char *) calloc ((size_t) nz, 1) ;
-            tr->rem0     = (double *) malloc ((size_t) nz * sizeof (double)) ;
-            if (!tr->nl_col || !tr->nl_row || !tr->nl_az || !tr->rem0)
+            tr->exp_fast = cur_ef ;
+            if (g_km_len == g_km_cap)
             {
-                klu_km_tracker_destroy (tr) ;
-                tr = NULL ;
+                int ncap = (g_km_cap == 0) ? 16 : g_km_cap * 2 ;
+                KluKmTracker **nt = (KluKmTracker **) realloc (
+                    g_km_table, (size_t) ncap * sizeof (KluKmTracker *)) ;
+                if (nt) { g_km_table = nt ; g_km_cap = ncap ; }
             }
+            if (g_km_len < g_km_cap)
+                g_km_table [g_km_len++] = tr ;
             else
             {
-                if (g_km_len == g_km_cap)
-                {
-                    int ncap = (g_km_cap == 0) ? 16 : g_km_cap * 2 ;
-                    KluKmTracker **nt = (KluKmTracker **) realloc (
-                        g_km_table, (size_t) ncap * sizeof (KluKmTracker *)) ;
-                    if (nt) { g_km_table = nt ; g_km_cap = ncap ; }
-                }
-                if (g_km_len < g_km_cap)
-                    g_km_table [g_km_len++] = tr ;
-                else
-                {
-                    klu_km_tracker_destroy (tr) ;
-                    tr = NULL ;
-                }
+                free (tr) ;
+                tr = NULL ;
             }
         }
     }
-    else if (g_tls_exp_fast || g_jit_env_exp_fast)
+    if (tr)
     {
-        tr->exp_fast = 1 ;
+        tr->exp_fast = cur_ef ;
+        if (!tr->done && tr->nl_az == NULL)
+        {
+            tr->n      = n ;
+            tr->nz     = nz ;
+            tr->nl_col = (unsigned char *) calloc ((size_t) n, 1) ;
+            tr->nl_row = (unsigned char *) calloc ((size_t) n, 1) ;
+            tr->nl_az  = (unsigned char *) calloc ((size_t) nz, 1) ;
+            tr->rem0   = (double *) malloc ((size_t) nz * sizeof (double)) ;
+            if (!tr->nl_col || !tr->nl_row || !tr->nl_az || !tr->rem0)
+            {
+                free (tr->nl_col) ; free (tr->nl_row) ;
+                free (tr->nl_az) ;  free (tr->rem0) ;
+                tr->nl_col = tr->nl_row = tr->nl_az = NULL ;
+                tr->rem0 = NULL ;
+                tr->done = 1 ;
+            }
+        }
     }
     klu_jit_spin_unlock () ;
 
@@ -2985,6 +3064,16 @@ static void klu_jit_flat_csr_sptrsv_f32 (const KluJitState *st, float * restrict
 /* Full Refresh of Equilibration az_scale[], az_scaled[], & Full Factor       */
 /* -------------------------------------------------------------------------- */
 
+static inline uint64_t klu_jit_hash_inv_rs (const double *invRs, int n)
+{
+    if (!invRs || n <= 0) return 0ULL ;
+    const uint64_t * restrict u = (const uint64_t *) invRs ;
+    uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t) (uint32_t) n * 0x9e3779b97f4a7c15ULL) ;
+    for (int k = 0 ; k < n ; k++)
+        h = (h ^ u [k]) * 0x100000001b3ULL ;
+    return h ^ (h >> 33) ;
+}
+
 static void klu_jit_build_equilibration
 (
     KluJitState *st,
@@ -2992,7 +3081,8 @@ static void klu_jit_build_equilibration
     const int *Ai,
     const double *Az,
     const int *Q,
-    const double *invRs
+    const double *invRs,
+    unsigned long long inv_rs_ver
 )
 {
     const int n = st->n ;
@@ -3035,30 +3125,22 @@ static void klu_jit_build_equilibration
                 sc [p] = col_cs ;
         }
     }
-    st->cached_inv_rs_ptr = invRs ;
-    st->cached_inv_rs0    = invRs ? invRs [0] : 1.0 ;
+    st->cached_inv_rs_ptr  = invRs ;
+    st->cached_inv_rs0     = invRs ? invRs [0] : 1.0 ;
+    st->cached_inv_rs_ver  = inv_rs_ver ;
+    st->cached_inv_rs_hash = klu_jit_hash_inv_rs (invRs, n) ;
 }
 
 __attribute__((target("avx512f,avx512vl,avx512dq")))
-static uint64_t klu_jit_run_full_factor
+static void klu_jit_scale_az_avx512
 (
     KluJitState *st,
-    const int *Ap,
-    const int *Ai,
-    const double *Az,
-    const int *Q,
-    const double *invRs
+    const double * restrict Az,
+    const double * restrict sc,
+    int has_inv_rs
 )
 {
     int nz = st->nz_a ;
-    if (!st->az_scale || !st->lu_alloc || (!st->factor_all_fn && !st->has_flat_lu))
-        return 1ULL ;
-
-    double cur_rs0 = invRs ? invRs [0] : 1.0 ;
-    if (st->cached_inv_rs_ptr != invRs || st->cached_inv_rs0 != cur_rs0)
-        klu_jit_build_equilibration (st, Ap, Ai, Az, Q, invRs) ;
-
-    const double * restrict sc = st->az_scale ;
     if (st->is_fp32)
     {
         float * restrict dst = st->az_scaled_f32 ;
@@ -3072,25 +3154,72 @@ static uint64_t klu_jit_run_full_factor
         for ( ; p < nz ; p++)
             dst [p] = (float) (Az [p] * sc [p]) ;
     }
-    else
+    else if (has_inv_rs)
     {
         double * restrict dst = st->az_scaled ;
-        if (invRs != NULL)
+        int p = 0 ;
+        for ( ; p + 7 < nz ; p += 8)
         {
-            int p = 0 ;
-            for ( ; p + 7 < nz ; p += 8)
-            {
-                __m512d va = _mm512_loadu_pd (Az + p) ;
-                __m512d vs = _mm512_loadu_pd (sc + p) ;
-                _mm512_storeu_pd (dst + p, _mm512_mul_pd (va, vs)) ;
-            }
-            for ( ; p < nz ; p++)
-                dst [p] = Az [p] * sc [p] ;
+            __m512d va = _mm512_loadu_pd (Az + p) ;
+            __m512d vs = _mm512_loadu_pd (sc + p) ;
+            _mm512_storeu_pd (dst + p, _mm512_mul_pd (va, vs)) ;
         }
-        else
-        {
-            memcpy (dst, Az, (size_t) nz * sizeof (double)) ;
-        }
+        for ( ; p < nz ; p++)
+            dst [p] = Az [p] * sc [p] ;
+    }
+    else
+    {
+        memcpy (st->az_scaled, Az, (size_t) nz * sizeof (double)) ;
+    }
+}
+
+static uint64_t klu_jit_run_full_factor
+(
+    KluJitState *st,
+    const int *Ap,
+    const int *Ai,
+    const double *Az,
+    const int *Q,
+    const double *invRs,
+    unsigned long long inv_rs_ver
+)
+{
+    int nz = st->nz_a ;
+    if (!st->az_scale || !st->lu_alloc || (!st->factor_all_fn && !st->has_flat_lu))
+        return 1ULL ;
+
+    double cur_rs0 = invRs ? invRs [0] : 1.0 ;
+    int need_rebuild = (st->cached_inv_rs_ptr != invRs ||
+                        st->cached_inv_rs_ver != inv_rs_ver ||
+                        st->cached_inv_rs0 != cur_rs0) ;
+    if (!need_rebuild && invRs != NULL && inv_rs_ver == 0ULL)
+    {
+        if (klu_jit_hash_inv_rs (invRs, st->n) != st->cached_inv_rs_hash)
+            need_rebuild = 1 ;
+    }
+    if (need_rebuild)
+        klu_jit_build_equilibration (st, Ap, Ai, Az, Q, invRs, inv_rs_ver) ;
+
+    const double * restrict sc = st->az_scale ;
+    if (g_jit_avx512_ok)
+    {
+        klu_jit_scale_az_avx512 (st, Az, sc, invRs != NULL) ;
+    }
+    else if (st->is_fp32)
+    {
+        float * restrict dst = st->az_scaled_f32 ;
+        for (int p = 0 ; p < nz ; p++)
+            dst [p] = (float) (Az [p] * sc [p]) ;
+    }
+    else if (invRs != NULL)
+    {
+        double * restrict dst = st->az_scaled ;
+        for (int p = 0 ; p < nz ; p++)
+            dst [p] = Az [p] * sc [p] ;
+    }
+    else
+    {
+        memcpy (st->az_scaled, Az, (size_t) nz * sizeof (double)) ;
     }
 
     if (st->az_prev)
@@ -3098,6 +3227,7 @@ static uint64_t klu_jit_run_full_factor
         memcpy (st->az_prev, Az, (size_t) nz * sizeof (double)) ;
         st->az_prev_valid = 1 ;
     }
+    st->used_approx_rel = 0 ;
 
     if (st->has_flat_lu)
         return st->is_fp32 ? klu_jit_flat_lu_full_f32 (st) : klu_jit_flat_lu_full_f64 (st) ;
@@ -3110,10 +3240,58 @@ static uint64_t klu_jit_run_full_factor
 /* Materialize JIT lu_val back into Numeric->LUbx / Udiag / Offx on demand    */
 /* -------------------------------------------------------------------------- */
 
+static int klu_jit_sync_fp64_for_fallback (KluJitState *st, klu_numeric *Numeric)
+{
+    if (!st || !Numeric || g_tls_jit_bypass) return 0 ;
+    KLUmatrix *km = klu_jit_find_km (Numeric, NULL) ;
+    if (km && km->KLUmatrixSymbolic && km->KLUmatrixCommon &&
+        km->KLUmatrixAp && km->KLUmatrixAi && km->KLUmatrixAx &&
+        (int) km->KLUmatrixN == st->n && km->KLUmatrixAp [st->n] == st->nz_a)
+    {
+        Numeric->ref_prev_valid = 0 ;
+        g_tls_jit_bypass = 1 ;
+        int ok = klu_refactor (km->KLUmatrixAp, km->KLUmatrixAi, km->KLUmatrixAx,
+                               km->KLUmatrixSymbolic, Numeric, km->KLUmatrixCommon) ;
+        g_tls_jit_bypass = 0 ;
+        st->lu_unsynced     = 0 ;
+        st->az_prev_valid   = 0 ;
+        st->f_lx_prev_valid = 0 ;
+        st->used_approx_rel = 0 ;
+        return ok ;
+    }
+    klu_jit_sync_numeric (Numeric) ;
+    return 0 ;
+}
+
 void klu_jit_sync_numeric (klu_numeric *Numeric)
 {
     KluJitState *st = klu_jit_lookup (Numeric) ;
-    if (!st || !st->lu_unsynced || !st->lu_alloc) return ;
+    if (!st) return ;
+    if ((st->is_fp32 || st->used_approx_rel) && !g_tls_jit_bypass)
+    {
+        KLUmatrix *km = klu_jit_find_km (Numeric, NULL) ;
+        if (km && km->KLUmatrixSymbolic && km->KLUmatrixCommon &&
+            km->KLUmatrixAp && km->KLUmatrixAi && km->KLUmatrixAx &&
+            (int) km->KLUmatrixN == st->n && km->KLUmatrixAp [st->n] == st->nz_a)
+        {
+            Numeric->ref_prev_valid = 0 ;
+            g_tls_jit_bypass = 1 ;
+            (void) klu_refactor (km->KLUmatrixAp, km->KLUmatrixAi, km->KLUmatrixAx,
+                                 km->KLUmatrixSymbolic, Numeric, km->KLUmatrixCommon) ;
+            g_tls_jit_bypass = 0 ;
+            st->lu_unsynced     = 0 ;
+            st->az_prev_valid   = 0 ;
+            st->f_lx_prev_valid = 0 ;
+            st->used_approx_rel = 0 ;
+            return ;
+        }
+    }
+    if (!st->lu_unsynced || !st->lu_alloc)
+    {
+        if (st->is_fp32 || st->used_approx_rel)
+            Numeric->ref_prev_valid = 0 ;
+        return ;
+    }
 
     const int n = st->n ;
     const int is_f32 = st->is_fp32 ;
@@ -3170,9 +3348,17 @@ void klu_jit_sync_numeric (klu_numeric *Numeric)
             lu_dbl [st->blk_l_sync [s].orig_pos] = v ;
         }
     }
-    if (Numeric->ref_az_prev && st->az_prev && st->az_prev_valid)
+    if (is_f32 || st->used_approx_rel || st->cached_inv_rs_ver != Numeric->ref_inv_rs_ver)
+    {
+        /* KLU-M2: Invalidate ref_prev_valid so next std refactor runs full exact FP64! */
+        Numeric->ref_prev_valid = 0 ;
+    }
+    else if (Numeric->ref_az_prev && st->az_prev && st->az_prev_valid)
+    {
         memcpy (Numeric->ref_az_prev, st->az_prev, (size_t) st->nz_a * sizeof (double)) ;
+    }
 
+    Numeric->lu_finite = -1 ;
     st->lu_unsynced = 0 ;
 }
 
@@ -4133,8 +4319,9 @@ static int klu_jit_compile
 
     int km_ef = 0 ;
     const unsigned char *km_nl_az = klu_jit_find_nl_az (Numeric, nz_a, &km_ef) ;
-    if (km_ef) st->exp_fast = 1 ;
-    st->is_fp32 = klu_jit_decide_fp32 (n, st->is_submatrix, st->exp_fast) ;
+    int has_km = (klu_jit_find_km (Numeric, &km_ef) != NULL) ? 1 : 0 ;
+    st->exp_fast = km_ef ;
+    st->is_fp32  = klu_jit_decide_fp32 (n, st->is_submatrix, st->exp_fast, has_km, st->force_fp64) ;
     const int is_fp32 = st->is_fp32 ;
     const int esz     = is_fp32 ? 4 : 8 ;
 
@@ -4171,6 +4358,10 @@ static int klu_jit_compile
             {
                 for (int p = 0 ; p < nz_a ; p++)
                     if (!st->ever_nz [p]) z_guard [n_z_guard++] = (uint32_t) p ;
+            }
+            else
+            {
+                use_pruning = 0 ;
             }
         }
     }
@@ -5359,6 +5550,8 @@ static int klu_jit_compile
                                 }
                             }
                             ax_anc.valid = 0 ;
+                            lu_anc.valid = 0 ;
+                            ud_anc.valid = 0 ;
                             r += 8 ;
                             continue ;
                         }
@@ -5788,8 +5981,10 @@ static int klu_jit_compile
     st->fma_mem_2w        = fma_mem_2w ;
     st->fma_mem_4w        = fma_mem_4w ;
     st->is_compiled       = 1 ;
+    st->cached_inv_rs_ptr = NULL ;
+    st->cached_inv_rs_ver = 0ULL ;
 
-    uint64_t bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Q, invRs) ;
+    uint64_t bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Q, invRs, Numeric->ref_inv_rs_ver) ;
     if (bad != 0ULL)
     {
         klu_jit_release_compiled (st) ;
@@ -5820,7 +6015,7 @@ void klu_jit_post_std_refactor
 )
 {
     klu_jit_init_env () ;
-    if (g_jit_disabled || !g_jit_cpu_ok) return ;
+    if (g_jit_disabled || !g_jit_cpu_ok || g_tls_jit_bypass) return ;
     if (!Ap || !Ai || !Az || !Symbolic || !Numeric || !Common) return ;
     if (Symbolic->n < 200 && !klu_jit_is_submatrix (Numeric)) return ;
     if (Common->status != KLU_OK) return ;
@@ -5854,8 +6049,10 @@ void klu_jit_post_std_refactor
         st->nblocks      = Symbolic->nblocks ;
         st->nz_a         = Numeric->ref_nz ;
         st->scale        = Common->scale ;
+        int init_ef = 0 ;
+        (void) klu_jit_find_km (Numeric, &init_ef) ;
         st->is_submatrix = klu_jit_is_submatrix (Numeric) ;
-        st->exp_fast     = (g_tls_exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
+        st->exp_fast     = st->is_submatrix ? (g_jit_env_exp_fast ? 1 : 0) : init_ef ;
 
         int min_hot ;
         if (st->is_submatrix)
@@ -5900,13 +6097,14 @@ void klu_jit_post_std_refactor
         klu_jit_spin_unlock () ;
     }
 
-    if (g_tls_exp_fast || g_jit_env_exp_fast)
-        st->exp_fast = 1 ;
+    int cur_ef = 0 ;
+    int has_km = (klu_jit_find_km (Numeric, &cur_ef) != NULL) ? 1 : 0 ;
+    st->exp_fast = st->is_submatrix ? (g_jit_env_exp_fast ? 1 : 0) : cur_ef ;
     if (st->uncompilable) return ;
 
     if (st->is_compiled)
     {
-        int want_f32 = klu_jit_decide_fp32 (st->n, st->is_submatrix, st->exp_fast) ;
+        int want_f32 = klu_jit_decide_fp32 (st->n, st->is_submatrix, st->exp_fast, has_km, st->force_fp64) ;
         const uint64_t * restrict az_u64 = (const uint64_t *) Az ;
         int need_rejit = (want_f32 != st->is_fp32) ;
         for (int m = 0 ; !need_rejit && m < st->n_z_guard ; m++)
@@ -5917,7 +6115,10 @@ void klu_jit_post_std_refactor
         if (!need_rejit)
         {
             const double *invRs = (st->scale > 0) ? Numeric->ref_inv_rs : NULL ;
-            if (klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs) == 0ULL)
+            /* KLU-C2: Always invalidate & rebuild equilibration cache after std refactor! */
+            st->cached_inv_rs_ptr = NULL ;
+            st->cached_inv_rs_ver = 0ULL ;
+            if (klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs, Numeric->ref_inv_rs_ver) == 0ULL)
                 st->lu_unsynced = 0 ;
             else
                 klu_jit_release_compiled (st) ;
@@ -6266,7 +6467,7 @@ int klu_jit_try_refactor
     klu_common *Common
 )
 {
-    if (__builtin_expect (g_jit_disabled || !g_jit_cpu_ok || g_jit_len == 0, 0))
+    if (__builtin_expect (g_jit_disabled || !g_jit_cpu_ok || g_jit_len == 0 || g_tls_jit_bypass, 0))
         return 0 ;
     if (!Ap || !Ai || !Az || !Symbolic || !Numeric || !Common)
         return 0 ;
@@ -6289,9 +6490,10 @@ int klu_jit_try_refactor
     }
 #endif
 
-    if (g_tls_exp_fast || g_jit_env_exp_fast)
-        st->exp_fast = 1 ;
-    int want_f32 = klu_jit_decide_fp32 (st->n, st->is_submatrix, st->exp_fast) ;
+    int cur_ef = 0 ;
+    int has_km = (klu_jit_find_km (Numeric, &cur_ef) != NULL) ? 1 : 0 ;
+    st->exp_fast = st->is_submatrix ? (g_jit_env_exp_fast ? 1 : 0) : cur_ef ;
+    int want_f32 = klu_jit_decide_fp32 (st->n, st->is_submatrix, st->exp_fast, has_km, st->force_fp64) ;
     if (__builtin_expect (want_f32 != st->is_fp32, 0))
     {
         if (!klu_jit_compile (st, Ap, Ai, Az, Symbolic, Numeric))
@@ -6338,6 +6540,7 @@ int klu_jit_try_refactor
     }
 
     const double *invRs = (st->scale > 0) ? Numeric->ref_inv_rs : NULL ;
+    unsigned long long inv_rs_ver = Numeric->ref_inv_rs_ver ;
     double cur_rs0 = invRs ? invRs [0] : 1.0 ;
     uint64_t bad = 0ULL ;
 
@@ -6364,8 +6567,11 @@ int klu_jit_try_refactor
     }
 
     if (st->az_prev_valid && st->az_prev &&
-        st->cached_inv_rs_ptr == invRs && st->cached_inv_rs0 == cur_rs0)
+        st->cached_inv_rs_ptr == invRs && st->cached_inv_rs_ver == inv_rs_ver &&
+        st->cached_inv_rs0 == cur_rs0)
     {
+        if (az_rel > 0.0 || lx_rel > 0.0)
+            st->used_approx_rel = 1 ;
         if (st->has_flat_lu)
         {
             if (st->is_fp32)
@@ -6449,13 +6655,13 @@ int klu_jit_try_refactor
         }
         else
         {
-            bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs) ;
+            bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs, inv_rs_ver) ;
             st->calls_ref_full++ ;
         }
     }
     else
     {
-        bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs) ;
+        bad = klu_jit_run_full_factor (st, Ap, Ai, Az, Symbolic->Q, invRs, inv_rs_ver) ;
         st->calls_ref_full++ ;
     }
 
@@ -6753,12 +6959,46 @@ int klu_jit_try_solve
         (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr) || !st->x_buf)
         return 0 ;
 
+    /* KLU-H2: Never return unrefined FP32 error to direct non-delta klu_solve callers! */
+    if (st->is_fp32)
+    {
+        (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
+        return 0 ;
+    }
+
     double max_dx = 0.0 ;
     if (!klu_jit_solve_compressed_vec (st, Numeric, Bz, Bz, &max_dx))
     {
         klu_jit_sync_numeric (Numeric) ;
         return 0 ;
     }
+    Common->status = KLU_OK ;
+    st->calls_solve++ ;
+    return 1 ;
+}
+
+int klu_jit_try_chord_solve
+(
+    klu_symbolic *Symbolic,
+    klu_numeric *Numeric,
+    int n,
+    double *Bz,
+    klu_common *Common
+)
+{
+    if (__builtin_expect (g_jit_disabled || g_jit_len == 0, 0))
+        return 0 ;
+    if (!Symbolic || !Numeric || !Common || !Bz || n != Symbolic->n)
+        return 0 ;
+
+    KluJitState *st = klu_jit_lookup (Numeric) ;
+    if (!st || st->uncompilable || !st->az_prev_valid ||
+        (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr) || !st->x_buf)
+        return 0 ;
+
+    double max_dx = 0.0 ;
+    if (!klu_jit_solve_compressed_vec (st, Numeric, Bz, Bz, &max_dx))
+        return 0 ;
     Common->status = KLU_OK ;
     st->calls_solve++ ;
     return 1 ;
@@ -6886,6 +7126,11 @@ int klu_jit_try_smp_solve_km (KLUmatrix *km, double *RHS)
 
     if (!km->KLUmatrixAp || !km->KLUmatrixAi || !km->KLUmatrixAx)
         return 0 ;
+    if (!st->r2_f64)
+    {
+        (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
+        return 0 ;
+    }
     if (!klu_jit_ensure_rhs_map (st, map, nrhs_len))
         return 0 ;
 
@@ -6909,21 +7154,29 @@ int klu_jit_try_smp_solve_km (KLUmatrix *km, double *RHS)
 
     double max_x1 = 0.0 ;
     if (!klu_jit_solve_compressed_vec (st, Numeric, b_comp, x1, &max_x1))
+    {
+        if (++st->fp32_ir_fail_cnt >= 2) st->force_fp64 = 1 ;
+        (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
         return 0 ;
+    }
 
-    /* 1-step FP64 Iterative Refinement for direct non-delta solve -> 1e-14 precision */
-    if (max_x1 > 0.0 && st->r2_f64)
+    /* 1-step FP64 Iterative Refinement for direct non-delta solve -> 1e-14 precision.
+     * KLU-H1: Reject & fall back cleanly to exact FP64 KLU if IR fails to contract! */
+    if (max_x1 > 0.0)
     {
         klu_jit_residual_compressed_f64 (n, km->KLUmatrixAp, km->KLUmatrixAi,
                                          km->KLUmatrixAx, b_comp, x1, st->r2_f64) ;
         double max_dx2 = 0.0 ;
-        if (klu_jit_solve_compressed_vec (st, Numeric, st->r2_f64, b_comp, &max_dx2) &&
-            max_dx2 <= 0.5 * max_x1 + 1.0e-6)
+        int ok_ir = klu_jit_solve_compressed_vec (st, Numeric, st->r2_f64, b_comp, &max_dx2) ;
+        if (!ok_ir || !(max_dx2 < 0.5 * max_x1 + 1.0e-12))
         {
-            for (int j = 0 ; j < n ; j++)
-                x1 [j] += b_comp [j] ;
-            st->calls_ir++ ;
+            if (++st->fp32_ir_fail_cnt >= 2) st->force_fp64 = 1 ;
+            (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
+            return 0 ;
         }
+        for (int j = 0 ; j < n ; j++)
+            x1 [j] += b_comp [j] ;
+        st->calls_ir++ ;
     }
 
     if (st->cached_is_id_map)
@@ -6984,11 +7237,17 @@ int klu_jit_try_smp_solve_delta
         (!st->sptrsv_fn && !st->has_flat_csc && !st->has_flat_csr))
         return 0 ;
 
+    if (!st->r2_f64)
+    {
+        (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
+        return 0 ;
+    }
     if (!klu_jit_ensure_rhs_map (st, map, nrhs_len))
         return 0 ;
 
-    int ef = (exp_fast > 0 || st->exp_fast || g_jit_env_exp_fast) ? 1 : 0 ;
-    if (ef) st->exp_fast = 1 ;
+    km->KLUmatrixExpFast = (exp_fast > 0) ? 1u : 0u ;
+    int ef = (exp_fast > 0 || g_jit_env_exp_fast) ? 1 : 0 ;
+    st->exp_fast = ef ;
     st->has_delta_solve = 1 ;
 
     const int n = st->n ;
@@ -7049,23 +7308,31 @@ int klu_jit_try_smp_solve_delta
     /* 2. Solve M * dx = r_comp (Equilibrated FP32 or FP64 + Sparse-RHS Zero Skip) */
     double max_dx = 0.0 ;
     if (!klu_jit_solve_compressed_vec (st, Numeric, r_comp, dx, &max_dx))
+    {
+        if (++st->fp32_ir_fail_cnt >= 2) st->force_fp64 = 1 ;
+        (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
         return 0 ;
+    }
 
     /* 3. Adaptive 1-Step FP64 Iterative Refinement when using FP32 LU:
      *    - default mode (!ef): refine whenever max_dx > 1e-5 (-> full 1e-14 FP64 step!)
-     *    - exp_fast mode (ef): refine >5e-3 on VLSI (n>=10k) and >5e-4 on switched-cap/mixed (<10k) */
+     *    - exp_fast mode (ef): refine >5e-3 on VLSI (n>=10k) and >5e-4 on switched-cap/mixed (<10k)
+     *    - KLU-H1: Reject & fall back cleanly to exact FP64 KLU if IR fails to contract! */
     double ir_lim = !ef ? 1.0e-5 : ((n >= 10000) ? 5.0e-3 : 5.0e-4) ;
-    if (st->is_fp32 && st->r2_f64 && max_dx > ir_lim)
+    if (st->is_fp32 && max_dx > ir_lim)
     {
         klu_jit_residual_compressed_f64 (n, Ap, Ai, Ax, r_comp, dx, st->r2_f64) ;
         double max_dx2 = 0.0 ;
-        if (klu_jit_solve_compressed_vec (st, Numeric, st->r2_f64, r_comp, &max_dx2) &&
-            max_dx2 < 0.5 * max_dx)
+        int ok_ir = klu_jit_solve_compressed_vec (st, Numeric, st->r2_f64, r_comp, &max_dx2) ;
+        if (!ok_ir || !(max_dx2 < 0.5 * max_dx))
         {
-            for (int j = 0 ; j < n ; j++)
-                dx [j] += r_comp [j] ;
-            st->calls_ir++ ;
+            if (++st->fp32_ir_fail_cnt >= 2) st->force_fp64 = 1 ;
+            (void) klu_jit_sync_fp64_for_fallback (st, Numeric) ;
+            return 0 ;
         }
+        for (int j = 0 ; j < n ; j++)
+            dx [j] += r_comp [j] ;
+        st->calls_ir++ ;
     }
 
     /* 4. Commit x_new = Xold + dx in full IEEE-754 FP64 */

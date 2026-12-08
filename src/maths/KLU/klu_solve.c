@@ -108,6 +108,58 @@ Int KLU_solve
     }
 #endif
 
+#if NGSPICE_OPT_GENERAL
+    int lu_finite = (Numeric->lu_finite == 1) ? 1 : 0 ;
+    if (Numeric->lu_finite < 0)
+    {
+        int fin = 1 ;
+        const double * restrict od = (const double *) Offx ;
+        Int n_od = Numeric->nzoff * (Int) (sizeof (Entry) / sizeof (double)) ;
+        for (Int q = 0 ; q < n_od ; q++)
+        {
+            if (!isfinite (od [q])) { fin = 0 ; break ; }
+        }
+        const double * restrict ud = (const double *) Udiag ;
+        Int n_ud = n * (Int) (sizeof (Entry) / sizeof (double)) ;
+        for (Int q = 0 ; fin && q < n_ud ; q++)
+        {
+            if (!isfinite (ud [q])) { fin = 0 ; break ; }
+        }
+        for (Int b = 0 ; fin && b < nblocks ; b++)
+        {
+            Int bk1 = R [b], bk2 = R [b + 1], bnk = bk2 - bk1 ;
+            if (bnk <= 1) continue ;
+            Unit *bLU = LUbx [b] ;
+            if (!bLU) continue ;
+            Int *bLip = Lip + bk1, *bLlen = Llen + bk1 ;
+            Int *bUip = Uip + bk1, *bUlen = Ulen + bk1 ;
+            for (Int ck = 0 ; fin && ck < bnk ; ck++)
+            {
+                Int len_l, len_u ;
+                Int *bLi, *bUi ;
+                Entry *bLx, *bUx ;
+                GET_POINTER (bLU, bLip, bLlen, bLi, bLx, ck, len_l) ;
+                (void) bLi ;
+                const double * restrict ld = (const double *) bLx ;
+                Int n_ld = len_l * (Int) (sizeof (Entry) / sizeof (double)) ;
+                for (Int q = 0 ; q < n_ld ; q++)
+                    if (!isfinite (ld [q])) { fin = 0 ; break ; }
+                if (!fin) break ;
+                GET_POINTER (bLU, bUip, bUlen, bUi, bUx, ck, len_u) ;
+                (void) bUi ;
+                const double * restrict ubd = (const double *) bUx ;
+                Int n_ubd = len_u * (Int) (sizeof (Entry) / sizeof (double)) ;
+                for (Int q = 0 ; q < n_ubd ; q++)
+                    if (!isfinite (ubd [q])) { fin = 0 ; break ; }
+            }
+        }
+        Numeric->lu_finite = fin ;
+        lu_finite = fin ;
+    }
+#else
+    int lu_finite = 0 ;
+#endif
+
     /* ---------------------------------------------------------------------- */
     /* solve in chunks of 4 columns at a time */
     /* ---------------------------------------------------------------------- */
@@ -294,8 +346,8 @@ Int KLU_solve
             }
             else
             {
-                KLU_lsolve (nk, Lip + k1, Llen + k1, LUbx [block], nr,
-                        X + nr*k1) ;
+                KLU_lsolve_finite (nk, Lip + k1, Llen + k1, LUbx [block], nr,
+                        X + nr*k1, lu_finite) ;
 #if !defined(COMPLEX) && NGSPICE_OPT_GENERAL
                 if (nr == 1 && Numeric->ref_inv_udiag_valid && Numeric->ref_inv_udiag != NULL)
                     KLU_usolve_inv (nk, Uip + k1, Ulen + k1, LUbx [block],
@@ -324,7 +376,7 @@ Int KLU_solve
                         for (k = k1 ; k < k2 ; k++)
                         {
                             double xk = Xr [k] ;
-                            if (xk == 0.0) continue ;
+                            if (lu_finite && xk == 0.0) continue ;
                             pend = Offp [k+1] ;
                             p = Offp [k] ;
                             for ( ; p + 3 < pend ; p += 4)
@@ -357,7 +409,7 @@ Int KLU_solve
                         {
                             x [0] = X [k] ;
 #if NGSPICE_OPT_GENERAL
-                            if (IS_ZERO (x [0])) continue ;
+                            if (lu_finite && IS_ZERO (x [0])) continue ;
 #endif
                             pend = Offp [k+1] ;
                             for (p = Offp [k] ; p < pend ; p++)

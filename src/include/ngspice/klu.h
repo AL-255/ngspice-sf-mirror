@@ -121,6 +121,8 @@ typedef struct
     double *ref_inv_rs_perm ;
     double *ref_inv_udiag ;
     unsigned char *ref_dirty ;
+    unsigned long long ref_inv_rs_ver ;
+    int lu_finite ;
 
 } klu_numeric ;
 
@@ -142,6 +144,8 @@ typedef struct          /* 64-bit version (otherwise same as above) */
     int ref_prev_valid, ref_inv_udiag_valid ;
     double *ref_az_prev, *ref_inv_rs, *ref_inv_rs_perm, *ref_inv_udiag ;
     unsigned char *ref_dirty ;
+    unsigned long long ref_inv_rs_ver ;
+    int lu_finite ;
 
 } klu_l_numeric ;
 
@@ -1039,6 +1043,7 @@ typedef struct sKLUmatrix {
     double *KLUmatrixTrashCOO ;                     /* KLU COO Trash Pointer for Ground Node not Stored in the Matrix */
     double **KLUmatrixDiag ;                        /* KLU pointer to diagonal element to perform Gmin */
     unsigned int KLUloadDiagGmin:1 ;                /* KLU flag to load Diag Gmin */
+    unsigned int KLUmatrixExpFast:1 ;               /* Per-matrix exp_fast flag (never sticky across circuits) */
 
     /* Persistent thread-local matrix/RHS buffers and pre-baked linear resistor base */
     double *KLUmatrixAxTls ;
@@ -1085,6 +1090,27 @@ typedef struct sKLUmatrix {
 
     /* Compound-fast active-submatrix KLU cache (NGSPICE_MR_COMPFAST) */
     struct sKLUsubCache *KLUmatrixSubCache ;
+
+    /* Monotonic generation counters & per-matrix CKTloadRhsOnly A_lin*x cache (KLU-M4) */
+    unsigned long long KLUmatrixResCapGen ;
+    unsigned long long KLUmatrixLatentEpoch ;
+    int                KLUmatrixLatentLastOps ;
+    const double      *KLUmatrixRhsIncLax ;
+    double             KLUmatrixRhsIncAg0 ;
+    double             KLUmatrixRhsIncGmin ;
+    unsigned int       KLUmatrixRhsIncJobEpoch ;
+    unsigned long long KLUmatrixRhsIncBaseGen ;
+    unsigned long long KLUmatrixRhsIncLatEpoch ;
+    unsigned long long KLUmatrixRhsIncResVer ;
+    unsigned long long KLUmatrixRhsIncCapVer ;
+    int                KLUmatrixRhsIncHasRes ;
+    int                KLUmatrixRhsIncHasLatent ;
+    int                KLUmatrixRhsIncLatCnt ;
+    int                KLUmatrixRhsIncStreak ;
+    unsigned int       KLUmatrixRhsIncCap ;
+    double            *KLUmatrixRhsIncXprev ;
+    double            *KLUmatrixRhsIncAxprev ;
+    unsigned int      *KLUmatrixRhsIncChg ;
 
 #ifdef CIDER
     int *KLUmatrixColCOOforCIDER ;             /* KLU Col Index for COO storage (for CIDER) */

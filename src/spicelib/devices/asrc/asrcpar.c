@@ -24,6 +24,8 @@ ASRCparam(int param, IFvalue *value, GENinstance *fast, IFvalue *select)
 #if NGSPICE_OPT_GENERAL
         here->ASRCisAffine = 0;
         here->ASRCaffValid = 0;
+        here->ASRCevalValid = 0;
+        here->ASRCevalHasPriv = (unsigned char)asrc_tree_uses_private(here->ASRCtree);
 #endif
         break;
     case ASRC_CURRENT:
@@ -32,6 +34,8 @@ ASRCparam(int param, IFvalue *value, GENinstance *fast, IFvalue *select)
 #if NGSPICE_OPT_GENERAL
         here->ASRCisAffine = 0;
         here->ASRCaffValid = 0;
+        here->ASRCevalValid = 0;
+        here->ASRCevalHasPriv = (unsigned char)asrc_tree_uses_private(here->ASRCtree);
 #endif
         break;
     case ASRC_TC1:
@@ -65,6 +69,10 @@ ASRCparam(int param, IFvalue *value, GENinstance *fast, IFvalue *select)
     default:
         return(E_BADPARM);
     }
+
+#if NGSPICE_OPT_GENERAL
+    here->ASRCevalValid = 0;
+#endif
 
     return(OK);
 }

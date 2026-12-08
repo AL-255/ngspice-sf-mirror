@@ -75,7 +75,9 @@ int ASRCsetup(SMPmatrix *matrix, GENmodel *inModel, CKTcircuit *ckt,
                 int has_temp = 0;
                 FREE(here->ASRCaffDerivs);
                 here->ASRCaffValid = 0;
-                if (INPtreeIsAffine(here->ASRCtree, &has_temp)) {
+                here->ASRCevalValid = 0;
+                here->ASRCevalHasPriv = (unsigned char)asrc_tree_uses_private(here->ASRCtree);
+                if (!here->ASRCevalHasPriv && INPtreeIsAffine(here->ASRCtree, &has_temp)) {
                     here->ASRCisAffine = 1;
                     here->ASRCaffHasTemp = (unsigned char)(has_temp ? 1 : 0);
                     if (here->ASRCtree->numVars > 0)
@@ -165,6 +167,8 @@ ASRCunsetup(GENmodel *inModel, CKTcircuit *ckt)
             FREE(here->ASRCaffDerivs);
             here->ASRCisAffine = 0;
             here->ASRCaffValid = 0;
+            here->ASRCevalValid = 0;
+            here->ASRCevalHasPriv = 0;
 #endif
 #ifdef KLU
             FREE(here->ASRCposBinding);

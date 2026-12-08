@@ -158,8 +158,9 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
 
 #if NGSPICE_OPT_GENERAL
             int hit_eval_cache = 0;
-            if (nvars_nl <= 8 && here->ASRCevalValid &&
+            if (nvars_nl <= 8 && here->ASRCevalValid && !here->ASRCevalHasPriv &&
                 !(ckt->CKTmode & MODEINITSMSIG) &&
+                here->ASRCevalTemp == ckt->CKTtemp &&
                 here->ASRCevalTime == ckt->CKTtime &&
                 here->ASRCevalGmin == ckt->CKTgmin)
             {
@@ -185,7 +186,7 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
                     return(E_BADPARM);
                 }
 #if NGSPICE_OPT_GENERAL
-                if (nvars_nl <= 8 && isfinite(rhs)) {
+                if (nvars_nl <= 8 && !here->ASRCevalHasPriv && isfinite(rhs)) {
                     int all_fin = 1;
                     for (i = 0; i < nvars_nl; i++) {
                         if (!isfinite(asrc_derivs[i])) { all_fin = 0; break; }
@@ -196,6 +197,7 @@ ASRCload(GENmodel *inModel, CKTcircuit *ckt)
                             here->ASRCevalDerivs[i] = asrc_derivs[i];
                         }
                         here->ASRCevalRhs   = rhs;
+                        here->ASRCevalTemp  = ckt->CKTtemp;
                         here->ASRCevalTime  = ckt->CKTtime;
                         here->ASRCevalGmin  = ckt->CKTgmin;
                         here->ASRCevalValid = 1;
@@ -297,7 +299,8 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
                     asrc_vals[i] = xold[here->ASRCvars[i]];
 #if NGSPICE_OPT_GENERAL
                 int hit_eval_cache = 0;
-                if (nvars <= 8 && here->ASRCevalValid &&
+                if (nvars <= 8 && here->ASRCevalValid && !here->ASRCevalHasPriv &&
+                    here->ASRCevalTemp == ckt->CKTtemp &&
                     here->ASRCevalTime == ckt->CKTtime &&
                     here->ASRCevalGmin == ckt->CKTgmin)
                 {
@@ -322,7 +325,7 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
                         return (-1);
                     }
 #if NGSPICE_OPT_GENERAL
-                    if (nvars <= 8 && isfinite(val)) {
+                    if (nvars <= 8 && !here->ASRCevalHasPriv && isfinite(val)) {
                         int all_fin = 1;
                         for (int i = 0; i < nvars; i++) {
                             if (!isfinite(asrc_derivs[i])) { all_fin = 0; break; }
@@ -333,6 +336,7 @@ ASRCloadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_rhs
                                 here->ASRCevalDerivs[i] = asrc_derivs[i];
                             }
                             here->ASRCevalRhs   = val;
+                            here->ASRCevalTemp  = ckt->CKTtemp;
                             here->ASRCevalTime  = ckt->CKTtime;
                             here->ASRCevalGmin  = ckt->CKTgmin;
                             here->ASRCevalValid = 1;
