@@ -219,6 +219,14 @@ BSIM4v5kluPrep(GENmodel *inModel, CKTcircuit *ckt)
         BSIM4v5ensureAvxPack(head, ckt);
         BSIM4v5syncAvxDynFromInst(head);
         BSIM4v5latentSync(head, ckt, km);
+#ifdef USE_OMP
+        if (ckt->CKTexpFast && head->BSIM4v5AvxBuilt && head->BSIM4v5AvxBlockCount > 0 &&
+            omp_get_max_threads() > 1) {
+            const BSIM4Avx512Block *blks = (const BSIM4Avx512Block *)head->BSIM4v5AvxBlocks;
+            if (blks[0].lutSet)
+                b4_lut_prepare_all_geoms2d((BSIM4AvxLutSet *)blks[0].lutSet, ckt->CKTgmin);
+        }
+#endif
     } else {
         BSIM4v5latentUnfreezeAll(head, ckt, km);
         head->BSIM4v5AvxDynValid = 0;
@@ -253,10 +261,12 @@ BSIM4v5loadKluPar(GENmodel *inModel, CKTcircuit *ckt, double *my_ax, double *my_
         int nFb = head->BSIM4v5AvxFallbackCount;
         int force_aos = (nFb > 0) ? 1 : 0;
         if (omp_in_parallel()) {
-            #pragma omp for schedule(static) nowait
-            for (int bi = 0; bi < nBlocks; bi++) {
-                BSIM4v5evalAvxBlock(&blocks[bi], &dyn[bi], InstArray, ckt, my_ax, my_rhs, 0, is_dc_avx, force_aos);
+            if (my_ax == NULL) {
+                if (is_dc_avx || nFb > 0 || BSIM4v5AvxNeedAosSync)
+                    return (-1);
+                return BSIM4v5evalAvxRangeListRhsOnly(blocks, dyn, nBlocks, NULL, nBlocks, InstArray, ckt, my_rhs);
             }
+            BSIM4v5evalAvxRangeList(blocks, dyn, nBlocks, NULL, nBlocks, InstArray, ckt, my_ax, my_rhs, 0, is_dc_avx, force_aos);
             if (nFb > 0) {
                 #pragma omp for schedule(static) nowait
                 for (int fi = 0; fi < nFb; fi++) {

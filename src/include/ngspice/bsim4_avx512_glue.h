@@ -4175,9 +4175,9 @@ B4P(evalAvxRangeListEx)(
     int force_aos,
     int * restrict cancel_risk_out)
 {
-    static int compact_init = 0;
-    static int compact_max_ov = -1;
-    static int f32_allow = 1;
+    static _Thread_local int compact_init = 0;
+    static _Thread_local int compact_max_ov = -1;
+    static _Thread_local int f32_allow = 1;
     if (!compact_init) {
         if (getenv("NGSPICE_NO_LANE_COMPACT") != NULL) {
             compact_max_ov = 0;
@@ -4207,11 +4207,11 @@ B4P(evalAvxRangeListEx)(
     int need_aos = B4P(AvxNeedAosSync) || force_aos;
     double vtol = dc_only ? -1.0 : B4P(avxBypassTol)(ckt);
     const int is_pred = ((ckt->CKTmode & MODEINITPRED) != 0);
-    static const BSIM4Avx512Block *s_iter_blks = NULL;
-    static double s_iter_time = -1.0;
-    static double s_iter_ag0  = -1.0;
-    static long   s_iter_acc  = -1;
-    static int    s_step_iter = 0;
+    static _Thread_local const BSIM4Avx512Block *s_iter_blks = NULL;
+    static _Thread_local double s_iter_time = -1.0;
+    static _Thread_local double s_iter_ag0  = -1.0;
+    static _Thread_local long   s_iter_acc  = -1;
+    static _Thread_local int    s_step_iter = 0;
     if (!dc_only) {
         long acc = ckt->CKTstat ? ckt->CKTstat->STATaccepted : 0;
         if (is_pred || s_iter_blks != blocks ||
@@ -4228,8 +4228,8 @@ B4P(evalAvxRangeListEx)(
     }
     /* Use 16-wide fp32 on normal transient NR steps (iter < 4, dt >= ~1 ps -> ag0 <= 1.5e12);
      * automatically polish in exact fp64 on sub-ps breakpoint seed steps or NR iter >= 4! */
-    static int f32_max_it_ov = -1;
-    static int f32_dig_only = 1;
+    static _Thread_local int f32_max_it_ov = -1;
+    static _Thread_local int f32_dig_only = 1;
     if (f32_max_it_ov < 0) {
         const char *ef = getenv("NGSPICE_SC_FP32_ITERS");
         f32_max_it_ov = (ef && *ef) ? atoi(ef) : 0;
@@ -4247,7 +4247,16 @@ B4P(evalAvxRangeListEx)(
             if (cancel_risk_out) *cancel_risk_out = 1;
             return;
         }
-        for (int ii = 0; ii < n_iter_blks; ii++) {
+        int i_start = 0, i_end = n_iter_blks;
+#ifdef USE_OMP
+    if (omp_in_parallel()) {
+        int nt = omp_get_num_threads();
+        int tid = omp_get_thread_num();
+        i_start = (int)(((long long)tid * n_iter_blks) / nt);
+        i_end   = (int)(((long long)(tid + 1) * n_iter_blks) / nt);
+    }
+#endif
+    for (int ii = i_start; ii < i_end; ii++) {
             int bi = active_list ? active_list[ii] : ii;
             B4P(evalAvxBlock)(&blocks[bi], &dyn[bi], InstArray, ckt,
                               my_ax, my_rhs, stamp_mode, dc_only, force_aos);
@@ -4304,7 +4313,16 @@ B4P(evalAvxRangeListEx)(
     BSIM4Avx512Dyn sdyn;
     sblk.is_v6 = B4_IS_V6;
 
-    for (int ii = 0; ii < n_iter_blks; ii++) {
+    int i_start = 0, i_end = n_iter_blks;
+#ifdef USE_OMP
+    if (omp_in_parallel()) {
+        int nt = omp_get_num_threads();
+        int tid = omp_get_thread_num();
+        i_start = (int)(((long long)tid * n_iter_blks) / nt);
+        i_end   = (int)(((long long)(tid + 1) * n_iter_blks) / nt);
+    }
+#endif
+    for (int ii = i_start; ii < i_end; ii++) {
         int bi = active_list ? active_list[ii] : ii;
         const BSIM4Avx512Block * restrict blk = &blocks[bi];
         BSIM4Avx512Dyn * restrict d = &dyn[bi];
@@ -4486,8 +4504,18 @@ B4P(evalAvxRangeListEx)(
                 v8d vj_lim = v8_pnjlim(vj_in, vj_old, CONSTvt0, blk->vcrit_v, &chk_mask);
                 vbs = v8_sel(m_vds_fwd, vj_lim, vj_lim + vds);
                 chk_mask &= active_mask;
-                if (chk_mask)
-                    ckt->CKTnoncon += __builtin_popcount((unsigned int)chk_mask);
+                if (chk_mask) {
+                    int noncon_add = __builtin_popcount((unsigned int)chk_mask);
+#ifdef USE_OMP
+                    if (omp_in_parallel()) {
+                        #pragma omp atomic
+                        ckt->CKTnoncon += noncon_add;
+                    } else
+#endif
+                    {
+                        ckt->CKTnoncon += noncon_add;
+                    }
+                }
             }
         }
 
@@ -5649,11 +5677,11 @@ B4P(evalAvxRangeListRhsOnly)(
     CKTcircuit *ckt,
     double * restrict my_rhs)
 {
-    static int ro_compact_init = 0;
-    static int ro_compact_max = 6;
-    static int ro_f32_allow = 1;
-    static int ro_f32_max_it_ov = 0;
-    static int ro_f32_dig_only = 1;
+    static _Thread_local int ro_compact_init = 0;
+    static _Thread_local int ro_compact_max = 6;
+    static _Thread_local int ro_f32_allow = 1;
+    static _Thread_local int ro_f32_max_it_ov = 0;
+    static _Thread_local int ro_f32_dig_only = 1;
     if (!ro_compact_init) {
         if (getenv("NGSPICE_NO_LANE_COMPACT") != NULL)
             ro_compact_max = 0;
@@ -5691,11 +5719,11 @@ B4P(evalAvxRangeListRhsOnly)(
     const double xfact = is_pred ? (ckt->CKTdelta / ckt->CKTdeltaOld[1]) : 0.0;
     const double one_p_xf = 1.0 + xfact;
 
-    static const BSIM4Avx512Block *s_ro_blks = NULL;
-    static double s_ro_time = -1.0;
-    static double s_ro_ag0  = -1.0;
-    static long   s_ro_acc  = -1;
-    static int    s_ro_iter = 0;
+    static _Thread_local const BSIM4Avx512Block *s_ro_blks = NULL;
+    static _Thread_local double s_ro_time = -1.0;
+    static _Thread_local double s_ro_ag0  = -1.0;
+    static _Thread_local long   s_ro_acc  = -1;
+    static _Thread_local int    s_ro_iter = 0;
     {
         long acc = ckt->CKTstat ? ckt->CKTstat->STATaccepted : 0;
         if (is_pred || s_ro_blks != blocks || s_ro_time != ckt->CKTtime || s_ro_ag0 != ag0 || s_ro_acc != acc) {
@@ -5744,7 +5772,16 @@ B4P(evalAvxRangeListRhsOnly)(
     BSIM4Avx512Dyn sdyn;
     sblk.is_v6 = B4_IS_V6;
 
-    for (int ii = 0; ii < n_iter_blks; ii++) {
+    int i_start = 0, i_end = n_iter_blks;
+#ifdef USE_OMP
+    if (omp_in_parallel()) {
+        int nt = omp_get_num_threads();
+        int tid = omp_get_thread_num();
+        i_start = (int)(((long long)tid * n_iter_blks) / nt);
+        i_end   = (int)(((long long)(tid + 1) * n_iter_blks) / nt);
+    }
+#endif
+    for (int ii = i_start; ii < i_end; ii++) {
         int bi = active_list ? active_list[ii] : ii;
         const BSIM4Avx512Block * restrict blk = &blocks[bi];
         BSIM4Avx512Dyn * restrict d = &dyn[bi];
@@ -5935,8 +5972,18 @@ B4P(evalAvxRangeListRhsOnly)(
                 v8d vj_lim = v8_pnjlim(vj_in, vj_old, CONSTvt0, blk->vcrit_v, &chk_mask);
                 vbs = v8_sel(m_vds_fwd, vj_lim, vj_lim + vds);
                 chk_mask &= active_mask;
-                if (chk_mask)
-                    ckt->CKTnoncon += __builtin_popcount((unsigned int)chk_mask);
+                if (chk_mask) {
+                    int noncon_add = __builtin_popcount((unsigned int)chk_mask);
+#ifdef USE_OMP
+                    if (omp_in_parallel()) {
+                        #pragma omp atomic
+                        ckt->CKTnoncon += noncon_add;
+                    } else
+#endif
+                    {
+                        ckt->CKTnoncon += noncon_add;
+                    }
+                }
             }
         }
 

@@ -1084,6 +1084,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
 
     int tls_devs[16];
     int tls_count = 0;
+    long long tls_work = 0;
     int state_devs[16];
     int state_count = 0;
     int has_res_base = 0;
@@ -1100,6 +1101,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
         if (DEVices[i]->DEVkluPrep) {
             int prep = DEVices[i]->DEVkluPrep(ckt->CKThead[i], ckt);
             int pmode = prep & 0x7;
+            int pwork = (int)((unsigned int)prep >> 3);
             if (pmode == 0) {
                 ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
                 return (-1);
@@ -1118,6 +1120,7 @@ CKTloadRhsOnly(CKTcircuit *ckt)
                 handled[i] = 1;
             } else if (pmode == 1 && DEVices[i]->DEVkluLoadPar && tls_count < 16) {
                 tls_devs[tls_count++] = i;
+                tls_work += (pwork > 0) ? pwork : size;
                 handled[i] = 1;
             } else {
                 ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
@@ -1386,24 +1389,71 @@ CKTloadRhsOnly(CKTcircuit *ckt)
         }
     }
 
-    for (int k = 0; k < tls_count; k++) {
-        int di = tls_devs[k];
-        int error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
-        if (ckt->CKTnoncon)
-            ckt->CKTtroubleNode = 0;
-        if (error) {
-            ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
-            return error;
-        }
+    int clamped_tls = (tls_work > 0x7FFFFFFFLL) ? 0x7FFFFFFF : (int)tls_work;
+    int eff_tls = 1;
+    if (tls_count > 0) {
+        ngspice_note_circuit_work(ckt, clamped_tls, (int)nz);
+        eff_tls = ngspice_get_circuit_omp_threads(ckt, clamped_tls, 512);
     }
-    for (int k = 0; k < state_count; k++) {
-        int di = state_devs[k];
-        int error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+
+    if (tls_count > 0 && eff_tls > 1 && SMPkluEnsureTls(km, eff_tls, rhs_len)) {
+        double * restrict rhs_tls_base = km->KLUmatrixRhsTls;
+        size_t rhs_stride = km->KLUmatrixRhsTlsStride;
+        size_t rhs_zero_bytes = (size_t)rhs_len * sizeof(double);
+        int par_error = 0;
+        #pragma omp parallel num_threads(eff_tls) reduction(|:par_error)
+        {
+            int tid = omp_get_thread_num();
+            double * restrict my_rhs = rhs_tls_base + (size_t)tid * rhs_stride;
+            memset(my_rhs, 0, rhs_zero_bytes);
+            for (int k = 0; k < tls_count; k++) {
+                int di = tls_devs[k];
+                int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, my_rhs);
+                if (e) par_error |= e;
+            }
+            for (int k = 0; k < state_count; k++) {
+                int di = state_devs[k];
+                int e = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, my_rhs);
+                if (e) par_error |= e;
+            }
+            #pragma omp barrier
+            #pragma omp for schedule(static)
+            for (int jb = 0; jb < rhs_len; jb += 256) {
+                int jend = jb + 256;
+                if (jend > rhs_len) jend = rhs_len;
+                for (int t = 0; t < eff_tls; t++) {
+                    const double * restrict src = rhs_tls_base + (size_t)t * rhs_stride;
+                    for (int j = jb; j < jend; j++)
+                        rhs_main[j] += src[j];
+                }
+            }
+        }
         if (ckt->CKTnoncon)
             ckt->CKTtroubleNode = 0;
-        if (error) {
+        if (par_error) {
             ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
-            return error;
+            return par_error;
+        }
+    } else {
+        for (int k = 0; k < tls_count; k++) {
+            int di = tls_devs[k];
+            int error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+            if (ckt->CKTnoncon)
+                ckt->CKTtroubleNode = 0;
+            if (error) {
+                ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+                return error;
+            }
+        }
+        for (int k = 0; k < state_count; k++) {
+            int di = state_devs[k];
+            int error = DEVices[di]->DEVkluLoadPar(ckt->CKThead[di], ckt, NULL, rhs_main);
+            if (ckt->CKTnoncon)
+                ckt->CKTtroubleNode = 0;
+            if (error) {
+                ckt->CKTstat->STATloadTime += SPfrontEnd->IFseconds() - startTime;
+                return error;
+            }
         }
     }
 

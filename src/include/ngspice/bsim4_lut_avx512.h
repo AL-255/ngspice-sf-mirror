@@ -394,24 +394,51 @@ b4_lut_build_geom2d(
 static void
 b4_lut_ensure_geom2d(BSIM4AvxLutSet *lut, int gid, double gmin)
 {
-    if (lut->gmin != gmin) {
-        memset(lut->built2d, 0, (size_t)lut->nGeoms);
-        lut->gmin = gmin;
-    }
-    if (!lut->pool2d) {
-        size_t bytes = (size_t)lut->nGeoms * lut->geom_stride * sizeof(double);
-        if (posix_memalign((void **)&lut->pool2d, 64, bytes) != 0) {
-            lut->pool2d = NULL;
-            return;
+#ifdef USE_OMP
+    #pragma omp critical(b4_lut_ensure_geom2d)
+#endif
+    {
+        if (lut->gmin != gmin) {
+            memset(lut->built2d, 0, (size_t)lut->nGeoms);
+            lut->gmin = gmin;
+        }
+        if (!lut->pool2d) {
+            double *p = NULL;
+            size_t bytes = (size_t)lut->nGeoms * lut->geom_stride * sizeof(double);
+            if (posix_memalign((void **)&p, 64, bytes) == 0) {
+                __atomic_store_n(&lut->pool2d, p, __ATOMIC_RELEASE);
+            }
+        }
+        if (lut->pool2d && !__atomic_load_n(&lut->built2d[gid], __ATOMIC_ACQUIRE)) {
+            double *dst = lut->pool2d + (size_t)gid * lut->geom_stride;
+            b4_lut_build_geom2d(lut, &lut->protoBlks[gid], gmin,
+                                lut->ng2d, lut->nd,
+                                lut->x_min2d, lut->dx, dst);
+            __atomic_store_n(&lut->built2d[gid], (uint8_t)1, __ATOMIC_RELEASE);
         }
     }
-    if (!lut->built2d[gid]) {
-        double *dst = lut->pool2d + (size_t)gid * lut->geom_stride;
-        b4_lut_build_geom2d(lut, &lut->protoBlks[gid], gmin,
-                            lut->ng2d, lut->nd,
-                            lut->x_min2d, lut->dx, dst);
-        lut->built2d[gid] = 1;
+}
+
+/* Prebuild all 2D LUT geometries serially before entering an OpenMP parallel region,
+ * eliminating any critical-section or lazy-init overhead in the hot device-load loop. */
+static inline void
+b4_lut_prepare_all_geoms2d(BSIM4AvxLutSet *lut, double gmin)
+{
+    if (!lut || lut->nGeoms <= 0)
+        return;
+    if (lut->pool2d && lut->gmin == gmin) {
+        int all_built = 1;
+        for (int gid = 0; gid < lut->nGeoms; gid++) {
+            if (!lut->built2d[gid]) {
+                all_built = 0;
+                break;
+            }
+        }
+        if (all_built)
+            return;
     }
+    for (int gid = 0; gid < lut->nGeoms; gid++)
+        b4_lut_ensure_geom2d(lut, gid, gmin);
 }
 
 /* Fast 8-lane topological z === 0 + 2D-domain eligibility bitmask (3 cycles!) */
@@ -514,13 +541,15 @@ b4_lut2d_eval_core(
 
     for (int ln = 0; ln < nact; ln++) {
         int gid = (int)gids[ln];
-        if (__builtin_expect(!lut->pool2d || !lut->built2d[gid] || lut->gmin != ckt_gmin, 0)) {
+        double *pool = __atomic_load_n(&lut->pool2d, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!pool || !__atomic_load_n(&lut->built2d[gid], __ATOMIC_ACQUIRE) || lut->gmin != ckt_gmin, 0)) {
             b4_lut_ensure_geom2d(lut, gid, ckt_gmin);
-            if (!lut->pool2d) return 0;
+            pool = __atomic_load_n(&lut->pool2d, __ATOMIC_ACQUIRE);
+            if (!pool) return 0;
         }
         int ix = (int)d_ix[ln];
         int iy = (int)d_iy[ln];
-        p[ln] = lut->pool2d + (size_t)gid * geom_stride + (size_t)(ix * nd + iy) * 4u;
+        p[ln] = pool + (size_t)gid * geom_stride + (size_t)(ix * nd + iy) * 4u;
     }
     for (int ln = nact; ln < 8; ln++)
         p[ln] = p[0];
@@ -720,13 +749,15 @@ b4_lut2d_eval_core_rhs_only(
 
     for (int ln = 0; ln < nact; ln++) {
         int gid = (int)gids[ln];
-        if (__builtin_expect(!lut->pool2d || !lut->built2d[gid] || lut->gmin != ckt_gmin, 0)) {
+        double *pool = __atomic_load_n(&lut->pool2d, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!pool || !__atomic_load_n(&lut->built2d[gid], __ATOMIC_ACQUIRE) || lut->gmin != ckt_gmin, 0)) {
             b4_lut_ensure_geom2d(lut, gid, ckt_gmin);
-            if (!lut->pool2d) return 0;
+            pool = __atomic_load_n(&lut->pool2d, __ATOMIC_ACQUIRE);
+            if (!pool) return 0;
         }
         int ix = (int)d_ix[ln];
         int iy = (int)d_iy[ln];
-        p[ln] = lut->pool2d + (size_t)gid * geom_stride + (size_t)(ix * nd + iy) * 4u;
+        p[ln] = pool + (size_t)gid * geom_stride + (size_t)(ix * nd + iy) * 4u;
     }
     for (int ln = nact; ln < 8; ln++)
         p[ln] = p[0];
