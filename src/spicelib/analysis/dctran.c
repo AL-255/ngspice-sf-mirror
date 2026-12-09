@@ -3019,6 +3019,11 @@ mr_cf_exit_burst(CKTcircuit *ckt)
 #endif
 
 
+#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+int DCtran(CKTcircuit *ckt, int restart);
+#include "dctran_parareal.h"
+#endif
+
 int
 DCtran(CKTcircuit *ckt,
        int restart)   /* forced restart flag */
@@ -3229,7 +3234,11 @@ DCtran(CKTcircuit *ckt,
     int probe_only_tran = 0;
     int probe_tran_has_pt = 0;
 #endif
+#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+    if (!g_pr.active && (restart || ckt->CKTtime == 0)) {
+#else
     if(restart || ckt->CKTtime == 0) {
+#endif
         /* dctran() is entered here upon starting transient simulation
            with time 0 and restart 1.
            ckt->CKTstep, CKTfinalTime, CKTinitTime, CKTmaxStep have been
@@ -3656,6 +3665,22 @@ DCtran(CKTcircuit *ckt,
             base_max_step = ckt->CKTmaxStep;
             eff_max_step  = base_max_step;
         }
+#if defined(__linux__) && defined(USE_OMP)
+        if (!probe_only_tran && parareal_eligible(ckt, job)) {
+            int pr_rc = dctran_run_parareal(ckt, job);
+            if (pr_rc == OK) {
+                if (job->TRANplot)
+                    SPfrontEnd->OUTendPlot(job->TRANplot);
+                job->TRANplot = NULL;
+                UPDATE_STATS(0);
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+                mr_cf_cleanup(&cf, ckt);
+#endif
+                UIC_INIT_CLEANUP();
+                return OK;
+            }
+        }
+#endif
 #endif
 
     /* End of (restart || ckt->CKTtime == 0) */
@@ -3686,6 +3711,26 @@ DCtran(CKTcircuit *ckt,
 #endif
         if(ckt->CKTminBreak == 0)
             ckt->CKTminBreak = ckt->CKTmaxStep * 5e-5;
+#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+        if (g_pr.active) {
+            firsttime = (g_pr.t_start == 0.0) ? 1 : 0;
+            delta = g_pr.init_delta;
+            ckt->CKTdelta = delta;
+            if (g_pr.t_start == 0.0) {
+                ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRAN | MODEINITTRAN;
+            } else {
+                ckt->CKTmode = (ckt->CKTmode & MODEUIC) | MODETRAN | MODEINITPRED;
+            }
+            double _pr_tb = g_pr.t_dump_start;
+            int _pr_has_tb = (!g_pr.is_coarse && g_pr.slice_idx > 0 && g_pr.t_start < _pr_tb);
+            parareal_reset_breaks(ckt, g_pr.t_start, g_pr.t_end,
+                                  g_pr.is_coarse ? g_pr.coarse_bounds : (_pr_has_tb ? &_pr_tb : NULL),
+                                  g_pr.is_coarse ? g_pr.coarse_n_bounds : (_pr_has_tb ? 1 : 0));
+            if (g_pr.t_start == 0.0)
+                goto nextTime;
+            goto resume;
+        }
+#endif
         firsttime=0;
         /* To get rawfile working */
         error = SPfrontEnd->OUTpBeginPlot (NULL, NULL,
@@ -3826,6 +3871,11 @@ DCtran(CKTcircuit *ckt,
             }
             ckt->CKTprobeRes1 = pv;
         } else {
+#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+            if (g_pr.active)
+                parareal_on_accepted_point(ckt, ckt->CKTmaxEqNum, ckt->CKTnumStates);
+            else
+#endif
             CKTdump(ckt, ckt->CKTtime, job->TRANplot);
         }
     }
@@ -3851,6 +3901,25 @@ DCtran(CKTcircuit *ckt,
         flag_autostop = check_autostop("tran");
     /* If CKTtime and CKTfinalTime are almost equal, then finish */
     if (flag_autostop || AlmostEqualUlps(ckt->CKTtime, ckt->CKTfinalTime, 100)) {
+#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+        if (g_pr.active) {
+            if (!g_pr.is_coarse) {
+                if (g_pr.out_rhs)
+                    memcpy(g_pr.out_rhs, ckt->CKTrhsOld, (size_t)ckt->CKTmaxEqNum * sizeof(double));
+                if (g_pr.out_state0 && ckt->CKTnumStates > 0 && ckt->CKTstate0)
+                    memcpy(g_pr.out_state0, ckt->CKTstate0, (size_t)ckt->CKTnumStates * sizeof(double));
+                if (g_pr.out_iters) *(g_pr.out_iters) = ckt->CKTstat->STATnumIter - startIters;
+                if (g_pr.out_acc)   *(g_pr.out_acc)   = ckt->CKTstat->STATaccepted;
+                if (g_pr.out_rej)   *(g_pr.out_rej)   = ckt->CKTstat->STATrejected;
+                if (g_pr.out_ok)    *(g_pr.out_ok)    = 1;
+            }
+#if defined(KLU) && NGSPICE_OPT_GENERAL
+            mr_cf_cleanup(&cf, ckt);
+#endif
+            UIC_INIT_CLEANUP();
+            return OK;
+        }
+#endif
 #ifdef STEPDEBUG
         printf(" done:  time is %g, final time is %g, and tol is %g\n",
         ckt->CKTtime, ckt->CKTfinalTime, ckt->CKTminBreak);

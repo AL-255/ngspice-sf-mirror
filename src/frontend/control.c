@@ -2172,6 +2172,9 @@ peep_run_direct:
 }
 #endif
 
+static char *doblock(struct control *bl, int *num);
+#include "control_par_foreach.h"
+
 
 /* Note that we only do io redirection when we get to here - we also
  * postpone some other things until now.  */
@@ -2522,6 +2525,10 @@ doblock(struct control *bl, int *num)
         break;
 
     case CO_FOREACH:
+#if defined(__linux__) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
+        if (control_try_parallel_foreach(bl))
+            break;
+#endif
         wltmp = cp_variablesubst(cp_bquote(cp_doglob(wl_copy(bl->co_text))));
         for (wl = wltmp; wl; wl = wl->wl_next) {
             cp_vset(bl->co_foreachvar, CP_STRING, wl->wl_word);
