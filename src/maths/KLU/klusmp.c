@@ -35,6 +35,7 @@ extern double logb(double);
 #ifdef USE_OMP
 #include <omp.h>
 #endif
+#include "klu_dd.h"
 
 static int
 CircuitIsDigital (void)
@@ -800,6 +801,19 @@ SMPluFac (SMPmatrix *Matrix, double PivTol, double Gmin)
         }
 #endif
 
+#if defined(KLU) && defined(USE_OMP) && NGSPICE_OPT_GENERAL
+        if (klu_dd_is_active (Matrix->SMPkluMatrix)) {
+            if (klu_dd_refactor (Matrix->SMPkluMatrix))
+                return 0 ;
+            if (Matrix->SMPkluMatrix->KLUmatrixNumeric == NULL) {
+                Matrix->SMPkluMatrix->KLUmatrixNumeric = klu_factor (
+                    Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
+                    Matrix->SMPkluMatrix->KLUmatrixAx, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
+                    Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+                return (Matrix->SMPkluMatrix->KLUmatrixNumeric != NULL) ? 0 : 1 ;
+            }
+        }
+#endif
         ret = klu_refactor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi, Matrix->SMPkluMatrix->KLUmatrixAx,
                             Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 
@@ -984,6 +998,11 @@ SMPreorder (SMPmatrix *Matrix, double PivTol, double PivRel, double Gmin)
             klu_free_numeric (&(Matrix->SMPkluMatrix->KLUmatrixNumeric), Matrix->SMPkluMatrix->KLUmatrixCommon) ;
         }
 
+#if defined(KLU) && defined(USE_OMP) && NGSPICE_OPT_GENERAL
+        if (klu_dd_build_and_factor (Matrix->SMPkluMatrix)) {
+            return 0 ;
+        }
+#endif
         Matrix->SMPkluMatrix->KLUmatrixNumeric = klu_factor (Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
                                                              Matrix->SMPkluMatrix->KLUmatrixAx, Matrix->SMPkluMatrix->KLUmatrixSymbolic,
                                                              Matrix->SMPkluMatrix->KLUmatrixCommon) ;
@@ -1237,7 +1256,8 @@ SMPsolve (SMPmatrix *Matrix, double RHS[], double Spare[])
                 return ;
             }
 #if defined(KLU_JIT_X64_AVAILABLE)
-            if (klu_jit_try_smp_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric,
+            if (km->KLUmatrixNumeric != NULL &&
+                klu_jit_try_smp_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric,
                                        km->KLUmatrixCommon, km->KLUmatrixNodeCollapsingNewToOld,
                                        n, km->KLUmatrixNrhs, RHS))
             {
@@ -1598,6 +1618,10 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
         ir_env_checked = 1 ;
     }
 
+    /* Coarse-Grained N-Way Schur-Complement Domain Decomposition solve */
+    if (!km->KLUmatrixIsComplex && klu_dd_solve (km, (int) n, x_vec))
+        return 1 ;
+
     /* KLU-C3: Run 1-step IR whenever approximate incremental refactor was used (e.g. N >= 32,768)! */
     if (ir_disabled || km->KLUmatrixIsComplex || omp_in_parallel () ||
         !klu_par_refactor_is_approx (km->KLUmatrixNumeric))
@@ -1730,7 +1754,12 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
     if (!Matrix->CKTkluMODE)
         return 0 ;
     km = Matrix->SMPkluMatrix ;
-    if (!km || km->KLUmatrixN == 0 || !km->KLUmatrixSymbolic || !km->KLUmatrixNumeric)
+    if (!km || km->KLUmatrixN == 0 || !km->KLUmatrixSymbolic ||
+        (!km->KLUmatrixNumeric
+#if defined(USE_OMP)
+         && !klu_dd_is_active (km)
+#endif
+        ))
         return 0 ;
 
     n   = km->KLUmatrixN ;
@@ -1869,10 +1898,14 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
             }
 
             double t_c1 = cc->prof_enabled ? omp_get_wtime () : 0.0 ;
+#if defined(USE_OMP)
+            if (klu_dd_solve (km, (int) n, r))
+                ret = 1 ;
+            else
+#endif
 #if defined(KLU_JIT_X64_AVAILABLE)
-            ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
-                                           r, km->KLUmatrixCommon) ;
-            if (!ret)
+            if (!(ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
+                                                 r, km->KLUmatrixCommon)))
 #endif
                 ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                                  r, km->KLUmatrixCommon) ;
@@ -1990,10 +2023,14 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
         }
     }
 
+#if defined(USE_OMP)
+    if (klu_dd_solve (km, (int) n, r))
+        ret = 1 ;
+    else
+#endif
 #if defined(KLU_JIT_X64_AVAILABLE)
-    ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
-                                   r, km->KLUmatrixCommon) ;
-    if (!ret)
+    if (!(ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
+                                         r, km->KLUmatrixCommon)))
 #endif
         ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                          r, km->KLUmatrixCommon) ;
@@ -2038,7 +2075,12 @@ SMPkluDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
     if (!Matrix->CKTkluMODE)
         return 0 ;
     km = Matrix->SMPkluMatrix ;
-    if (!km || km->KLUmatrixN == 0 || !km->KLUmatrixSymbolic || !km->KLUmatrixNumeric)
+    if (!km || km->KLUmatrixN == 0 || !km->KLUmatrixSymbolic ||
+        (!km->KLUmatrixNumeric
+#if defined(USE_OMP)
+         && !klu_dd_is_active (km)
+#endif
+        ))
         return 0 ;
 
     n   = km->KLUmatrixN ;
@@ -2067,10 +2109,14 @@ SMPkluDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
         }
     }
 
+#if defined(USE_OMP)
+    if (klu_dd_solve (km, (int) n, r))
+        ret = 1 ;
+    else
+#endif
 #if defined(KLU_JIT_X64_AVAILABLE)
-    ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
-                                   r, km->KLUmatrixCommon) ;
-    if (!ret)
+    if (!(ret = klu_jit_try_chord_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n,
+                                         r, km->KLUmatrixCommon)))
 #endif
         ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
                          r, km->KLUmatrixCommon) ;
@@ -3846,6 +3892,9 @@ SMPdestroy (SMPmatrix *Matrix)
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
+#ifdef USE_OMP
+        klu_dd_destroy (Matrix->SMPkluMatrix) ;
+#endif
 #endif
 #if defined(KLU_JIT_X64_AVAILABLE)
         klu_jit_forget_km (Matrix->SMPkluMatrix) ;
@@ -3903,6 +3952,9 @@ SMPdestroyKLUforCIDER (SMPmatrix *Matrix)
 #if NGSPICE_OPT_GENERAL
         SMPkluSubDestroy (Matrix->SMPkluMatrix) ;
         SMPkluChordDestroy (Matrix->SMPkluMatrix) ;
+#ifdef USE_OMP
+        klu_dd_destroy (Matrix->SMPkluMatrix) ;
+#endif
 #endif
 #if defined(KLU_JIT_X64_AVAILABLE)
         klu_jit_forget_km (Matrix->SMPkluMatrix) ;
