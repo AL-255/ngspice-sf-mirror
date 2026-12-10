@@ -1607,6 +1607,23 @@ klu_chord_cache_get (KLUmatrix *km)
 
 #if defined(USE_OMP)
 static int
+klu_dd_fallback_ensure_numeric (KLUmatrix *km)
+{
+    if (!km || !km->KLUmatrixSymbolic)
+        return 0 ;
+    if (km->KLUmatrixNumeric != NULL) {
+        int ok = klu_refactor (km->KLUmatrixAp, km->KLUmatrixAi, km->KLUmatrixAx,
+                               km->KLUmatrixSymbolic, km->KLUmatrixNumeric, km->KLUmatrixCommon) ;
+        if (ok && km->KLUmatrixCommon->status == KLU_OK)
+            return 1 ;
+        klu_free_numeric (&(km->KLUmatrixNumeric), km->KLUmatrixCommon) ;
+    }
+    km->KLUmatrixNumeric = klu_factor (km->KLUmatrixAp, km->KLUmatrixAi, km->KLUmatrixAx,
+                                       km->KLUmatrixSymbolic, km->KLUmatrixCommon) ;
+    return (km->KLUmatrixNumeric != NULL) ? 1 : 0 ;
+}
+
+static int
 klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
 {
     unsigned int n = km->KLUmatrixN ;
@@ -1619,8 +1636,12 @@ klu_ir_solve_compressed (KLUmatrix *km, double *x_vec, double *r_ext)
     }
 
     /* Coarse-Grained N-Way Schur-Complement Domain Decomposition solve */
-    if (!km->KLUmatrixIsComplex && klu_dd_solve (km, (int) n, x_vec))
-        return 1 ;
+    if (!km->KLUmatrixIsComplex && klu_dd_is_active (km)) {
+        if (klu_dd_solve (km, (int) n, x_vec))
+            return 1 ;
+        if (!klu_dd_fallback_ensure_numeric (km))
+            return 0 ;
+    }
 
     /* KLU-C3: Run 1-step IR whenever approximate incremental refactor was used (e.g. N >= 32,768)! */
     if (ir_disabled || km->KLUmatrixIsComplex || omp_in_parallel () ||
@@ -2024,8 +2045,15 @@ SMPkluChordSolve (SMPmatrix *Matrix, const double RHS[], const double Xold[],
     }
 
 #if defined(USE_OMP)
-    if (klu_dd_solve (km, (int) n, r))
-        ret = 1 ;
+    if (klu_dd_is_active (km)) {
+        if (klu_dd_solve (km, (int) n, r))
+            ret = 1 ;
+        else if (!klu_dd_fallback_ensure_numeric (km))
+            return 0 ;
+        else
+            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                             r, km->KLUmatrixCommon) ;
+    }
     else
 #endif
 #if defined(KLU_JIT_X64_AVAILABLE)
@@ -2110,8 +2138,15 @@ SMPkluDeltaSolve (SMPmatrix *Matrix, const double MinusF[], double *dx_norm_out)
     }
 
 #if defined(USE_OMP)
-    if (klu_dd_solve (km, (int) n, r))
-        ret = 1 ;
+    if (klu_dd_is_active (km)) {
+        if (klu_dd_solve (km, (int) n, r))
+            ret = 1 ;
+        else if (!klu_dd_fallback_ensure_numeric (km))
+            return 0 ;
+        else
+            ret = klu_solve (km->KLUmatrixSymbolic, km->KLUmatrixNumeric, (int) n, 1,
+                             r, km->KLUmatrixCommon) ;
+    }
     else
 #endif
 #if defined(KLU_JIT_X64_AVAILABLE)

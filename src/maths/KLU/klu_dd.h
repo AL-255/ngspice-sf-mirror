@@ -47,6 +47,8 @@
 
 #define KLU_DD_MAX_DOMAINS 64
 
+typedef struct KLUDDContext_s KLUDDContext;
+
 typedef struct {
     int n_d;                  /* interior equations in this domain */
     int nz_A;                 /* nonzeros in A_dd */
@@ -100,9 +102,10 @@ typedef struct {
     double *b_loc;            /* [n_d] */
     double *g_loc;            /* [r_d] */
     int    *sd_to_S_ax;       /* [r_d * m_d] direct scatter map into sparse S_Ax (or -1) */
+    KLUDDContext *child_dd;   /* optional nested Subtree LU (2-level hierarchical DD) */
 } KLUDDSubdomain;
 
-typedef struct {
+struct KLUDDContext_s {
     KLUmatrix *km;
     int n;                    /* total MNA equations */
     int nz;                   /* total MNA nonzeros */
@@ -111,7 +114,13 @@ typedef struct {
     int m_pad;                /* m rounded up to multiple of 8 */
     int active;
     int diag;
-    int use_dense_S;          /* 1 = AVX-512 dense LU on S, 0 = sparse KLU */
+    int use_dense_S;          /* 1 = AVX-512 dense LU on S, 0 = sparse/MF-GMRES */
+    int use_sparse_S;         /* 1 = exact/thresholded sparse Schur M_S, 0 = Hutchinson diag */
+    int is_exact_S;           /* 1 = M_S == exact S (0 GMRES iterations!) */
+    int n_hutch_batches;      /* number of 8-wide AVX-512 Hutchinson probe batches */
+    int tree_level;           /* 0 = root, 1 = child subtree */
+    int is_child;             /* 1 if this context owns a subdomain matrix (not km->Ax) */
+    const double *ext_Ax;     /* pointer to parent Ax array (km->KLUmatrixAx or child->Ax) */
 
     int *sep_nodes;           /* [m] original 0-based equation index */
     int *dom_of;              /* [n] domain id 0..D-1, or -1 for separator */
@@ -123,8 +132,9 @@ typedef struct {
     int *SS_c;                /* [nz_SS] 0..m-1 */
     int *map_SS;              /* [nz_SS] index into global KLUmatrixAx */
 
-    /* Dense Global Schur complement S [m x m_pad] (64B aligned, used when m <= 128) */
+    /* Dense Global Schur complement S [m x m_pad] (64B aligned, used when m <= 256) */
     double *S_mat;            /* [m * m_pad] */
+    double *S_rscale;         /* [m] row equilibration scale factors for dense LU */
     int    *S_piv;            /* [m] */
     double *S_rhs;            /* [m_pad] */
 
@@ -147,6 +157,7 @@ typedef struct {
     klu_symbolic *S_Sym;
     klu_numeric  *S_Num;
     long long n_gmres_iters;
+    long long n_gmres_fallbacks;
 
     KLUDDSubdomain *subs;     /* [D] */
 
@@ -163,7 +174,7 @@ typedef struct {
     long long n_dom_skipped;
     long long n_dom_total;
     double sim_latency_us;    /* optional interconnect latency injection */
-} KLUDDContext;
+};
 
 /* Global registry mapping KLUmatrix* -> KLUDDContext* (avoids modifying klu.h!) */
 static volatile int g_dd_lock = 0;
@@ -250,24 +261,29 @@ static void
 klu_dd_free_ctx(KLUDDContext *ctx)
 {
     if (!ctx) return;
-    if (ctx->diag && (ctx->n_factors > 0 || ctx->n_solves > 0)) {
+    if (ctx->diag && !ctx->is_child && (ctx->n_factors > 0 || ctx->n_solves > 0)) {
         long long bytes_per_slv = (long long)ctx->D * (long long)ctx->m * 2LL * (long long)sizeof(double);
+        const char *mode_str = ctx->use_dense_S ? "dense"
+                             : (ctx->is_exact_S ? "sparse-exact"
+                             : (ctx->use_sparse_S ? "sparse-drop" : "mf-gmres"));
         fprintf(stderr,
                 "[KLU_DD] SUMMARY n=%d D=%d m=%d (%.2f%%) mode=%s part=%.3fs | fac=%lld refac=%lld "
                 "(loc=%.3fs schur=%.3fs sep=%.3fs dom_skip=%lld/%lld) | slv=%lld "
-                "(loc=%.3fs sep=%.3fs gmres_avg=%.1f comm=%.1f KB/slv)\n",
+                "(loc=%.3fs sep=%.3fs gmres_avg=%.1f fb=%lld comm=%.1f KB/slv)\n",
                 ctx->n, ctx->D, ctx->m, 100.0 * (double)ctx->m / (double)(ctx->n > 0 ? ctx->n : 1),
-                ctx->use_dense_S ? "dense" : "mf-gmres",
+                mode_str,
                 ctx->t_part_s, ctx->n_factors, ctx->n_refactors,
                 ctx->t_fac_local_s, ctx->t_fac_schur_s, ctx->t_fac_sep_s,
                 ctx->n_dom_skipped, ctx->n_dom_total,
                 ctx->n_solves, ctx->t_slv_local_s, ctx->t_slv_sep_s,
                 ctx->n_solves > 0 ? (double)ctx->n_gmres_iters / (double)ctx->n_solves : 0.0,
+                ctx->n_gmres_fallbacks,
                 (double)bytes_per_slv / 1024.0);
     }
     if (ctx->subs) {
         for (int d = 0; d < ctx->D; d++) {
             KLUDDSubdomain *s = &ctx->subs[d];
+            if (s->child_dd) klu_dd_free_ctx(s->child_dd);
             if (s->Num) klu_free_numeric(&s->Num, &s->common);
             if (s->Sym) klu_free_symbolic(&s->Sym, &s->common);
             free(s->orig_nodes);
@@ -290,7 +306,7 @@ klu_dd_free_ctx(KLUDDContext *ctx)
     free(ctx->dom_of);
     free(ctx->loc_of);
     free(ctx->SS_r); free(ctx->SS_c); free(ctx->map_SS);
-    free(ctx->S_mat); free(ctx->S_piv); free(ctx->S_rhs);
+    free(ctx->S_mat); free(ctx->S_rscale); free(ctx->S_piv); free(ctx->S_rhs);
     free(ctx);
 }
 
@@ -399,20 +415,6 @@ dd_partition_mna_bbd(int n, const int *Ap, const int *Ai, int D_req,
             dom_of_out[i] = 0;
         }
     }
-    /* MNA structural nonsingularity rule: every zero-diagonal branch equation
-     * (voltage source / inductor / controlled source) AND its coupled terminal
-     * node(s) go into the Global Separator S so every interior A_dd has a
-     * structurally full-rank nonzero diagonal! */
-    for (int i = 0; i < n; i++) {
-        if (!has_diag[i]) {
-            if (dom_of_out[i] >= 0) { dom_of_out[i] = -1; n_branch++; }
-            for (int p = gp[i]; p < gp[i + 1]; p++) {
-                int nb = gj[p];
-                if (dom_of_out[nb] >= 0) { dom_of_out[nb] = -1; n_branch++; }
-            }
-        }
-    }
-    free(has_diag);
 
     /* 3. Recursive Bisection into D_req domains (George-Liu BFS + FM refinement) */
     int *queue = (int *)malloc((size_t)n * sizeof(int));
@@ -568,6 +570,29 @@ dd_partition_mna_bbd(int n, const int *Ap, const int *Ai, int D_req,
         }
     }
 
+    /* 4b. Minimal MNA Structural Nonsingularity Rule (Post-Bisection):
+     *     Keep any zero-diagonal branch equation (Vsrc/Ind/VCVS) INSIDE its
+     *     domain if ALL its coupled terminal nodes are in the SAME domain!
+     *     Only promote branch equations that touch the separator or straddle a cut. */
+    for (int i = 0; i < n; i++) {
+        if (has_diag[i]) continue;
+        int di = dom_of_out[i];
+        int all_same = (di >= 0 && gp[i + 1] > gp[i]);
+        if (all_same) {
+            for (int p = gp[i]; p < gp[i + 1]; p++) {
+                if (dom_of_out[gj[p]] != di) { all_same = 0; break; }
+            }
+        }
+        if (!all_same) {
+            if (dom_of_out[i] >= 0) { dom_of_out[i] = -1; n_branch++; }
+            for (int p = gp[i]; p < gp[i + 1]; p++) {
+                int nb = gj[p];
+                if (dom_of_out[nb] >= 0) { dom_of_out[nb] = -1; n_branch++; }
+            }
+        }
+    }
+    free(has_diag);
+
     int m = 0;
     for (int i = 0; i < n; i++) {
         if (dom_of_out[i] < 0) m++;
@@ -575,8 +600,8 @@ dd_partition_mna_bbd(int n, const int *Ap, const int *Ai, int D_req,
     *m_out = m;
 
     if (diag)
-        fprintf(stderr, "[KLU_DD] partition n=%d D=%d hubs=%d total_sep=%d (%.2f%%)\n",
-                n, D_req, n_hubs, m, 100.0 * (double)m / (double)n);
+        fprintf(stderr, "[KLU_DD] partition n=%d D=%d hubs=%d branch_sep=%d total_sep=%d (%.2f%%)\n",
+                n, D_req, n_hubs, n_branch, m, 100.0 * (double)m / (double)n);
 
     free(xdeg);
     free(deg); free(gp); free(gj); free(seen);
@@ -766,8 +791,29 @@ dd_klu_solve_batch_avx512(const klu_symbolic *Sym, const klu_numeric *Num,
 /* ========================================================================== */
 
 static int
-dd_dense_lu_avx512(int m, int m_pad, double * restrict A, int * restrict piv)
+dd_dense_lu_avx512(int m, int m_pad, double * restrict A, double * restrict rscale, int * restrict piv)
 {
+    /* Row-max equilibration (essential for MNA matrices mixing 1e-12 and 1e+0!) */
+    for (int i = 0; i < m; i++) {
+        double * restrict ri = A + (size_t)i * (size_t)m_pad;
+        double rmax = 0.0;
+        for (int j = 0; j < m; j++) {
+            double v = fabs(ri[j]);
+            if (v > rmax) rmax = v;
+        }
+        if (rmax == 0.0 || !isfinite(rmax))
+            return 0;
+        double rs = 1.0 / rmax;
+        rscale[i] = rs;
+        int j = 0;
+#if defined(__AVX512F__)
+        __m512d vrs = _mm512_set1_pd(rs);
+        for (; j + 8 <= m_pad; j += 8)
+            _mm512_store_pd(ri + j, _mm512_mul_pd(_mm512_load_pd(ri + j), vrs));
+#endif
+        for (; j < m; j++) ri[j] *= rs;
+    }
+
     for (int k = 0; k < m; k++) {
         /* Partial pivoting */
         int p_row = k;
@@ -835,8 +881,10 @@ dd_dense_lu_avx512(int m, int m_pad, double * restrict A, int * restrict piv)
 
 static void
 dd_dense_solve_avx512(int m, int m_pad, const double * restrict A,
-                      const int * restrict piv, double * restrict x)
+                      const double * restrict rscale, const int * restrict piv, double * restrict x)
 {
+    /* Apply row equilibration scaling */
+    for (int i = 0; i < m; i++) x[i] *= rscale[i];
     /* Apply row permutations P * b */
     for (int k = 0; k < m; k++) {
         int p = piv[k];
@@ -946,19 +994,31 @@ dd_build_mf_precond(KLUDDContext *ctx)
     }
     free(ss_col_p); free(ss_by_c); free(seen); free(pos_of);
 
-    /* Fixed 8-wide Rademacher (+/-1) probe matrix for AVX-512 Hutchinson diagonal */
+    /* Multi-batch 8-wide Rademacher (+/-1) probe matrix for AVX-512 Hutchinson diagonal */
+    int n_batches = 4; /* 32 probe vectors = 4x AVX-512 batches (4x lower variance) */
+    {
+        const char *ep = getenv("NGSPICE_DD_PROBES");
+        if (ep && ep[0]) {
+            int v = atoi(ep);
+            if (v >= 8 && v <= 128) n_batches = (v + 7) / 8;
+        }
+    }
+    ctx->n_hutch_batches = n_batches;
     ctx->S_hutch_diag = (double *)dd_alloc64((size_t)m_pad * sizeof(double));
-    ctx->S_probe_z    = (double *)dd_alloc64((size_t)m * 8ULL * sizeof(double));
+    ctx->S_probe_z    = (double *)dd_alloc64((size_t)n_batches * (size_t)m * 8ULL * sizeof(double));
     uint64_t rng = 0x9E3779B97F4A7C15ULL;
-    for (int i = 0; i < m; i++) {
-        for (int lane = 0; lane < 8; lane++) {
-            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
-            uint64_t v = rng * 0x2545F4914F6CDD1DULL;
-            ctx->S_probe_z[(size_t)i * 8ULL + lane] = (v & 1ULL) ? 1.0 : -1.0;
+    for (int b = 0; b < n_batches; b++) {
+        double *zb = ctx->S_probe_z + (size_t)b * (size_t)m * 8ULL;
+        for (int i = 0; i < m; i++) {
+            for (int lane = 0; lane < 8; lane++) {
+                rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+                uint64_t v = rng * 0x2545F4914F6CDD1DULL;
+                zb[(size_t)i * 8ULL + lane] = (v & 1ULL) ? 1.0 : -1.0;
+            }
         }
     }
 
-    /* Pre-allocate FGMRES(32) workspace */
+    /* Pre-allocate FGMRES(64) workspace */
     ctx->gm_V = (double *)dd_alloc64((size_t)(KLU_DD_GMRES_M + 1) * (size_t)m_pad * sizeof(double));
     ctx->gm_Z = (double *)dd_alloc64((size_t)KLU_DD_GMRES_M * (size_t)m_pad * sizeof(double));
     ctx->gm_w = (double *)dd_alloc64((size_t)m_pad * sizeof(double));
@@ -972,7 +1032,172 @@ dd_build_mf_precond(KLUDDContext *ctx)
         return 0;
 
     if (ctx->diag)
-        fprintf(stderr, "[KLU_DD] matrix-free GMRES precond M_S: m=%d M_nz=%d (%.3f%% density)\n",
+        fprintf(stderr, "[KLU_DD] matrix-free GMRES precond M_S: m=%d M_nz=%d (%.3f%% density, %d probes)\n",
+                m, ctx->M_nz, 100.0 * (double)ctx->M_nz / ((double)m * (double)m), n_batches * 8);
+    return 1;
+}
+
+/* Build Exact or Thresholded Sparse Schur CSC M_S from A_SS + domain S_d matrices */
+static int
+dd_build_sparse_schur_precond(KLUDDContext *ctx, double drop_tol)
+{
+    const int D = ctx->D;
+    const int m = ctx->m;
+    const int m_pad = ctx->m_pad;
+
+    /* Count nonzeros per column of M_S from A_SS + thresholded S_d + diagonal */
+    int *col_deg = (int *)calloc((size_t)m, sizeof(int));
+    for (int p = 0; p < ctx->nz_SS; p++) col_deg[ctx->SS_c[p]]++;
+    for (int c = 0; c < m; c++) col_deg[c]++;
+
+    /* Per-domain column max for relative drop tolerance */
+    for (int d = 0; d < D; d++) {
+        KLUDDSubdomain *s = &ctx->subs[d];
+        if (!s->Sd || s->m_d == 0 || s->r_d == 0) continue;
+        for (int ci = 0; ci < s->m_d; ci++) {
+            double cmax = 0.0;
+            if (drop_tol > 0.0) {
+                for (int ri = 0; ri < s->r_d; ri++) {
+                    double v = fabs(s->Sd[(size_t)ri * (size_t)s->m_d_pad + ci]);
+                    if (v > cmax) cmax = v;
+                }
+            }
+            double thresh = drop_tol * cmax;
+            int gc = s->b_sep_cols[ci];
+            for (int ri = 0; ri < s->r_d; ri++) {
+                double v = fabs(s->Sd[(size_t)ri * (size_t)s->m_d_pad + ci]);
+                if (drop_tol <= 0.0 || (v > thresh && v > 0.0))
+                    col_deg[gc]++;
+            }
+        }
+    }
+
+    int *Ap_tmp = (int *)malloc((size_t)(m + 1) * sizeof(int));
+    int *cur = (int *)malloc((size_t)m * sizeof(int));
+    Ap_tmp[0] = 0;
+    for (int c = 0; c < m; c++) { Ap_tmp[c + 1] = Ap_tmp[c] + col_deg[c]; cur[c] = Ap_tmp[c]; }
+    int raw_nz = Ap_tmp[m];
+    int *Ai_tmp = (int *)malloc((size_t)(raw_nz > 0 ? raw_nz : 1) * sizeof(int));
+    free(col_deg);
+
+    for (int p = 0; p < ctx->nz_SS; p++) Ai_tmp[cur[ctx->SS_c[p]]++] = ctx->SS_r[p];
+    for (int c = 0; c < m; c++) Ai_tmp[cur[c]++] = c;
+    for (int d = 0; d < D; d++) {
+        KLUDDSubdomain *s = &ctx->subs[d];
+        if (!s->Sd || s->m_d == 0 || s->r_d == 0) continue;
+        for (int ci = 0; ci < s->m_d; ci++) {
+            double cmax = 0.0;
+            if (drop_tol > 0.0) {
+                for (int ri = 0; ri < s->r_d; ri++) {
+                    double v = fabs(s->Sd[(size_t)ri * (size_t)s->m_d_pad + ci]);
+                    if (v > cmax) cmax = v;
+                }
+            }
+            double thresh = drop_tol * cmax;
+            int gc = s->b_sep_cols[ci];
+            for (int ri = 0; ri < s->r_d; ri++) {
+                double v = fabs(s->Sd[(size_t)ri * (size_t)s->m_d_pad + ci]);
+                if (drop_tol <= 0.0 || (v > thresh && v > 0.0))
+                    Ai_tmp[cur[gc]++] = s->c_sep_rows[ri];
+            }
+        }
+    }
+    free(cur);
+
+    /* Deduplicate per column */
+    ctx->M_Ap = (int *)malloc((size_t)(m + 1) * sizeof(int));
+    int *seen = (int *)malloc((size_t)m * sizeof(int));
+    int *pos_of = (int *)malloc((size_t)m * sizeof(int));
+    memset(seen, -1, (size_t)m * sizeof(int));
+    int wpos = 0;
+    ctx->M_Ap[0] = 0;
+    for (int c = 0; c < m; c++) {
+        for (int p = Ap_tmp[c]; p < Ap_tmp[c + 1]; p++) {
+            int r = Ai_tmp[p];
+            if (seen[r] != c) {
+                seen[r] = c;
+                Ai_tmp[wpos++] = r;
+            }
+        }
+        ctx->M_Ap[c + 1] = wpos;
+    }
+    ctx->M_nz = wpos;
+    ctx->M_Ai = (int *)realloc(Ai_tmp, (size_t)(wpos > 0 ? wpos : 1) * sizeof(int));
+    ctx->M_Ax = (double *)calloc((size_t)(wpos > 0 ? wpos : 1), sizeof(double));
+    free(Ap_tmp);
+
+    /* Build O(1) scatter maps: SS_to_M_ax and per-domain sd_to_S_ax */
+    ctx->SS_to_M_ax = (int *)malloc((size_t)(ctx->nz_SS > 0 ? ctx->nz_SS : 1) * sizeof(int));
+    ctx->M_diag_pos = (int *)malloc((size_t)m * sizeof(int));
+    for (int d = 0; d < D; d++) {
+        KLUDDSubdomain *s = &ctx->subs[d];
+        if (s->Sd && s->r_d > 0 && s->m_d > 0) {
+            s->sd_to_S_ax = (int *)malloc((size_t)s->r_d * (size_t)s->m_d * sizeof(int));
+            memset(s->sd_to_S_ax, -1, (size_t)s->r_d * (size_t)s->m_d * sizeof(int));
+        }
+    }
+
+    int *ss_col_p = (int *)calloc((size_t)(m + 1), sizeof(int));
+    for (int p = 0; p < ctx->nz_SS; p++) ss_col_p[ctx->SS_c[p] + 1]++;
+    for (int c = 0; c < m; c++) ss_col_p[c + 1] += ss_col_p[c];
+    int *ss_by_c = (int *)malloc((size_t)(ctx->nz_SS > 0 ? ctx->nz_SS : 1) * sizeof(int));
+    int *ss_cur = (int *)malloc((size_t)m * sizeof(int));
+    memcpy(ss_cur, ss_col_p, (size_t)m * sizeof(int));
+    for (int p = 0; p < ctx->nz_SS; p++) ss_by_c[ss_cur[ctx->SS_c[p]]++] = p;
+    free(ss_cur);
+
+    /* Build column -> domain local col index lookup for O(1) sd_to_S_ax fill */
+    memset(seen, -1, (size_t)m * sizeof(int));
+    for (int c = 0; c < m; c++) {
+        for (int p = ctx->M_Ap[c]; p < ctx->M_Ap[c + 1]; p++) {
+            int r = ctx->M_Ai[p];
+            seen[r] = c;
+            pos_of[r] = p;
+        }
+        ctx->M_diag_pos[c] = pos_of[c];
+        for (int k = ss_col_p[c]; k < ss_col_p[c + 1]; k++) {
+            int sp = ss_by_c[k];
+            ctx->SS_to_M_ax[sp] = pos_of[ctx->SS_r[sp]];
+        }
+    }
+    free(ss_col_p); free(ss_by_c);
+
+    for (int d = 0; d < D; d++) {
+        KLUDDSubdomain *s = &ctx->subs[d];
+        if (!s->sd_to_S_ax) continue;
+        for (int ci = 0; ci < s->m_d; ci++) {
+            int gc = s->b_sep_cols[ci];
+            for (int p = ctx->M_Ap[gc]; p < ctx->M_Ap[gc + 1]; p++) {
+                int r = ctx->M_Ai[p];
+                seen[r] = gc;
+                pos_of[r] = p;
+            }
+            for (int ri = 0; ri < s->r_d; ri++) {
+                int gr = s->c_sep_rows[ri];
+                if (seen[gr] == gc)
+                    s->sd_to_S_ax[(size_t)ri * (size_t)s->m_d + ci] = pos_of[gr];
+            }
+        }
+    }
+    free(seen); free(pos_of);
+
+    if (!ctx->is_exact_S) {
+        ctx->gm_V = (double *)dd_alloc64((size_t)(KLU_DD_GMRES_M + 1) * (size_t)m_pad * sizeof(double));
+        ctx->gm_Z = (double *)dd_alloc64((size_t)KLU_DD_GMRES_M * (size_t)m_pad * sizeof(double));
+        ctx->gm_w = (double *)dd_alloc64((size_t)m_pad * sizeof(double));
+        ctx->gm_x = (double *)dd_alloc64((size_t)m_pad * sizeof(double));
+    }
+
+    klu_defaults(&ctx->S_common);
+    ctx->S_common.ordering = 0;
+    ctx->S_common.tol = 0.01;
+    ctx->S_Sym = klu_analyze(m, ctx->M_Ap, ctx->M_Ai, &ctx->S_common);
+    if (!ctx->S_Sym || ctx->S_common.status != KLU_OK)
+        return 0;
+
+    if (ctx->diag)
+        fprintf(stderr, "[KLU_DD] sparse Schur M_S (%s, drop=%.1e): m=%d M_nz=%d (%.2f%% density)\n",
+                ctx->is_exact_S ? "EXACT" : "precond", drop_tol,
                 m, ctx->M_nz, 100.0 * (double)ctx->M_nz / ((double)m * (double)m));
     return 1;
 }
@@ -980,6 +1205,13 @@ dd_build_mf_precond(KLUDDContext *ctx)
 static inline double
 dd_vec_dot(int m, const double * restrict a, const double * restrict b)
 {
+    if (m >= 16384) {
+        double sum = 0.0;
+        #pragma omp parallel for schedule(static) reduction(+:sum)
+        for (int i = 0; i < m; i++)
+            sum += a[i] * b[i];
+        return sum;
+    }
     double sum = 0.0;
     int i = 0;
 #if defined(__AVX512F__)
@@ -995,6 +1227,12 @@ dd_vec_dot(int m, const double * restrict a, const double * restrict b)
 static inline void
 dd_vec_axpy(int m, double alpha, const double * restrict x, double * restrict y)
 {
+    if (m >= 16384) {
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < m; i++)
+            y[i] += alpha * x[i];
+        return;
+    }
     int i = 0;
 #if defined(__AVX512F__)
     __m512d va = _mm512_set1_pd(alpha);
@@ -1007,13 +1245,46 @@ dd_vec_axpy(int m, double alpha, const double * restrict x, double * restrict y)
     for (; i < m; i++) y[i] += alpha * x[i];
 }
 
+/* Forward declarations for 2-Level Hierarchical Distributed Subtree LU */
+static int dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor);
+static int dd_solve_ctx(KLUDDContext *ctx, double * restrict x);
+static KLUDDContext *klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
+                                           const int *Ap, const int *Ai,
+                                           const double *ext_Ax, int D_req,
+                                           int D_sub_req, int tree_level, int diag);
+
+static inline int
+dd_sub_solve1(KLUDDSubdomain *s, double * restrict vec)
+{
+    if (s->child_dd != NULL)
+        return dd_solve_ctx(s->child_dd, vec);
+    return klu_solve(s->Sym, s->Num, s->n_d, 1, vec, &s->common);
+}
+
+static void
+dd_sub_solve_batch(KLUDDSubdomain *s, int w, double * restrict W_batch)
+{
+    if (s->child_dd == NULL) {
+        dd_klu_solve_batch_avx512(s->Sym, s->Num, s->n_d, w, W_batch, s->X_batch);
+        return;
+    }
+    /* Nested Subtree LU: solve each RHS via the child DD context (parallel across D_sub leaves!) */
+    for (int lane = 0; lane < w; lane++) {
+        for (int i = 0; i < s->n_d; i++)
+            s->y_loc[i] = W_batch[(size_t)i * 8ULL + lane];
+        dd_solve_ctx(s->child_dd, s->y_loc);
+        for (int i = 0; i < s->n_d; i++)
+            W_batch[(size_t)i * 8ULL + lane] = s->y_loc[i];
+    }
+}
+
 /* Matrix-free Schur action: w = S * z = A_SS * z - sum_d C_d (A_dd^{-1} (B_d * z)) */
 static void
 dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict w)
 {
     const int D = ctx->D;
     const int m = ctx->m;
-    const double * restrict gAx = ctx->km->KLUmatrixAx;
+    const double * restrict gAx = ctx->ext_Ax;
 
     memset(w, 0, (size_t)m * sizeof(double));
     for (int p = 0; p < ctx->nz_SS; p++)
@@ -1030,7 +1301,7 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
             for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
                 s->b_loc[s->Bi[p]] += s->Bx[p] * zc;
         }
-        klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
+        dd_sub_solve1(s, s->b_loc);
         for (int ri = 0; ri < s->r_d; ri++) {
             double sum = 0.0;
             for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
@@ -1046,7 +1317,9 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
     }
 }
 
-/* Right-Preconditioned FGMRES(32) on S * x = rhs (in-place on rhs) */
+/* Left-Preconditioned GMRES(64) on M_S^{-1} S * x = M_S^{-1} rhs (in-place on rhs).
+ * Left preconditioning scales EVERY row (1.0 V branch eqns AND 1e-12 A KCL eqns)
+ * into uniform Voltage units so Newton-Raphson DC OP converges quadratically! */
 static int
 dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
 {
@@ -1054,28 +1327,31 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
     const int m_pad = ctx->m_pad;
     const int M = KLU_DD_GMRES_M;
     double *V = ctx->gm_V;
-    double *Z = ctx->gm_Z;
     double *w = ctx->gm_w;
     double *x = ctx->gm_x;
 
-    double bnorm = sqrt(dd_vec_dot(m, rhs, rhs));
-    if (bnorm == 0.0)
-        return 1;
-    double tol = 1.0e-10 * bnorm;
     memset(x, 0, (size_t)m * sizeof(double));
-
     double H[(KLU_DD_GMRES_M + 1) * KLU_DD_GMRES_M];
     double cs[KLU_DD_GMRES_M], sn[KLU_DD_GMRES_M], g[KLU_DD_GMRES_M + 1];
 
+    double bnorm = 0.0;
+    double tol = 0.0;
     int max_restarts = 4;
     for (int rest = 0; rest < max_restarts; rest++) {
         if (rest == 0) {
             memcpy(V, rhs, (size_t)m * sizeof(double));
+            klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, V, &ctx->S_common);
+            bnorm = sqrt(dd_vec_dot(m, V, V));
+            if (bnorm == 0.0 || !isfinite(bnorm))
+                return (bnorm == 0.0) ? 1 : 0;
+            tol = 1.0e-10 * bnorm;
         } else {
             dd_schur_matvec(ctx, x, w);
             for (int i = 0; i < m; i++) V[i] = rhs[i] - w[i];
+            klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, V, &ctx->S_common);
         }
         double beta = sqrt(dd_vec_dot(m, V, V));
+        if (!isfinite(beta)) { ctx->n_gmres_fallbacks++; return 0; }
         if (beta <= tol) {
             memcpy(rhs, x, (size_t)m * sizeof(double));
             return 1;
@@ -1087,10 +1363,9 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
 
         int k_done = 0;
         for (int j = 0; j < M; j++) {
-            double *zj = Z + (size_t)j * (size_t)m_pad;
-            memcpy(zj, V + (size_t)j * (size_t)m_pad, (size_t)m * sizeof(double));
-            klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, zj, &ctx->S_common);
-            dd_schur_matvec(ctx, zj, w);
+            const double *vj = V + (size_t)j * (size_t)m_pad;
+            dd_schur_matvec(ctx, vj, w);
+            klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
             ctx->n_gmres_iters++;
 
             /* Modified Gram-Schmidt */
@@ -1137,15 +1412,31 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
             y[i] = (H[i * M + i] != 0.0) ? (sum / H[i * M + i]) : 0.0;
         }
         for (int j = 0; j < k_done; j++)
-            dd_vec_axpy(m, y[j], Z + (size_t)j * (size_t)m_pad, x);
+            dd_vec_axpy(m, y[j], V + (size_t)j * (size_t)m_pad, x);
 
         if (fabs(g[k_done]) <= tol) {
             memcpy(rhs, x, (size_t)m * sizeof(double));
             return 1;
         }
     }
-    memcpy(rhs, x, (size_t)m * sizeof(double));
-    return 1;
+    /* Strict Newton-safety check in preconditioned Voltage norm:
+     * accept if ||M_S^{-1}(rhs - S x)||_2 <= 1e-8 * ||M_S^{-1} rhs||_2 and finite;
+     * otherwise leave rhs UNTOUCHED and return 0 for exact KLU fallback! */
+    dd_schur_matvec(ctx, x, w);
+    for (int i = 0; i < m; i++) w[i] = rhs[i] - w[i];
+    klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
+    double r2 = 0.0;
+    int ok_fin = 1;
+    for (int i = 0; i < m; i++) {
+        if (!isfinite(x[i]) || !isfinite(w[i])) { ok_fin = 0; break; }
+        r2 += w[i] * w[i];
+    }
+    if (ok_fin && sqrt(r2) <= 1.0e-8 * bnorm) {
+        memcpy(rhs, x, (size_t)m * sizeof(double));
+        return 1;
+    }
+    ctx->n_gmres_fallbacks++;
+    return 0;
 }
 
 /* ========================================================================== */
@@ -1155,7 +1446,7 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
 static int
 dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 {
-    const double * restrict gAx = ctx->km->KLUmatrixAx;
+    const double * restrict gAx = ctx->ext_Ax;
     const int D = ctx->D;
     const int m = ctx->m;
     const int m_pad = ctx->m_pad;
@@ -1178,7 +1469,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
         if (s->n_d == 0) continue;
 
         /* 1. Gather local MNA values from global Ax and check dirty flag */
-        int dirty = (!is_refactor || !s->Num || !s->sd_valid || rel_tol <= 0.0);
+        int dirty = (!is_refactor || (!s->Num && !s->child_dd) || !s->sd_valid || rel_tol <= 0.0);
         if (!dirty) {
             double max_rel = 0.0;
             for (int p = 0; p < s->nz_A; p++) {
@@ -1210,26 +1501,33 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
             for (int p = 0; p < s->nz_C; p++) s->Cx[p] = gAx[s->map_C[p]];
         }
 
-        /* 2. Local KLU Factor / Refactor on A_dd (fits inside 1 CCD L3!) */
-        int loc_ok = 0;
-        if (is_refactor && s->Num != NULL) {
-            loc_ok = klu_refactor(s->Ap, s->Ai, s->Ax, s->Sym, s->Num, &s->common);
-            if (loc_ok && s->common.status == KLU_OK) {
-                /* Quick rcond sanity check if pivot shrank */
-                if (!klu_rgrowth(s->Ap, s->Ai, s->Ax, s->Sym, s->Num, &s->common) ||
-                    s->common.rgrowth < 1.0e-8)
-                    loc_ok = 0;
-            } else {
-                loc_ok = 0;
-            }
-        }
-        if (!loc_ok) {
-            if (s->Num) klu_free_numeric(&s->Num, &s->common);
-            s->Num = klu_factor(s->Ap, s->Ai, s->Ax, s->Sym, &s->common);
-            if (!s->Num || s->common.status != KLU_OK) {
-                if (ctx->diag) fprintf(stderr, "[KLU_DD] domain %d klu_factor failed (status=%d n_d=%d)\n", d, s->common.status, s->n_d);
+        /* 2. Local KLU Factor / Refactor (or Nested Subtree LU!) on A_dd */
+        if (s->child_dd != NULL) {
+            if (!dd_factor_or_refactor(s->child_dd, is_refactor)) {
+                if (ctx->diag) fprintf(stderr, "[KLU_DD] domain %d child subtree factor failed\n", d);
                 __atomic_store_n(&all_ok, 0, __ATOMIC_RELAXED);
                 continue;
+            }
+        } else {
+            int loc_ok = 0;
+            if (is_refactor && s->Num != NULL) {
+                loc_ok = klu_refactor(s->Ap, s->Ai, s->Ax, s->Sym, s->Num, &s->common);
+                if (loc_ok && s->common.status == KLU_OK) {
+                    if (!klu_rgrowth(s->Ap, s->Ai, s->Ax, s->Sym, s->Num, &s->common) ||
+                        s->common.rgrowth < 1.0e-10)
+                        loc_ok = 0;
+                } else {
+                    loc_ok = 0;
+                }
+            }
+            if (!loc_ok) {
+                if (s->Num) klu_free_numeric(&s->Num, &s->common);
+                s->Num = klu_factor(s->Ap, s->Ai, s->Ax, s->Sym, &s->common);
+                if (!s->Num || s->common.status != KLU_OK) {
+                    if (ctx->diag) fprintf(stderr, "[KLU_DD] domain %d klu_factor failed (status=%d n_d=%d)\n", d, s->common.status, s->n_d);
+                    __atomic_store_n(&all_ok, 0, __ATOMIC_RELAXED);
+                    continue;
+                }
             }
         }
 
@@ -1238,8 +1536,8 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
         if (s->nz_B > 0) memcpy(s->Bx_prev, s->Bx, (size_t)s->nz_B * sizeof(double));
         if (s->nz_C > 0) memcpy(s->Cx_prev, s->Cx, (size_t)s->nz_C * sizeof(double));
 
-        /* 3. Local Schur: Exact AVX-512 (dense mode) OR 1-batch Hutchinson diag probe (MF-GMRES) */
-        if (ctx->use_dense_S) {
+        /* 3. Local Schur: Exact AVX-512 (dense/sparse-schur) OR multi-batch Hutchinson diag probe */
+        if (ctx->use_dense_S || ctx->use_sparse_S) {
             if (s->m_d > 0 && s->r_d > 0) {
                 memset(s->Sd, 0, (size_t)s->r_d * (size_t)s->m_d_pad * sizeof(double));
                 for (int c0 = 0; c0 < s->m_d; c0 += 8) {
@@ -1250,7 +1548,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                         for (int p = s->Bp[col]; p < s->Bp[col + 1]; p++)
                             s->W_batch[(size_t)s->Bi[p] * 8ULL + lane] = s->Bx[p];
                     }
-                    dd_klu_solve_batch_avx512(s->Sym, s->Num, s->n_d, w, s->W_batch, s->X_batch);
+                    dd_sub_solve_batch(s, w, s->W_batch);
 
                     if (s->Wd_cache != NULL) {
                         for (int r = 0; r < s->n_d; r++)
@@ -1282,39 +1580,45 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                 s->wd_cached = (s->Wd_cache != NULL) ? 1 : 0;
             }
         } else if (s->m_d > 0 && s->r_d > 0) {
-            /* Single 8-wide AVX-512 Hutchinson diagonal probe: O(1) solve per domain! */
-            memset(s->W_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
-            for (int ci = 0; ci < s->m_d; ci++) {
-                const double *zp = ctx->S_probe_z + (size_t)s->b_sep_cols[ci] * 8ULL;
-                for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++) {
-                    double bv = s->Bx[p];
-                    double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
+            /* Multi-batch 8-wide AVX-512 Hutchinson diagonal probe (default 32 vectors)! */
+            const int nb = ctx->n_hutch_batches > 0 ? ctx->n_hutch_batches : 1;
+            const double inv_k = 1.0 / (double)(nb * 8);
+            memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+            for (int bat = 0; bat < nb; bat++) {
+                const double *zb = ctx->S_probe_z + (size_t)bat * (size_t)m * 8ULL;
+                memset(s->W_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
+                for (int ci = 0; ci < s->m_d; ci++) {
+                    const double *zp = zb + (size_t)s->b_sep_cols[ci] * 8ULL;
+                    for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++) {
+                        double bv = s->Bx[p];
+                        double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
 #if defined(__AVX512F__)
-                    _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
+                        _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
 #else
-                    for (int l = 0; l < 8; l++) dst[l] += bv * zp[l];
+                        for (int l = 0; l < 8; l++) dst[l] += bv * zp[l];
+#endif
+                    }
+                }
+                dd_sub_solve_batch(s, 8, s->W_batch);
+                for (int ri = 0; ri < s->r_d; ri++) {
+                    const double *zp = zb + (size_t)s->c_sep_rows[ri] * 8ULL;
+#if defined(__AVX512F__)
+                    __m512d acc = _mm512_setzero_pd();
+                    for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
+                        acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
+                    s->g_loc[ri] += inv_k * _mm512_reduce_add_pd(_mm512_mul_pd(acc, _mm512_load_pd(zp)));
+#else
+                    double acc[8] = {0};
+                    for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
+                        double cv = s->Cx[p];
+                        const double *wr = s->W_batch + (size_t)s->Ccj[p] * 8ULL;
+                        for (int l = 0; l < 8; l++) acc[l] += cv * wr[l];
+                    }
+                    double dsum = 0.0;
+                    for (int l = 0; l < 8; l++) dsum += acc[l] * zp[l];
+                    s->g_loc[ri] += inv_k * dsum;
 #endif
                 }
-            }
-            dd_klu_solve_batch_avx512(s->Sym, s->Num, s->n_d, 8, s->W_batch, s->X_batch);
-            for (int ri = 0; ri < s->r_d; ri++) {
-                const double *zp = ctx->S_probe_z + (size_t)s->c_sep_rows[ri] * 8ULL;
-#if defined(__AVX512F__)
-                __m512d acc = _mm512_setzero_pd();
-                for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
-                    acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
-                s->g_loc[ri] = 0.125 * _mm512_reduce_add_pd(_mm512_mul_pd(acc, _mm512_load_pd(zp)));
-#else
-                double acc[8] = {0};
-                for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
-                    double cv = s->Cx[p];
-                    const double *wr = s->W_batch + (size_t)s->Ccj[p] * 8ULL;
-                    for (int l = 0; l < 8; l++) acc[l] += cv * wr[l];
-                }
-                double dsum = 0.0;
-                for (int l = 0; l < 8; l++) dsum += acc[l] * zp[l];
-                s->g_loc[ri] = 0.125 * dsum;
-#endif
             }
             s->wd_cached = 0;
         }
@@ -1349,10 +1653,58 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
         double t2 = dd_now_sec();
         ctx->t_fac_schur_s += (t2 - t1);
 
-        /* Factor Global Schur Complement S via AVX-512 Dense LU */
-        if (!dd_dense_lu_avx512(m, m_pad, ctx->S_mat, ctx->S_piv)) {
+        /* Factor Global Schur Complement S via Row-Equilibrated AVX-512 Dense LU */
+        if (!dd_dense_lu_avx512(m, m_pad, ctx->S_mat, ctx->S_rscale, ctx->S_piv)) {
             if (ctx->diag) fprintf(stderr, "[KLU_DD] global Schur S (%dx%d) dense LU singular\n", m, m);
             return 0;
+        }
+        double t3 = dd_now_sec();
+        ctx->t_fac_sep_s += (t3 - t2);
+    } else if (ctx->use_sparse_S) {
+        /* COARSE SYNC: Assemble Exact/Thresholded Sparse Schur M_S = A_SS - sum_d drop(S_d) */
+        if (ctx->S_Sym == NULL) {
+            double drop_tol = ctx->is_exact_S ? 0.0 : 1.0e-2;
+            const char *ed = getenv("NGSPICE_DD_DROP");
+            if (ed && ed[0]) {
+                drop_tol = atof(ed);
+                if (drop_tol <= 0.0) { drop_tol = 0.0; ctx->is_exact_S = 1; }
+                else                 { ctx->is_exact_S = 0; }
+            }
+            if (!dd_build_sparse_schur_precond(ctx, drop_tol))
+                return 0;
+        }
+        double * restrict mAx = ctx->M_Ax;
+        memset(mAx, 0, (size_t)ctx->M_nz * sizeof(double));
+        for (int p = 0; p < ctx->nz_SS; p++)
+            mAx[ctx->SS_to_M_ax[p]] += gAx[ctx->map_SS[p]];
+        for (int d = 0; d < D; d++) {
+            KLUDDSubdomain *s = &ctx->subs[d];
+            if (!s->Sd || !s->sd_to_S_ax) continue;
+            for (int ri = 0; ri < s->r_d; ri++) {
+                const double * restrict src = s->Sd + (size_t)ri * (size_t)s->m_d_pad;
+                const int * restrict map = s->sd_to_S_ax + (size_t)ri * (size_t)s->m_d;
+                for (int ci = 0; ci < s->m_d; ci++) {
+                    int pos = map[ci];
+                    if (pos >= 0) mAx[pos] -= src[ci];
+                }
+            }
+        }
+        double t2 = dd_now_sec();
+        ctx->t_fac_schur_s += (t2 - t1);
+
+        int s_ok = 0;
+        if (is_refactor && ctx->S_Num != NULL) {
+            s_ok = klu_refactor(ctx->M_Ap, ctx->M_Ai, mAx, ctx->S_Sym, ctx->S_Num, &ctx->S_common);
+            if (!s_ok || ctx->S_common.status != KLU_OK)
+                s_ok = 0;
+        }
+        if (!s_ok) {
+            if (ctx->S_Num) klu_free_numeric(&ctx->S_Num, &ctx->S_common);
+            ctx->S_Num = klu_factor(ctx->M_Ap, ctx->M_Ai, mAx, ctx->S_Sym, &ctx->S_common);
+            if (!ctx->S_Num || ctx->S_common.status != KLU_OK) {
+                if (ctx->diag) fprintf(stderr, "[KLU_DD] sparse Schur M_S (%dx%d) klu_factor failed (status=%d)\n", m, m, ctx->S_common.status);
+                return 0;
+            }
         }
         double t3 = dd_now_sec();
         ctx->t_fac_sep_s += (t3 - t2);
@@ -1409,12 +1761,8 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 /* ========================================================================== */
 
 static int
-klu_dd_solve(KLUmatrix *km, int n, double * restrict x)
+dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
 {
-    KLUDDContext *ctx = klu_dd_find(km);
-    if (!ctx || !ctx->active || ctx->n != n)
-        return 0;
-
     const int D = ctx->D;
     const int m = ctx->m;
     double t0 = dd_now_sec();
@@ -1429,7 +1777,7 @@ klu_dd_solve(KLUmatrix *km, int n, double * restrict x)
             s->y_loc[i] = v;
             s->b_loc[i] = v;
         }
-        klu_solve(s->Sym, s->Num, s->n_d, 1, s->y_loc, &s->common);
+        dd_sub_solve1(s, s->y_loc);
         for (int ri = 0; ri < s->r_d; ri++) {
             double sum = 0.0;
             int p0 = s->Crp[ri], p1 = s->Crp[ri + 1];
@@ -1449,7 +1797,9 @@ klu_dd_solve(KLUmatrix *km, int n, double * restrict x)
             ctx->S_rhs[s->c_sep_rows[ri]] -= s->g_loc[ri];
     }
     if (ctx->use_dense_S)
-        dd_dense_solve_avx512(m, ctx->m_pad, ctx->S_mat, ctx->S_piv, ctx->S_rhs);
+        dd_dense_solve_avx512(m, ctx->m_pad, ctx->S_mat, ctx->S_rscale, ctx->S_piv, ctx->S_rhs);
+    else if (ctx->is_exact_S)
+        klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, ctx->S_rhs, &ctx->S_common);
     else if (!dd_solve_schur_fgmres(ctx, ctx->S_rhs))
         return 0;
     for (int i = 0; i < m; i++)
@@ -1484,14 +1834,16 @@ klu_dd_solve(KLUmatrix *km, int n, double * restrict x)
                 x[s->orig_nodes[i]] = s->y_loc[i] - dot;
             }
         } else {
-            /* General path: solve A_dd x_d = b_d - B_d x_S */
+            /* General path: reload b_d from x (untouched by Phase 2!) and solve A_dd x_d = b_d - B_d x_S */
+            for (int i = 0; i < s->n_d; i++)
+                s->b_loc[i] = x[s->orig_nodes[i]];
             for (int ci = 0; ci < s->m_d; ci++) {
                 double xs = ctx->S_rhs[s->b_sep_cols[ci]];
                 if (xs == 0.0) continue;
                 for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
                     s->b_loc[s->Bi[p]] -= s->Bx[p] * xs;
             }
-            klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
+            dd_sub_solve1(s, s->b_loc);
             for (int i = 0; i < s->n_d; i++)
                 x[s->orig_nodes[i]] = s->b_loc[i];
         }
@@ -1502,6 +1854,15 @@ klu_dd_solve(KLUmatrix *km, int n, double * restrict x)
     ctx->t_slv_sep_s   += (t2 - t1);
     ctx->n_solves++;
     return 1;
+}
+
+static int
+klu_dd_solve(KLUmatrix *km, int n, double * restrict x)
+{
+    KLUDDContext *ctx = klu_dd_find(km);
+    if (!ctx || !ctx->active || ctx->n != n)
+        return 0;
+    return dd_solve_ctx(ctx, x);
 }
 
 /* ========================================================================== */
@@ -1526,49 +1887,20 @@ klu_dd_eligible(KLUmatrix *km)
     return 1;
 }
 
-static int
-klu_dd_build_and_factor(KLUmatrix *km)
+static KLUDDContext *
+klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
+                      const int *Ap, const int *Ai, const double *ext_Ax,
+                      int D, int D_sub_req, int tree_level, int diag)
 {
-    if (!klu_dd_eligible(km))
-        return 0;
-
-    /* Destroy any previous DD context for this matrix */
-    klu_dd_destroy(km);
-
-    const int n = (int)km->KLUmatrixN;
-    const int nz = (int)km->KLUmatrixNZ;
-    const int *Ap = km->KLUmatrixAp;
-    const int *Ai = km->KLUmatrixAi;
-    const int diag = (getenv("NGSPICE_DD_DIAG") != NULL);
-
-    int max_t = omp_get_max_threads();
-    int D = 4;
-    if (max_t >= 16 && n >= 20000) D = 8;
-    if (max_t >= 32 && n >= 100000) D = 16;
-    if (D > max_t) {
-        D = 1;
-        while (D * 2 <= max_t && D * 2 <= KLU_DD_MAX_DOMAINS) D *= 2;
-    }
-    {
-        const char *ed = getenv("NGSPICE_DD_DOMAINS");
-        if (ed && ed[0]) {
-            int v = atoi(ed);
-            if (v >= 2 && v <= KLU_DD_MAX_DOMAINS) {
-                /* Round down to power of 2 */
-                D = 2;
-                while (D * 2 <= v) D *= 2;
-            }
-        }
-    }
-    if (D < 2) return 0;
+    if (D < 2 || n < 64) return NULL;
 
     double tp0 = dd_now_sec();
     int *dom_of = (int *)malloc((size_t)n * sizeof(int));
-    if (!dom_of) return 0;
+    if (!dom_of) return NULL;
     int m = 0;
-    if (!dd_partition_mna_bbd(n, Ap, Ai, D, dom_of, &m, diag)) {
+    if (!dd_partition_mna_bbd(n, Ap, Ai, D, dom_of, &m, diag && tree_level == 0)) {
         free(dom_of);
-        return 0;
+        return NULL;
     }
 
     int max_sep = 131072;
@@ -1577,15 +1909,18 @@ klu_dd_build_and_factor(KLUmatrix *km)
         if (em && em[0]) max_sep = atoi(em);
     }
     if (m <= 0 || m > max_sep || m > n / 2) {
-        if (diag)
+        if (diag && tree_level == 0)
             fprintf(stderr, "[KLU_DD] skip: separator m=%d out of range (max_sep=%d, n=%d)\n", m, max_sep, n);
         free(dom_of);
-        return 0;
+        return NULL;
     }
 
     KLUDDContext *ctx = (KLUDDContext *)calloc(1, sizeof(KLUDDContext));
-    if (!ctx) { free(dom_of); return 0; }
+    if (!ctx) { free(dom_of); return NULL; }
     ctx->km = km;
+    ctx->ext_Ax = ext_Ax;
+    ctx->tree_level = tree_level;
+    ctx->is_child = (tree_level > 0) ? 1 : 0;
     ctx->n = n;
     ctx->nz = nz;
     ctx->D = D;
@@ -1599,7 +1934,7 @@ klu_dd_build_and_factor(KLUmatrix *km)
     ctx->subs = (KLUDDSubdomain *)calloc((size_t)D, sizeof(KLUDDSubdomain));
     if (!ctx->loc_of || !ctx->sep_nodes || !ctx->subs) {
         klu_dd_free_ctx(ctx);
-        return 0;
+        return NULL;
     }
 
     /* Assign local indices inside each domain and global separator */
@@ -1632,7 +1967,7 @@ klu_dd_build_and_factor(KLUmatrix *km)
     if (!b_col_mark || !c_row_mark) {
         free(b_col_mark); free(c_row_mark);
         klu_dd_free_ctx(ctx);
-        return 0;
+        return NULL;
     }
     memset(b_col_mark, -1, (size_t)D * (size_t)m * sizeof(int));
     memset(c_row_mark, -1, (size_t)D * (size_t)m * sizeof(int));
@@ -1665,7 +2000,7 @@ klu_dd_build_and_factor(KLUmatrix *km)
                 /* Should never happen after vertex-cover promotion! */
                 free(b_col_mark); free(c_row_mark);
                 klu_dd_free_ctx(ctx);
-                return 0;
+                return NULL;
             }
         }
     }
@@ -1674,9 +2009,25 @@ klu_dd_build_and_factor(KLUmatrix *km)
     ctx->SS_r   = (int *)malloc((size_t)(nz_SS > 0 ? nz_SS : 1) * sizeof(int));
     ctx->SS_c   = (int *)malloc((size_t)(nz_SS > 0 ? nz_SS : 1) * sizeof(int));
     ctx->map_SS = (int *)malloc((size_t)(nz_SS > 0 ? nz_SS : 1) * sizeof(int));
+
+    int max_md = 0;
+    for (int d = 0; d < D; d++) {
+        if (ctx->subs[d].m_d > max_md) max_md = ctx->subs[d].m_d;
+    }
+    if (!ctx->use_dense_S) {
+        int sparse_cap = 640;
+        const char *es = getenv("NGSPICE_DD_SPARSE_CAP");
+        if (es && es[0]) sparse_cap = atoi(es);
+        if (max_md <= sparse_cap) {
+            ctx->use_sparse_S = 1;
+            ctx->is_exact_S = (m <= 512) ? 1 : 0;
+        }
+    }
+
     if (ctx->use_dense_S) {
-        ctx->S_mat = (double *)dd_alloc64((size_t)m * (size_t)ctx->m_pad * sizeof(double));
-        ctx->S_piv = (int *)malloc((size_t)m * sizeof(int));
+        ctx->S_mat    = (double *)dd_alloc64((size_t)m * (size_t)ctx->m_pad * sizeof(double));
+        ctx->S_rscale = (double *)dd_alloc64((size_t)m * sizeof(double));
+        ctx->S_piv    = (int *)malloc((size_t)m * sizeof(int));
     }
     ctx->S_rhs  = (double *)dd_alloc64((size_t)ctx->m_pad * sizeof(double));
 
@@ -1685,37 +2036,17 @@ klu_dd_build_and_factor(KLUmatrix *km)
         s->m_d_pad = (s->m_d + 7) & ~7;
         s->Ap      = (int *)calloc((size_t)(s->n_d + 1), sizeof(int));
         s->Ai      = (int *)malloc((size_t)(s->nz_A > 0 ? s->nz_A : 1) * sizeof(int));
-        s->Ax      = (double *)malloc((size_t)(s->nz_A > 0 ? s->nz_A : 1) * sizeof(double));
-        s->Ax_prev = (double *)malloc((size_t)(s->nz_A > 0 ? s->nz_A : 1) * sizeof(double));
         s->map_A   = (int *)malloc((size_t)(s->nz_A > 0 ? s->nz_A : 1) * sizeof(int));
 
         s->b_sep_cols = (int *)malloc((size_t)(s->m_d > 0 ? s->m_d : 1) * sizeof(int));
         s->Bp      = (int *)calloc((size_t)(s->m_d + 1), sizeof(int));
         s->Bi      = (int *)malloc((size_t)(s->nz_B > 0 ? s->nz_B : 1) * sizeof(int));
-        s->Bx      = (double *)malloc((size_t)(s->nz_B > 0 ? s->nz_B : 1) * sizeof(double));
-        s->Bx_prev = (double *)malloc((size_t)(s->nz_B > 0 ? s->nz_B : 1) * sizeof(double));
         s->map_B   = (int *)malloc((size_t)(s->nz_B > 0 ? s->nz_B : 1) * sizeof(int));
 
         s->c_sep_rows = (int *)malloc((size_t)(s->r_d > 0 ? s->r_d : 1) * sizeof(int));
         s->Crp     = (int *)calloc((size_t)(s->r_d + 1), sizeof(int));
         s->Ccj     = (int *)malloc((size_t)(s->nz_C > 0 ? s->nz_C : 1) * sizeof(int));
-        s->Cx      = (double *)malloc((size_t)(s->nz_C > 0 ? s->nz_C : 1) * sizeof(double));
-        s->Cx_prev = (double *)malloc((size_t)(s->nz_C > 0 ? s->nz_C : 1) * sizeof(double));
         s->map_C   = (int *)malloc((size_t)(s->nz_C > 0 ? s->nz_C : 1) * sizeof(int));
-
-        if (ctx->use_dense_S && s->r_d > 0 && s->m_d_pad > 0)
-            s->Sd = (double *)dd_alloc64((size_t)s->r_d * (size_t)s->m_d_pad * sizeof(double));
-        if (s->n_d > 0) {
-            s->W_batch = (double *)dd_alloc64((size_t)s->n_d * 8ULL * sizeof(double));
-            s->X_batch = (double *)dd_alloc64((size_t)s->n_d * 8ULL * sizeof(double));
-            s->y_loc   = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
-            s->b_loc   = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
-            /* Cache W_d = A_dd^{-1} B_d when compact (<= 256 local sep cols) in dense mode */
-            if (ctx->use_dense_S && s->m_d > 0 && s->m_d <= 256 && (size_t)s->n_d * (size_t)s->m_d_pad <= 8ULL * 1024ULL * 1024ULL)
-                s->Wd_cache = (double *)dd_alloc64((size_t)s->n_d * (size_t)s->m_d_pad * sizeof(double));
-        }
-        if (s->r_d > 0)
-            s->g_loc = (double *)dd_alloc64((size_t)s->r_d * sizeof(double));
 
         for (int sm = 0; sm < m; sm++) {
             int bc = b_col_mark[(size_t)d * (size_t)m + sm];
@@ -1792,40 +2123,144 @@ klu_dd_build_and_factor(KLUmatrix *km)
     free(a_cur); free(b_cur); free(c_cur);
     free(b_col_mark); free(c_row_mark);
 
-    /* Parallel symbolic analysis klu_analyze across all D domains! */
+    /* NUMA First-Touch Domain Allocation + Parallel Symbolic Analysis across all D domains! */
     int sym_ok = 1;
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(D)
+    #pragma omp parallel for schedule(static) num_threads(D)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
+        s->Ax      = (double *)dd_alloc64((size_t)(s->nz_A > 0 ? s->nz_A : 1) * sizeof(double));
+        s->Ax_prev = (double *)dd_alloc64((size_t)(s->nz_A > 0 ? s->nz_A : 1) * sizeof(double));
+        s->Bx      = (double *)dd_alloc64((size_t)(s->nz_B > 0 ? s->nz_B : 1) * sizeof(double));
+        s->Bx_prev = (double *)dd_alloc64((size_t)(s->nz_B > 0 ? s->nz_B : 1) * sizeof(double));
+        s->Cx      = (double *)dd_alloc64((size_t)(s->nz_C > 0 ? s->nz_C : 1) * sizeof(double));
+        s->Cx_prev = (double *)dd_alloc64((size_t)(s->nz_C > 0 ? s->nz_C : 1) * sizeof(double));
+        if (s->nz_A > 0) { memset(s->Ax, 0, (size_t)s->nz_A * sizeof(double)); memset(s->Ax_prev, 0, (size_t)s->nz_A * sizeof(double)); }
+        if (s->nz_B > 0) { memset(s->Bx, 0, (size_t)s->nz_B * sizeof(double)); memset(s->Bx_prev, 0, (size_t)s->nz_B * sizeof(double)); }
+        if (s->nz_C > 0) { memset(s->Cx, 0, (size_t)s->nz_C * sizeof(double)); memset(s->Cx_prev, 0, (size_t)s->nz_C * sizeof(double)); }
+
+        if ((ctx->use_dense_S || ctx->use_sparse_S) && s->r_d > 0 && s->m_d_pad > 0) {
+            s->Sd = (double *)dd_alloc64((size_t)s->r_d * (size_t)s->m_d_pad * sizeof(double));
+            memset(s->Sd, 0, (size_t)s->r_d * (size_t)s->m_d_pad * sizeof(double));
+        }
+        if (s->n_d > 0) {
+            s->W_batch = (double *)dd_alloc64((size_t)s->n_d * 8ULL * sizeof(double));
+            s->X_batch = (double *)dd_alloc64((size_t)s->n_d * 8ULL * sizeof(double));
+            s->y_loc   = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
+            s->b_loc   = (double *)dd_alloc64((size_t)s->n_d * sizeof(double));
+            memset(s->W_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
+            memset(s->X_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
+            memset(s->y_loc,   0, (size_t)s->n_d * sizeof(double));
+            memset(s->b_loc,   0, (size_t)s->n_d * sizeof(double));
+            if (ctx->use_dense_S && s->m_d > 0 && s->m_d <= 256 && (size_t)s->n_d * (size_t)s->m_d_pad <= 8ULL * 1024ULL * 1024ULL) {
+                s->Wd_cache = (double *)dd_alloc64((size_t)s->n_d * (size_t)s->m_d_pad * sizeof(double));
+                memset(s->Wd_cache, 0, (size_t)s->n_d * (size_t)s->m_d_pad * sizeof(double));
+            }
+        }
+        if (s->r_d > 0) {
+            s->g_loc = (double *)dd_alloc64((size_t)s->r_d * sizeof(double));
+            memset(s->g_loc, 0, (size_t)s->r_d * sizeof(double));
+        }
+
         if (s->n_d == 0) continue;
-        s->Sym = klu_analyze(s->n_d, s->Ap, s->Ai, &s->common);
-        if (!s->Sym || s->common.status != KLU_OK)
-            __atomic_store_n(&sym_ok, 0, __ATOMIC_RELAXED);
+        if (tree_level == 0 && D_sub_req >= 2 && s->n_d >= 512) {
+            s->child_dd = klu_dd_build_from_csc(NULL, s->n_d, s->nz_A, s->Ap, s->Ai,
+                                                s->Ax, D_sub_req, 0, tree_level + 1, diag);
+        }
+        if (s->child_dd == NULL) {
+            s->Sym = klu_analyze(s->n_d, s->Ap, s->Ai, &s->common);
+            if (!s->Sym || s->common.status != KLU_OK)
+                __atomic_store_n(&sym_ok, 0, __ATOMIC_RELAXED);
+        }
     }
     ctx->t_part_s = dd_now_sec() - tp0;
 
     if (!sym_ok) {
         klu_dd_free_ctx(ctx);
-        return 0;
+        return NULL;
     }
 
-    if (!ctx->use_dense_S) {
+    if (!ctx->use_dense_S && !ctx->use_sparse_S) {
         if (!dd_build_mf_precond(ctx)) {
             klu_dd_free_ctx(ctx);
-            return 0;
+            return NULL;
         }
     }
 
-    if (diag) {
-        int min_nd = n, max_nd = 0, max_md = 0;
+    if (diag && tree_level == 0) {
+        int min_nd = n, max_nd = 0, max_md_p = 0, n_children = 0;
         for (int d = 0; d < D; d++) {
             if (ctx->subs[d].n_d < min_nd) min_nd = ctx->subs[d].n_d;
             if (ctx->subs[d].n_d > max_nd) max_nd = ctx->subs[d].n_d;
-            if (ctx->subs[d].m_d > max_md) max_md = ctx->subs[d].m_d;
+            if (ctx->subs[d].m_d > max_md_p) max_md_p = ctx->subs[d].m_d;
+            if (ctx->subs[d].child_dd != NULL) n_children++;
         }
-        fprintf(stderr, "[KLU_DD] built D=%d n=%d m=%d n_d=[%d..%d] max_m_d=%d part+sym=%.3fs\n",
-                D, n, m, min_nd, max_nd, max_md, ctx->t_part_s);
+        fprintf(stderr, "[KLU_DD] built D=%d (tree_children=%d x D_sub=%d) n=%d m=%d n_d=[%d..%d] max_m_d=%d part+sym=%.3fs\n",
+                D, n_children, D_sub_req, n, m, min_nd, max_nd, max_md_p, ctx->t_part_s);
     }
+
+    return ctx;
+}
+
+static int
+klu_dd_build_and_factor(KLUmatrix *km)
+{
+    if (!klu_dd_eligible(km))
+        return 0;
+
+    /* Destroy any previous DD context for this matrix */
+    klu_dd_destroy(km);
+
+    const int n = (int)km->KLUmatrixN;
+    const int nz = (int)km->KLUmatrixNZ;
+    const int *Ap = km->KLUmatrixAp;
+    const int *Ai = km->KLUmatrixAi;
+    const int diag = (getenv("NGSPICE_DD_DIAG") != NULL);
+
+    int max_t = omp_get_max_threads();
+    int D = 4;
+    if (max_t >= 16 && n >= 20000) D = 8;
+    if (max_t >= 32 && n >= 100000) D = 16;
+    if (D > max_t) {
+        D = 1;
+        while (D * 2 <= max_t && D * 2 <= KLU_DD_MAX_DOMAINS) D *= 2;
+    }
+    {
+        const char *ed = getenv("NGSPICE_DD_DOMAINS");
+        if (ed && ed[0]) {
+            int v = atoi(ed);
+            if (v >= 2 && v <= KLU_DD_MAX_DOMAINS) {
+                D = 2;
+                while (D * 2 <= v) D *= 2;
+            }
+        }
+    }
+    if (D < 2) return 0;
+
+    /* Optional 2-Level Hierarchical Distributed Subtree LU (NGSPICE_DD_TREE=1):
+     * Split D into D_coarse super-domains (e.g., 2 sockets / 2 machines) x D_sub leaves! */
+    int D_root = D, D_sub = 0;
+    const char *et = getenv("NGSPICE_DD_TREE");
+    if (et && atoi(et) > 0 && D >= 4) {
+        int D_coarse = 2;
+        const char *ec = getenv("NGSPICE_DD_COARSE");
+        if (ec && ec[0]) {
+            int v = atoi(ec);
+            if (v >= 2 && v < D) {
+                D_coarse = 2;
+                while (D_coarse * 2 <= v) D_coarse *= 2;
+            }
+        }
+        if (D / D_coarse >= 2) {
+            D_root = D_coarse;
+            D_sub = D / D_coarse;
+            omp_set_max_active_levels(2);
+        }
+    }
+
+    KLUDDContext *ctx = klu_dd_build_from_csc(km, n, nz, Ap, Ai, km->KLUmatrixAx,
+                                              D_root, D_sub, 0, diag);
+    if (!ctx)
+        return 0;
 
     /* Initial parallel factor + Schur assembly + Global Separator LU */
     if (!dd_factor_or_refactor(ctx, 0)) {
