@@ -95,6 +95,12 @@ KLUSolveSched *klu_solve_sched_get (klu_numeric *Numeric) ;
 Int klu_solve_parallel_exec (KLU_symbolic *Symbolic, KLU_numeric *Numeric,
                              double *Bz, Int d, KLU_common *Common, KLUSolveSched *sched) ;
 
+/* Thread-local sub-domain thread budget override for Domain Decomposition:
+ *   0 = default (normal top-level KLU behavior)
+ *   1 = force serial KLU inside 1-thread DD domain (skip KLUSolveSched build)
+ *  >1 = allow nested parallel KLU_refactor + 1-CCD SpTRSV with this thread budget */
+extern __thread int g_klu_dd_sub_threads ;
+
 #endif /* !COMPLEX && !DLONG && NGSPICE_OPT_GENERAL && USE_OMP */
 
 #endif /* _KLU_SPTRSV_H */

@@ -22,6 +22,7 @@ static KLUSolveSched **g_klu_solve_table = NULL ;
 static int g_klu_solve_len = 0 ;
 static int g_klu_solve_cap = 0 ;
 static volatile int g_klu_solve_lock = 0 ;
+__thread int g_klu_dd_sub_threads = 0 ;
 
 static inline void klu_solve_spin_lock (void)
 {
@@ -590,7 +591,7 @@ void klu_solve_sched_build (klu_numeric *Numeric, KLU_symbolic *Symbolic, KLU_co
     Int n = Numeric->n ;
     long long total_nz = (long long) Numeric->lnz + (long long) Numeric->unz +
                          (long long) Numeric->nzoff ;
-    int max_threads = omp_get_max_threads () ;
+    int max_threads = (g_klu_dd_sub_threads > 0) ? g_klu_dd_sub_threads : omp_get_max_threads () ;
 
     /* Gate: only for large systems with sufficient nonzeros and threads */
     if (n < 8192 || total_nz < 80000LL || max_threads <= 1)

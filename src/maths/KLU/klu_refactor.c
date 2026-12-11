@@ -3097,9 +3097,9 @@ Int KLU_refactor        /* returns TRUE if successful, FALSE otherwise */
 #if !defined(COMPLEX) && !defined(DLONG) && NGSPICE_OPT_GENERAL && defined(USE_OMP)
     if (!par_disabled && n >= 2048 && scale >= 0 && have_ref_map &&
         (long long) Numeric->lnz + (long long) Numeric->unz >= 100000LL &&
-        !omp_in_parallel ())
+        ((!omp_in_parallel () && g_klu_dd_sub_threads != 1) || g_klu_dd_sub_threads > 1))
     {
-        int max_t = omp_get_max_threads () ;
+        int max_t = (g_klu_dd_sub_threads > 0) ? g_klu_dd_sub_threads : omp_get_max_threads () ;
         if (max_t > 1 || (max_t == 1 && use_partial))
         {
             KLUParSched *ps = klu_par_sched_get_or_create (Symbolic, Numeric, max_t) ;

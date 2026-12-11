@@ -45,9 +45,23 @@
 #include <immintrin.h>
 #endif
 
-#define KLU_DD_MAX_DOMAINS 64
+#define KLU_DD_MAX_DOMAINS 256
+
+extern __thread int g_klu_dd_sub_threads;
 
 typedef struct KLUDDContext_s KLUDDContext;
+typedef struct KLUDDRasContext_s KLUDDRasContext;
+static void dd_ras_free(KLUDDRasContext *rc);
+static int dd_ras_factor(KLUDDRasContext *rc, int is_refactor);
+static int dd_ras_solve(KLUDDRasContext *rc, double * restrict rhs);
+
+enum {
+    KLU_DD_METHOD_FLAT          = 0,
+    KLU_DD_METHOD_TREE_KLU      = 1,
+    KLU_DD_METHOD_COLORED_SCHUR = 2,
+    KLU_DD_METHOD_RAS           = 3,
+    KLU_DD_METHOD_HUB_CCC       = 4
+};
 
 typedef struct {
     int n_d;                  /* interior equations in this domain */
@@ -101,6 +115,7 @@ typedef struct {
     double *y_loc;            /* [n_d] */
     double *b_loc;            /* [n_d] */
     double *g_loc;            /* [r_d] */
+    double *Y_color;          /* [n_batches * r_d * 8] for colored_schur */
     int    *sd_to_S_ax;       /* [r_d * m_d] direct scatter map into sparse S_Ax (or -1) */
     KLUDDContext *child_dd;   /* optional nested Subtree LU (2-level hierarchical DD) */
 } KLUDDSubdomain;
@@ -114,10 +129,18 @@ struct KLUDDContext_s {
     int m_pad;                /* m rounded up to multiple of 8 */
     int active;
     int diag;
+    int method_id;            /* KLU_DD_METHOD_* */
+    int sub_threads;          /* per-domain KLU thread budget (1=serial, >1=tree_klu parallel) */
     int use_dense_S;          /* 1 = AVX-512 dense LU on S, 0 = sparse/MF-GMRES */
-    int use_sparse_S;         /* 1 = exact/thresholded sparse Schur M_S, 0 = Hutchinson diag */
+    int use_sparse_S;         /* 1 = exact/thresholded sparse Schur M_S, 0 = Hutchinson/colored */
+    int use_colored_S;        /* 1 = Distance-2 Graph-Colored Probed Sparse Schur M_S */
     int is_exact_S;           /* 1 = M_S == exact S (0 GMRES iterations!) */
-    int n_hutch_batches;      /* number of 8-wide AVX-512 Hutchinson probe batches */
+    int n_hutch_batches;      /* number of 8-wide AVX-512 probe/color batches */
+    int n_colors;             /* number of distance-2 graph colors (colored_schur) */
+    int *sep_color;           /* [m] color index 0..n_colors-1 */
+    unsigned char *M_color_exact; /* [M_nz] 1 iff entry (r,c) is unaliased in its color */
+    double *S_color_Y;        /* [n_batches * m * 8] reduced color responses */
+    KLUDDRasContext *ras;     /* non-NULL when method_id == KLU_DD_METHOD_RAS */
     int tree_level;           /* 0 = root, 1 = child subtree */
     int is_child;             /* 1 if this context owns a subdomain matrix (not km->Ax) */
     const double *ext_Ax;     /* pointer to parent Ax array (km->KLUmatrixAx or child->Ax) */
@@ -261,9 +284,19 @@ static void
 klu_dd_free_ctx(KLUDDContext *ctx)
 {
     if (!ctx) return;
+    if (ctx->ras) {
+        dd_ras_free(ctx->ras);
+        free(ctx);
+        return;
+    }
     if (ctx->diag && !ctx->is_child && (ctx->n_factors > 0 || ctx->n_solves > 0)) {
         long long bytes_per_slv = (long long)ctx->D * (long long)ctx->m * 2LL * (long long)sizeof(double);
-        const char *mode_str = ctx->use_dense_S ? "dense"
+        const char *mode_str = (ctx->method_id == KLU_DD_METHOD_TREE_KLU)
+                                 ? (ctx->use_colored_S ? "tree-klu+col" : "tree-klu")
+                             : (ctx->method_id == KLU_DD_METHOD_HUB_CCC)
+                                 ? (ctx->use_colored_S ? "hub-ccc+col" : (ctx->use_dense_S ? "hub-ccc-dense" : (ctx->use_sparse_S ? "hub-ccc-sp" : "hub-ccc-mf")))
+                             : ctx->use_colored_S ? "colored-schur"
+                             : ctx->use_dense_S ? "dense"
                              : (ctx->is_exact_S ? "sparse-exact"
                              : (ctx->use_sparse_S ? "sparse-drop" : "mf-gmres"));
         fprintf(stderr,
@@ -292,6 +325,7 @@ klu_dd_free_ctx(KLUDDContext *ctx)
             free(s->c_sep_rows); free(s->Crp); free(s->Ccj); free(s->Cx); free(s->Cx_prev); free(s->map_C);
             free(s->Sd); free(s->Wd_cache);
             free(s->W_batch); free(s->X_batch); free(s->y_loc); free(s->b_loc); free(s->g_loc);
+            free(s->Y_color);
             free(s->sd_to_S_ax);
         }
         free(ctx->subs);
@@ -301,6 +335,7 @@ klu_dd_free_ctx(KLUDDContext *ctx)
     free(ctx->M_Ap); free(ctx->M_Ai); free(ctx->M_Ax);
     free(ctx->SS_to_M_ax); free(ctx->M_diag_pos);
     free(ctx->S_hutch_diag); free(ctx->S_probe_z);
+    free(ctx->sep_color); free(ctx->M_color_exact); free(ctx->S_color_Y);
     free(ctx->gm_V); free(ctx->gm_Z); free(ctx->gm_w); free(ctx->gm_x);
     free(ctx->sep_nodes);
     free(ctx->dom_of);
@@ -1245,13 +1280,17 @@ dd_vec_axpy(int m, double alpha, const double * restrict x, double * restrict y)
     for (; i < m; i++) y[i] += alpha * x[i];
 }
 
+#include "klu_dd_methods.h"
+
 /* Forward declarations for 2-Level Hierarchical Distributed Subtree LU */
 static int dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor);
 static int dd_solve_ctx(KLUDDContext *ctx, double * restrict x);
 static KLUDDContext *klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
                                            const int *Ap, const int *Ai,
                                            const double *ext_Ax, int D_req,
-                                           int D_sub_req, int tree_level, int diag);
+                                           int D_sub_req, int method_id,
+                                           int sub_threads, int force_colored,
+                                           int tree_level, int diag);
 
 static inline int
 dd_sub_solve1(KLUDDSubdomain *s, double * restrict vec)
@@ -1294,6 +1333,8 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0 || s->m_d == 0 || s->r_d == 0) continue;
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = ctx->sub_threads;
         memset(s->b_loc, 0, (size_t)s->n_d * sizeof(double));
         for (int ci = 0; ci < s->m_d; ci++) {
             double zc = z[s->b_sep_cols[ci]];
@@ -1308,6 +1349,7 @@ dd_schur_matvec(KLUDDContext *ctx, const double * restrict z, double * restrict 
                 sum += s->Cx[p] * s->b_loc[s->Ccj[p]];
             s->g_loc[ri] = sum;
         }
+        g_klu_dd_sub_threads = prev_st;
     }
 
     for (int d = 0; d < D; d++) {
@@ -1446,6 +1488,9 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
 static int
 dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 {
+    if (ctx->ras != NULL)
+        return dd_ras_factor(ctx->ras, is_refactor);
+
     const double * restrict gAx = ctx->ext_Ax;
     const int D = ctx->D;
     const int m = ctx->m;
@@ -1453,7 +1498,8 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 
     double rel_tol = 0.0;
     if (is_refactor) {
-        if (ctx->n >= 16384) rel_tol = 1.0e-4;
+        if (ctx->n >= 16384)
+            rel_tol = (ctx->method_id == KLU_DD_METHOD_HUB_CCC) ? 1.0e-9 : 1.0e-4;
         const char *er = getenv("NGSPICE_DD_RELTOL");
         if (er && er[0]) rel_tol = atof(er);
     }
@@ -1467,6 +1513,8 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0) continue;
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = ctx->sub_threads;
 
         /* 1. Gather local MNA values from global Ax and check dirty flag */
         int dirty = (!is_refactor || (!s->Num && !s->child_dd) || !s->sd_valid || rel_tol <= 0.0);
@@ -1493,6 +1541,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
             }
             if (!dirty) {
                 skipped_this++;
+                g_klu_dd_sub_threads = prev_st;
                 continue;
             }
         } else {
@@ -1506,6 +1555,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
             if (!dd_factor_or_refactor(s->child_dd, is_refactor)) {
                 if (ctx->diag) fprintf(stderr, "[KLU_DD] domain %d child subtree factor failed\n", d);
                 __atomic_store_n(&all_ok, 0, __ATOMIC_RELAXED);
+                g_klu_dd_sub_threads = prev_st;
                 continue;
             }
         } else {
@@ -1526,6 +1576,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                 if (!s->Num || s->common.status != KLU_OK) {
                     if (ctx->diag) fprintf(stderr, "[KLU_DD] domain %d klu_factor failed (status=%d n_d=%d)\n", d, s->common.status, s->n_d);
                     __atomic_store_n(&all_ok, 0, __ATOMIC_RELAXED);
+                    g_klu_dd_sub_threads = prev_st;
                     continue;
                 }
             }
@@ -1579,6 +1630,44 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
                 }
                 s->wd_cached = (s->Wd_cache != NULL) ? 1 : 0;
             }
+        } else if (ctx->use_colored_S && s->m_d > 0 && s->r_d > 0) {
+            /* Distance-2 Graph-Colored Probed Sparse Schur (8 colors per AVX-512 batch!) */
+            const int nb = ctx->n_hutch_batches > 0 ? ctx->n_hutch_batches : 1;
+            for (int bat = 0; bat < nb; bat++) {
+                const double *zb = ctx->S_probe_z + (size_t)bat * (size_t)m * 8ULL;
+                double *yd_bat = s->Y_color + (size_t)bat * (size_t)s->r_d * 8ULL;
+                memset(s->W_batch, 0, (size_t)s->n_d * 8ULL * sizeof(double));
+                for (int ci = 0; ci < s->m_d; ci++) {
+                    const double *zp = zb + (size_t)s->b_sep_cols[ci] * 8ULL;
+                    for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++) {
+                        double bv = s->Bx[p];
+                        double *dst = s->W_batch + (size_t)s->Bi[p] * 8ULL;
+#if defined(__AVX512F__)
+                        _mm512_store_pd(dst, _mm512_fmadd_pd(_mm512_set1_pd(bv), _mm512_load_pd(zp), _mm512_load_pd(dst)));
+#else
+                        for (int l = 0; l < 8; l++) dst[l] += bv * zp[l];
+#endif
+                    }
+                }
+                dd_sub_solve_batch(s, 8, s->W_batch);
+                for (int ri = 0; ri < s->r_d; ri++) {
+#if defined(__AVX512F__)
+                    __m512d acc = _mm512_setzero_pd();
+                    for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
+                        acc = _mm512_fmadd_pd(_mm512_set1_pd(s->Cx[p]), _mm512_load_pd(s->W_batch + (size_t)s->Ccj[p] * 8ULL), acc);
+                    _mm512_store_pd(yd_bat + (size_t)ri * 8ULL, acc);
+#else
+                    double acc[8] = {0};
+                    for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++) {
+                        double cv = s->Cx[p];
+                        const double *wr = s->W_batch + (size_t)s->Ccj[p] * 8ULL;
+                        for (int l = 0; l < 8; l++) acc[l] += cv * wr[l];
+                    }
+                    memcpy(yd_bat + (size_t)ri * 8ULL, acc, 8 * sizeof(double));
+#endif
+                }
+            }
+            s->wd_cached = 0;
         } else if (s->m_d > 0 && s->r_d > 0) {
             /* Multi-batch 8-wide AVX-512 Hutchinson diagonal probe (default 32 vectors)! */
             const int nb = ctx->n_hutch_batches > 0 ? ctx->n_hutch_batches : 1;
@@ -1623,6 +1712,7 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
             s->wd_cached = 0;
         }
         s->sd_valid = 1;
+        g_klu_dd_sub_threads = prev_st;
     }
 
     double t1 = dd_now_sec();
@@ -1708,6 +1798,67 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
         }
         double t3 = dd_now_sec();
         ctx->t_fac_sep_s += (t3 - t2);
+    } else if (ctx->use_colored_S) {
+        /* COARSE SYNC: Reduce color responses Y = sum_d Y_d, update exact unaliased M_S entries! */
+        const int nb = ctx->n_hutch_batches > 0 ? ctx->n_hutch_batches : 1;
+        double * restrict mAx = ctx->M_Ax;
+        memset(mAx, 0, (size_t)ctx->M_nz * sizeof(double));
+        for (int p = 0; p < ctx->nz_SS; p++)
+            mAx[ctx->SS_to_M_ax[p]] += gAx[ctx->map_SS[p]];
+
+        memset(ctx->S_color_Y, 0, (size_t)nb * (size_t)m * 8ULL * sizeof(double));
+        for (int d = 0; d < D; d++) {
+            KLUDDSubdomain *s = &ctx->subs[d];
+            if (!s->Y_color || s->r_d == 0) continue;
+            for (int bat = 0; bat < nb; bat++) {
+                const double *src_b = s->Y_color + (size_t)bat * (size_t)s->r_d * 8ULL;
+                double *dst_b = ctx->S_color_Y + (size_t)bat * (size_t)m * 8ULL;
+                for (int ri = 0; ri < s->r_d; ri++) {
+                    int gr = s->c_sep_rows[ri];
+                    double *dp = dst_b + (size_t)gr * 8ULL;
+                    const double *sp = src_b + (size_t)ri * 8ULL;
+#if defined(__AVX512F__)
+                    _mm512_store_pd(dp, _mm512_add_pd(_mm512_load_pd(dp), _mm512_load_pd(sp)));
+#else
+                    for (int l = 0; l < 8; l++) dp[l] += sp[l];
+#endif
+                }
+            }
+        }
+        for (int c = 0; c < m; c++) {
+            int col_c = ctx->sep_color[c];
+            int bat = col_c >> 3;
+            int lane = col_c & 7;
+            const double *yb = ctx->S_color_Y + (size_t)bat * (size_t)m * 8ULL;
+            for (int p = ctx->M_Ap[c]; p < ctx->M_Ap[c + 1]; p++) {
+                if (ctx->M_color_exact[p]) {
+                    int r = ctx->M_Ai[p];
+                    double sv = yb[(size_t)r * 8ULL + lane];
+                    if (isfinite(sv))
+                        mAx[p] -= sv;
+                }
+            }
+            if (mAx[ctx->M_diag_pos[c]] == 0.0 && (ctx->M_Ap[c + 1] - ctx->M_Ap[c] <= 1))
+                mAx[ctx->M_diag_pos[c]] = 1.0e-12;
+        }
+        double t2 = dd_now_sec();
+        ctx->t_fac_schur_s += (t2 - t1);
+
+        int s_ok = 0;
+        if (is_refactor && ctx->S_Num != NULL) {
+            s_ok = klu_refactor(ctx->M_Ap, ctx->M_Ai, mAx, ctx->S_Sym, ctx->S_Num, &ctx->S_common);
+            if (!s_ok || ctx->S_common.status != KLU_OK) s_ok = 0;
+        }
+        if (!s_ok) {
+            if (ctx->S_Num) klu_free_numeric(&ctx->S_Num, &ctx->S_common);
+            ctx->S_Num = klu_factor(ctx->M_Ap, ctx->M_Ai, mAx, ctx->S_Sym, &ctx->S_common);
+            if (!ctx->S_Num || ctx->S_common.status != KLU_OK) {
+                if (ctx->diag) fprintf(stderr, "[KLU_DD] colored Schur M_S (%dx%d) klu_factor failed (status=%d)\n", m, m, ctx->S_common.status);
+                return 0;
+            }
+        }
+        double t3 = dd_now_sec();
+        ctx->t_fac_sep_s += (t3 - t2);
     } else {
         /* COARSE SYNC (1 tiny O(m) diagonal vector sum): M_S = A_SS - diag(S_hutch_diag) */
         double * restrict mAx = ctx->M_Ax;
@@ -1763,6 +1914,9 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 static int
 dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
 {
+    if (ctx->ras != NULL)
+        return dd_ras_solve(ctx->ras, x);
+
     const int D = ctx->D;
     const int m = ctx->m;
     double t0 = dd_now_sec();
@@ -1772,6 +1926,8 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0) continue;
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = ctx->sub_threads;
         for (int i = 0; i < s->n_d; i++) {
             double v = x[s->orig_nodes[i]];
             s->y_loc[i] = v;
@@ -1785,6 +1941,7 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
                 sum += s->Cx[p] * s->y_loc[s->Ccj[p]];
             s->g_loc[ri] = sum;
         }
+        g_klu_dd_sub_threads = prev_st;
     }
     double t1 = dd_now_sec();
 
@@ -1812,6 +1969,8 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
     for (int d = 0; d < D; d++) {
         KLUDDSubdomain *s = &ctx->subs[d];
         if (s->n_d == 0) continue;
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = ctx->sub_threads;
         if (s->wd_cached && s->Wd_cache != NULL) {
             /* Fast 1-solve path: x_d = y_d - W_d * x_S via AVX-512 GEMV! */
             double x_s_loc[256];
@@ -1847,6 +2006,7 @@ dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
             for (int i = 0; i < s->n_d; i++)
                 x[s->orig_nodes[i]] = s->b_loc[i];
         }
+        g_klu_dd_sub_threads = prev_st;
     }
 
     double t3 = dd_now_sec();
@@ -1890,7 +2050,9 @@ klu_dd_eligible(KLUmatrix *km)
 static KLUDDContext *
 klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
                       const int *Ap, const int *Ai, const double *ext_Ax,
-                      int D, int D_sub_req, int tree_level, int diag)
+                      int D, int D_sub_req, int method_id,
+                      int sub_threads, int force_colored,
+                      int tree_level, int diag)
 {
     if (D < 2 || n < 64) return NULL;
 
@@ -1898,7 +2060,10 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
     int *dom_of = (int *)malloc((size_t)n * sizeof(int));
     if (!dom_of) return NULL;
     int m = 0;
-    if (!dd_partition_mna_bbd(n, Ap, Ai, D, dom_of, &m, diag && tree_level == 0)) {
+    int part_ok = (method_id == KLU_DD_METHOD_HUB_CCC && tree_level == 0)
+        ? dd_partition_hub_ccc(n, Ap, Ai, D, dom_of, &m, diag)
+        : dd_partition_mna_bbd(n, Ap, Ai, D, dom_of, &m, diag && tree_level == 0);
+    if (!part_ok) {
         free(dom_of);
         return NULL;
     }
@@ -1927,7 +2092,10 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
     ctx->m = m;
     ctx->m_pad = (m + 7) & ~7;
     ctx->diag = diag;
+    ctx->method_id = method_id;
+    ctx->sub_threads = (sub_threads > 0) ? sub_threads : 1;
     ctx->use_dense_S = (m <= 256) ? 1 : 0;
+    ctx->use_colored_S = (!ctx->use_dense_S && (method_id == KLU_DD_METHOD_COLORED_SCHUR || force_colored)) ? 1 : 0;
     ctx->dom_of = dom_of;
     ctx->loc_of = (int *)malloc((size_t)n * sizeof(int));
     ctx->sep_nodes = (int *)malloc((size_t)m * sizeof(int));
@@ -2014,13 +2182,13 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
     for (int d = 0; d < D; d++) {
         if (ctx->subs[d].m_d > max_md) max_md = ctx->subs[d].m_d;
     }
-    if (!ctx->use_dense_S) {
+    if (!ctx->use_dense_S && !ctx->use_colored_S) {
         int sparse_cap = 640;
         const char *es = getenv("NGSPICE_DD_SPARSE_CAP");
         if (es && es[0]) sparse_cap = atoi(es);
         if (max_md <= sparse_cap) {
             ctx->use_sparse_S = 1;
-            ctx->is_exact_S = (m <= 512) ? 1 : 0;
+            ctx->is_exact_S = 0; /* Always use sparse-drop above dense cap (m>256) to avoid dense KLU blowup */
         }
     }
 
@@ -2162,15 +2330,18 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
         }
 
         if (s->n_d == 0) continue;
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = ctx->sub_threads;
         if (tree_level == 0 && D_sub_req >= 2 && s->n_d >= 512) {
             s->child_dd = klu_dd_build_from_csc(NULL, s->n_d, s->nz_A, s->Ap, s->Ai,
-                                                s->Ax, D_sub_req, 0, tree_level + 1, diag);
+                                                s->Ax, D_sub_req, 0, KLU_DD_METHOD_FLAT, 1, 0, tree_level + 1, diag);
         }
         if (s->child_dd == NULL) {
             s->Sym = klu_analyze(s->n_d, s->Ap, s->Ai, &s->common);
             if (!s->Sym || s->common.status != KLU_OK)
                 __atomic_store_n(&sym_ok, 0, __ATOMIC_RELAXED);
         }
+        g_klu_dd_sub_threads = prev_st;
     }
     ctx->t_part_s = dd_now_sec() - tp0;
 
@@ -2179,8 +2350,21 @@ klu_dd_build_from_csc(KLUmatrix *km, int n, int nz,
         return NULL;
     }
 
-    if (!ctx->use_dense_S && !ctx->use_sparse_S) {
-        if (!dd_build_mf_precond(ctx)) {
+    if (ctx->use_colored_S) {
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = 1;
+        int ok_col = dd_build_colored_schur_precond(ctx);
+        g_klu_dd_sub_threads = prev_st;
+        if (!ok_col) {
+            klu_dd_free_ctx(ctx);
+            return NULL;
+        }
+    } else if (!ctx->use_dense_S && !ctx->use_sparse_S) {
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = 1;
+        int ok_mf = dd_build_mf_precond(ctx);
+        g_klu_dd_sub_threads = prev_st;
+        if (!ok_mf) {
             klu_dd_free_ctx(ctx);
             return NULL;
         }
@@ -2216,6 +2400,21 @@ klu_dd_build_and_factor(KLUmatrix *km)
     const int *Ai = km->KLUmatrixAi;
     const int diag = (getenv("NGSPICE_DD_DIAG") != NULL);
 
+    /* Parse NGSPICE_DD_METHOD: flat | tree_klu | colored_schur | ras | hub_ccc */
+    int method_id = KLU_DD_METHOD_FLAT;
+    int force_colored = 0;
+    {
+        const char *em = getenv("NGSPICE_DD_METHOD");
+        if (em && em[0]) {
+            if (strcmp(em, "tree_klu") == 0)           method_id = KLU_DD_METHOD_TREE_KLU;
+            else if (strcmp(em, "colored_schur") == 0) method_id = KLU_DD_METHOD_COLORED_SCHUR;
+            else if (strcmp(em, "ras") == 0)           method_id = KLU_DD_METHOD_RAS;
+            else if (strcmp(em, "hub_ccc") == 0)       method_id = KLU_DD_METHOD_HUB_CCC;
+        }
+        const char *ec = getenv("NGSPICE_DD_COLORED");
+        if (ec && atoi(ec) > 0) force_colored = 1;
+    }
+
     int max_t = omp_get_max_threads();
     int D = 4;
     if (max_t >= 16 && n >= 20000) D = 8;
@@ -2229,36 +2428,68 @@ klu_dd_build_and_factor(KLUmatrix *km)
         if (ed && ed[0]) {
             int v = atoi(ed);
             if (v >= 2 && v <= KLU_DD_MAX_DOMAINS) {
-                D = 2;
-                while (D * 2 <= v) D *= 2;
+                if (method_id == KLU_DD_METHOD_HUB_CCC) {
+                    /* Hub-CCC LPT bin-packing supports ANY arbitrary domain count D (e.g. 48, 96, 128, 160, 190)! */
+                    D = v;
+                } else {
+                    D = 2;
+                    while (D * 2 <= v) D *= 2;
+                }
             }
         }
     }
     if (D < 2) return 0;
 
-    /* Optional 2-Level Hierarchical Distributed Subtree LU (NGSPICE_DD_TREE=1):
-     * Split D into D_coarse super-domains (e.g., 2 sockets / 2 machines) x D_sub leaves! */
-    int D_root = D, D_sub = 0;
-    const char *et = getenv("NGSPICE_DD_TREE");
-    if (et && atoi(et) > 0 && D >= 4) {
-        int D_coarse = 2;
-        const char *ec = getenv("NGSPICE_DD_COARSE");
-        if (ec && ec[0]) {
-            int v = atoi(ec);
-            if (v >= 2 && v < D) {
-                D_coarse = 2;
-                while (D_coarse * 2 <= v) D_coarse *= 2;
-            }
+    /* Method 3: 2-Level Overlapping Restricted Additive Schwarz (RAS + Coarse Space) */
+    if (method_id == KLU_DD_METHOD_RAS) {
+        KLUDDRasContext *rc = dd_ras_build(km, D, diag);
+        if (!rc) return 0;
+        KLUDDContext *ctx = (KLUDDContext *)calloc(1, sizeof(KLUDDContext));
+        if (!ctx) { dd_ras_free(rc); return 0; }
+        ctx->km = km; ctx->n = n; ctx->nz = nz; ctx->D = D; ctx->diag = diag;
+        ctx->method_id = KLU_DD_METHOD_RAS;
+        ctx->ras = rc;
+        if (!dd_ras_factor(rc, 0)) {
+            if (diag) fprintf(stderr, "[KLU_DD] ras-2L initial factor failed, falling back to KLU\n");
+            klu_dd_free_ctx(ctx);
+            return 0;
         }
-        if (D / D_coarse >= 2) {
-            D_root = D_coarse;
-            D_sub = D / D_coarse;
+        ctx->active = 1;
+        klu_dd_register(ctx);
+        return 1;
+    }
+
+    /* Method 1: 2-Level Coarse BBD + Direct Local Parallel KLU (zero nested GMRES!) */
+    int D_root = D, D_sub = 0, sub_threads = 1;
+    if (method_id == KLU_DD_METHOD_TREE_KLU) {
+        sub_threads = max_t / D_root;
+        if (sub_threads < 1) sub_threads = 1;
+        if (sub_threads > 1)
             omp_set_max_active_levels(2);
+    } else {
+        /* Legacy 2-Level Nested DD Tree (NGSPICE_DD_TREE=1) */
+        const char *et = getenv("NGSPICE_DD_TREE");
+        if (et && atoi(et) > 0 && D >= 4) {
+            int D_coarse = 2;
+            const char *ec = getenv("NGSPICE_DD_COARSE");
+            if (ec && ec[0]) {
+                int v = atoi(ec);
+                if (v >= 2 && v < D) {
+                    D_coarse = 2;
+                    while (D_coarse * 2 <= v) D_coarse *= 2;
+                }
+            }
+            if (D / D_coarse >= 2) {
+                D_root = D_coarse;
+                D_sub = D / D_coarse;
+                omp_set_max_active_levels(2);
+            }
         }
     }
 
     KLUDDContext *ctx = klu_dd_build_from_csc(km, n, nz, Ap, Ai, km->KLUmatrixAx,
-                                              D_root, D_sub, 0, diag);
+                                              D_root, D_sub, method_id,
+                                              sub_threads, force_colored, 0, diag);
     if (!ctx)
         return 0;
 
