@@ -1386,7 +1386,10 @@ dd_solve_schur_fgmres(KLUDDContext *ctx, double * restrict rhs)
             bnorm = sqrt(dd_vec_dot(m, V, V));
             if (bnorm == 0.0 || !isfinite(bnorm))
                 return (bnorm == 0.0) ? 1 : 0;
-            tol = 1.0e-10 * bnorm;
+            double gtol = 1.0e-12;
+            const char *eg = getenv("NGSPICE_DD_GMRES_TOL");
+            if (eg && eg[0]) gtol = atof(eg);
+            tol = gtol * bnorm;
         } else {
             dd_schur_matvec(ctx, x, w);
             for (int i = 0; i < m; i++) V[i] = rhs[i] - w[i];
@@ -1912,10 +1915,284 @@ dd_factor_or_refactor(KLUDDContext *ctx, int is_refactor)
 /* ========================================================================== */
 
 static int
+dd_solve_ctx_fused_gmres(KLUDDContext *ctx, double * restrict x)
+{
+    const int D = ctx->D;
+    const int m = ctx->m;
+    const int m_pad = ctx->m_pad;
+    const int M = KLU_DD_GMRES_M;
+    const double * restrict gAx = ctx->ext_Ax;
+    double *V = ctx->gm_V;
+    double *w = ctx->gm_w;
+    double *gx = ctx->gm_x;
+
+    double gtol = 1.0e-12;
+    {
+        const char *eg = getenv("NGSPICE_DD_GMRES_TOL");
+        if (eg && eg[0]) gtol = atof(eg);
+    }
+
+    double t0 = dd_now_sec();
+    double t1 = t0, t2 = t0;
+    double H[(KLU_DD_GMRES_M + 1) * KLU_DD_GMRES_M];
+    double cs[KLU_DD_GMRES_M], sn[KLU_DD_GMRES_M], g[KLU_DD_GMRES_M + 1];
+    double bnorm = 0.0, tol = 0.0;
+    int gmres_ok = 0;
+    int stop_all = 0;
+    int need_matvec = 0;
+    const double *mv_z = NULL;
+    int k_done = 0;
+    int rest = 0;
+    int j_iter = 0;
+    int phase_state = 0; /* 0=init, 1=arnoldi, 2=restart_res, 3=final_check, 4=done */
+
+    #pragma omp parallel num_threads(D)
+    {
+        int d = omp_get_thread_num();
+        int nth = omp_get_num_threads();
+        int prev_st = g_klu_dd_sub_threads;
+        g_klu_dd_sub_threads = 1;
+
+        /* Phase 1: Independent Local Forward Solve */
+        for (int dd = d; dd < D; dd += nth) {
+            KLUDDSubdomain *s = &ctx->subs[dd];
+            if (s->n_d == 0) continue;
+            for (int i = 0; i < s->n_d; i++) {
+                double v = x[s->orig_nodes[i]];
+                s->y_loc[i] = v;
+                s->b_loc[i] = v;
+            }
+            klu_solve(s->Sym, s->Num, s->n_d, 1, s->y_loc, &s->common);
+            for (int ri = 0; ri < s->r_d; ri++) {
+                double sum = 0.0;
+                int p0 = s->Crp[ri], p1 = s->Crp[ri + 1];
+                for (int p = p0; p < p1; p++)
+                    sum += s->Cx[p] * s->y_loc[s->Ccj[p]];
+                s->g_loc[ri] = sum;
+            }
+        }
+        #pragma omp barrier
+
+        /* Phase 2 Init: Assemble reduced RHS b_S' and initial preconditioned residual V[0] */
+        #pragma omp single
+        {
+            t1 = dd_now_sec();
+            for (int i = 0; i < m; i++) ctx->S_rhs[i] = x[ctx->sep_nodes[i]];
+            for (int dd = 0; dd < D; dd++) {
+                KLUDDSubdomain *s = &ctx->subs[dd];
+                for (int ri = 0; ri < s->r_d; ri++)
+                    ctx->S_rhs[s->c_sep_rows[ri]] -= s->g_loc[ri];
+            }
+            memset(gx, 0, (size_t)m * sizeof(double));
+            memcpy(V, ctx->S_rhs, (size_t)m * sizeof(double));
+            klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, V, &ctx->S_common);
+            bnorm = sqrt(dd_vec_dot(m, V, V));
+            if (bnorm == 0.0) {
+                gmres_ok = 1; stop_all = 1;
+            } else if (!isfinite(bnorm)) {
+                gmres_ok = 0; stop_all = 1;
+            } else {
+                tol = gtol * bnorm;
+                double inv_b = 1.0 / bnorm;
+                for (int i = 0; i < m; i++) V[i] *= inv_b;
+                memset(g, 0, sizeof(g));
+                g[0] = bnorm;
+                rest = 0;
+                j_iter = 0;
+                k_done = 0;
+                phase_state = 1;
+                mv_z = V;
+                need_matvec = 1;
+            }
+        }
+
+        /* Persistent-Team GMRES Loop: ZERO OpenMP team fork/joins! */
+        while (!stop_all) {
+            if (need_matvec) {
+                const double *z = mv_z;
+                for (int dd = d; dd < D; dd += nth) {
+                    KLUDDSubdomain *s = &ctx->subs[dd];
+                    if (s->n_d == 0 || s->m_d == 0 || s->r_d == 0) continue;
+                    memset(s->b_loc, 0, (size_t)s->n_d * sizeof(double));
+                    for (int ci = 0; ci < s->m_d; ci++) {
+                        double zc = z[s->b_sep_cols[ci]];
+                        if (zc == 0.0) continue;
+                        for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
+                            s->b_loc[s->Bi[p]] += s->Bx[p] * zc;
+                    }
+                    klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
+                    for (int ri = 0; ri < s->r_d; ri++) {
+                        double sum = 0.0;
+                        for (int p = s->Crp[ri]; p < s->Crp[ri + 1]; p++)
+                            sum += s->Cx[p] * s->b_loc[s->Ccj[p]];
+                        s->g_loc[ri] = sum;
+                    }
+                }
+            }
+            #pragma omp barrier
+
+            #pragma omp single
+            {
+                /* Finish matvec w = A_SS * z - sum_d g_loc */
+                const double *z = mv_z;
+                memset(w, 0, (size_t)m * sizeof(double));
+                for (int p = 0; p < ctx->nz_SS; p++)
+                    w[ctx->SS_r[p]] += gAx[ctx->map_SS[p]] * z[ctx->SS_c[p]];
+                for (int dd = 0; dd < D; dd++) {
+                    KLUDDSubdomain *s = &ctx->subs[dd];
+                    for (int ri = 0; ri < s->r_d; ri++)
+                        w[s->c_sep_rows[ri]] -= s->g_loc[ri];
+                }
+
+                if (phase_state == 1) {
+                    /* Arnoldi step j = j_iter */
+                    int j = j_iter;
+                    klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
+                    ctx->n_gmres_iters++;
+
+                    for (int i = 0; i <= j; i++) {
+                        const double *vi = V + (size_t)i * (size_t)m_pad;
+                        double hij = dd_vec_dot(m, w, vi);
+                        H[i * M + j] = hij;
+                        dd_vec_axpy(m, -hij, vi, w);
+                    }
+                    double h_next = sqrt(dd_vec_dot(m, w, w));
+                    H[(j + 1) * M + j] = h_next;
+                    if (h_next > 1.0e-30) {
+                        double inv_h = 1.0 / h_next;
+                        double *vj1 = V + (size_t)(j + 1) * (size_t)m_pad;
+                        for (int i = 0; i < m; i++) vj1[i] = w[i] * inv_h;
+                    }
+                    for (int i = 0; i < j; i++) {
+                        double t = cs[i] * H[i * M + j] + sn[i] * H[(i + 1) * M + j];
+                        H[(i + 1) * M + j] = -sn[i] * H[i * M + j] + cs[i] * H[(i + 1) * M + j];
+                        H[i * M + j] = t;
+                    }
+                    double a = H[j * M + j], b = H[(j + 1) * M + j];
+                    double r = hypot(a, b);
+                    if (r == 0.0) { cs[j] = 1.0; sn[j] = 0.0; }
+                    else          { cs[j] = a / r; sn[j] = b / r; }
+                    H[j * M + j] = r;
+                    H[(j + 1) * M + j] = 0.0;
+                    g[j + 1] = -sn[j] * g[j];
+                    g[j]     =  cs[j] * g[j];
+                    k_done = j + 1;
+
+                    if (fabs(g[k_done]) <= tol || k_done == M) {
+                        /* Back-solve H y = g and update gx */
+                        double y[KLU_DD_GMRES_M];
+                        for (int i = k_done - 1; i >= 0; i--) {
+                            double sum = g[i];
+                            for (int jj = i + 1; jj < k_done; jj++)
+                                sum -= H[i * M + jj] * y[jj];
+                            y[i] = (H[i * M + i] != 0.0) ? (sum / H[i * M + i]) : 0.0;
+                        }
+                        for (int jj = 0; jj < k_done; jj++)
+                            dd_vec_axpy(m, y[jj], V + (size_t)jj * (size_t)m_pad, gx);
+
+                        if (fabs(g[k_done]) <= tol) {
+                            memcpy(ctx->S_rhs, gx, (size_t)m * sizeof(double));
+                            for (int i = 0; i < m; i++) x[ctx->sep_nodes[i]] = ctx->S_rhs[i];
+                            gmres_ok = 1; stop_all = 1; need_matvec = 0;
+                        } else if (rest + 1 < 4) {
+                            rest++;
+                            phase_state = 2; /* compute true residual S*gx for restart */
+                            mv_z = gx;
+                            need_matvec = 1;
+                        } else {
+                            phase_state = 3; /* final verification gate */
+                            mv_z = gx;
+                            need_matvec = 1;
+                        }
+                    } else {
+                        j_iter++;
+                        mv_z = V + (size_t)j_iter * (size_t)m_pad;
+                        need_matvec = 1;
+                    }
+                } else if (phase_state == 2) {
+                    /* Restart residual V[0] = M_S^{-1}(S_rhs - S*gx) */
+                    for (int i = 0; i < m; i++) V[i] = ctx->S_rhs[i] - w[i];
+                    klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, V, &ctx->S_common);
+                    double beta = sqrt(dd_vec_dot(m, V, V));
+                    if (!isfinite(beta)) {
+                        ctx->n_gmres_fallbacks++; gmres_ok = 0; stop_all = 1; need_matvec = 0;
+                    } else if (beta <= tol) {
+                        memcpy(ctx->S_rhs, gx, (size_t)m * sizeof(double));
+                        for (int i = 0; i < m; i++) x[ctx->sep_nodes[i]] = ctx->S_rhs[i];
+                        gmres_ok = 1; stop_all = 1; need_matvec = 0;
+                    } else {
+                        double inv_b = 1.0 / beta;
+                        for (int i = 0; i < m; i++) V[i] *= inv_b;
+                        memset(g, 0, sizeof(g));
+                        g[0] = beta;
+                        j_iter = 0;
+                        k_done = 0;
+                        phase_state = 1;
+                        mv_z = V;
+                        need_matvec = 1;
+                    }
+                } else {
+                    /* phase_state == 3: Final strict 1e-8 verification gate */
+                    for (int i = 0; i < m; i++) w[i] = ctx->S_rhs[i] - w[i];
+                    klu_solve(ctx->S_Sym, ctx->S_Num, m, 1, w, &ctx->S_common);
+                    double r2 = 0.0;
+                    int ok_fin = 1;
+                    for (int i = 0; i < m; i++) {
+                        if (!isfinite(gx[i]) || !isfinite(w[i])) { ok_fin = 0; break; }
+                        r2 += w[i] * w[i];
+                    }
+                    if (ok_fin && sqrt(r2) <= 1.0e-8 * bnorm) {
+                        memcpy(ctx->S_rhs, gx, (size_t)m * sizeof(double));
+                        for (int i = 0; i < m; i++) x[ctx->sep_nodes[i]] = ctx->S_rhs[i];
+                        gmres_ok = 1;
+                    } else {
+                        ctx->n_gmres_fallbacks++;
+                        gmres_ok = 0;
+                    }
+                    stop_all = 1;
+                    need_matvec = 0;
+                }
+                if (stop_all) t2 = dd_now_sec();
+            }
+        }
+
+        /* Phase 3: Independent Local Back-Substitution (same persistent team!) */
+        if (gmres_ok) {
+            for (int dd = d; dd < D; dd += nth) {
+                KLUDDSubdomain *s = &ctx->subs[dd];
+                if (s->n_d == 0) continue;
+                for (int i = 0; i < s->n_d; i++)
+                    s->b_loc[i] = x[s->orig_nodes[i]];
+                for (int ci = 0; ci < s->m_d; ci++) {
+                    double xs = ctx->S_rhs[s->b_sep_cols[ci]];
+                    if (xs == 0.0) continue;
+                    for (int p = s->Bp[ci]; p < s->Bp[ci + 1]; p++)
+                        s->b_loc[s->Bi[p]] -= s->Bx[p] * xs;
+                }
+                klu_solve(s->Sym, s->Num, s->n_d, 1, s->b_loc, &s->common);
+                for (int i = 0; i < s->n_d; i++)
+                    x[s->orig_nodes[i]] = s->b_loc[i];
+            }
+        }
+        g_klu_dd_sub_threads = prev_st;
+    }
+
+    if (!gmres_ok)
+        return 0;
+    double t3 = dd_now_sec();
+    ctx->t_slv_local_s += (t1 - t0) + (t3 - t2);
+    ctx->t_slv_sep_s   += (t2 - t1);
+    ctx->n_solves++;
+    return 1;
+}
+
+static int
 dd_solve_ctx(KLUDDContext *ctx, double * restrict x)
 {
     if (ctx->ras != NULL)
         return dd_ras_solve(ctx->ras, x);
+    if (!ctx->use_dense_S && !ctx->is_exact_S && ctx->sub_threads == 1 && ctx->tree_level == 0 && ctx->subs[0].child_dd == NULL)
+        return dd_solve_ctx_fused_gmres(ctx, x);
 
     const int D = ctx->D;
     const int m = ctx->m;
